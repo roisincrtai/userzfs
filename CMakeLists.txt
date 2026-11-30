@@ -18,6 +18,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(USERZFS_DEFAULT_CONFIG "${CMAKE_INSTALL_PREFIX}/etc/userzfs/userzfs.yaml"
     CACHE STRING "Default path of userzfs.yaml")
 option(USERZFS_BUILD_TESTS "Build the test suites" ON)
+option(USERZFS_ENABLE_INSTALL "Generate install rules (off: build tree only)" OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_compile_options(-Wall -Wextra)
@@ -32,7 +33,9 @@ add_subdirectory(src/smbfs)
 add_subdirectory(src/userzfsd)
 add_subdirectory(src/cli)
 
-install(FILES share/etc/userzfs.yaml DESTINATION etc/userzfs)
+if(USERZFS_ENABLE_INSTALL)
+    install(FILES share/etc/userzfs.yaml DESTINATION etc/userzfs)
+endif()
 
 if(USERZFS_BUILD_TESTS)
     enable_testing()

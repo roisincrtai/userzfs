@@ -4,27 +4,57 @@
 
 ```
 src/tests/
-  CMakeLists.txt     # registers the suites with CTest
-  unit/              # C++ unit tests (userzfs_unit_tests), CTest "unit"
-  product/run.sh     # product-level suite, CTest "product"
+  CMakeLists.txt        # registers the suites with CTest
+  unit/                 # C++ unit tests (userzfs_unit_tests), CTest "unit"
+  product/
+    run.sh              # runner, CTest "product"
+    lib.sh              # helpers shared by cases
+    matrix.tsv          # the feature matrix
+    cases/*.sh          # product test cases
 ```
 
 Run everything with `ctest --test-dir <build> --output-on-failure`.
 
-- **unit:** every component in isolation, including YAML, JSON, the control
-  protocol, digests, the config loader and the C ABI. Codec, format and
-  engine tests join each milestone.
-- **product:** builds nothing itself. It runs the installed-style binaries
-  (`userzfsd`, `userzfs_cli`) the way an administrator would, in a private
-  temporary directory. It covers:
-  - command-line handling and config validation;
-  - foreground and `-d` daemon modes, signals, pid file and socket lifecycle;
-  - all CLI groups, concurrent clients, refusal of a second daemon;
-  - iSCSI portal and LUN state, port conflicts.
+## Feature matrix
 
-  From M1 on it also creates and imports pools, writes data over iSCSI and SMB
-  from client VMs, and checks results with the interop oracle. Every
-  user-visible behaviour gets a product test.
+userzfs is a full-featured ZFS, so the product suite is organised around a
+**feature matrix** (`src/tests/product/matrix.tsv`) that lists everything the
+product must do. One row covers each of:
+
+- every `zpool` and `zfs` subcommand with its option groups;
+- every pool feature flag (enable, activate, interop in both directions);
+- every pool and dataset property (set, inherit, effect);
+- every vdev type;
+- every checksum and compression algorithm;
+- filesystem (POSIX) semantics and SMB protocol capabilities;
+- iSCSI functions;
+- interop with other ZFS implementations;
+- crash, fault and scale scenarios.
+
+Each row has an ID (`ZPOO-014`), a milestone and the case script that tests
+it. A case declares the rows it covers in a header line (`# covers: …`).
+
+The runner executes every case in a private work directory and prints the
+matrix:
+
+| Status | Meaning |
+|---|---|
+| PASS | the covering case passed |
+| FAIL | the covering case failed (the run fails) |
+| PENDING | no case yet; its milestone has not landed |
+
+A milestone is complete only when every row tagged with it is PASS. Adding a
+feature means adding its cases and pointing its rows at them. The matrix
+never loses rows. The suite runs on macOS and Linux (bash 3.2 or newer).
+
+Kinds of case:
+
+- **unit:** components in isolation (YAML, JSON, control protocol, digests,
+  config loader, C ABI; codecs and engine parts as they land).
+- **product:** the real `userzfsd` and `userzfs_cli`, driven the way an
+  administrator would drive them. From M1 on the cases create and import
+  pools, write data over iSCSI and SMB from client VMs, and check results with
+  the interop oracle.
 
 ## Layers of testing
 

@@ -3,4 +3,6 @@
 add_executable(userzfs_cli main.cpp)
 target_compile_definitions(userzfs_cli PRIVATE USERZFS_DEFAULT_CONFIG="${USERZFS_DEFAULT_CONFIG}")
 target_link_libraries(userzfs_cli PRIVATE userzfs_common)
-install(TARGETS userzfs_cli RUNTIME DESTINATION bin)
+if(USERZFS_ENABLE_INSTALL)
+    install(TARGETS userzfs_cli RUNTIME DESTINATION bin)
+endif()

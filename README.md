@@ -33,6 +33,9 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+The product suite prints the feature matrix (`src/tests/product/matrix.tsv`):
+every ZFS feature with its milestone and its status (passed, failed, pending).
+
 Results land in `build/bin` (`userzfsd`, `userzfs_cli`) and `build/lib`
 (`libuserzfs`).
 
@@ -47,8 +50,13 @@ build/bin/userzfs_cli zpool status
 
 ## Install
 
+Install rules are off by default; the build tree is self-sufficient. To
+install:
+
 ```sh
-cmake --install build --prefix /usr/local
+cmake -S . -B build -DUSERZFS_ENABLE_INSTALL=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --build build -j
+cmake --install build
 ```
 
 This installs `bin/userzfsd`, `bin/userzfs_cli`, `lib/libuserzfs.*`,
