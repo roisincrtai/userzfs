@@ -51,6 +51,7 @@ set_target_properties(userzfs_engine PROPERTIES
 
 add_library(userzfs SHARED
     src/api/library.cpp
+    src/api/pool_api.cpp
 )
 
 target_include_directories(userzfs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

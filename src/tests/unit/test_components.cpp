@@ -209,9 +209,12 @@ TEST(library_abi_lifecycle) {
     CHECK_EQ(uzfs_init(&opts), int(UZFS_OK));
     CHECK(uzfs_is_initialized());
     CHECK_EQ(uzfs_init(&opts), int(UZFS_ESTATE));
-    CHECK_EQ(uzfs_pool_import_paths("tank", &dev, 1, 1, &pool), int(UZFS_ENOTSUP));
-    CHECK(std::string(uzfs_last_error()).find("not implemented") != std::string::npos);
-    CHECK_EQ(uzfs_pool_import_paths("", &dev, 1, 1, &pool), int(UZFS_EINVAL));
+    // No pool on the device: not found, by name or as "the only pool".
+    CHECK_EQ(uzfs_pool_import_paths("tank", &dev, 1, 1, &pool), int(UZFS_ENOENT));
+    CHECK(std::string(uzfs_last_error()).find("tank") != std::string::npos);
+    CHECK_EQ(uzfs_pool_import_paths(nullptr, &dev, 1, 1, &pool), int(UZFS_ENOENT));
+    // Only read-only imports exist yet (M1).
+    CHECK_EQ(uzfs_pool_import_paths("tank", &dev, 1, 0, &pool), int(UZFS_EROFS));
     CHECK_EQ(uzfs_pool_version(), 5000ULL);
     CHECK_EQ(std::string(uzfs_strerror(UZFS_ECKSUM)), std::string("checksum mismatch"));
     uzfs_fini();

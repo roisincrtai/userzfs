@@ -23,12 +23,12 @@ ISCS-014	iscsi	space exhaustion reporting	M5	-
 ISCS-015	iscsi	zero-copy data path (no extra copies, throughput baseline)	M5	-
 ISCS-016	iscsi	snapshot and clone LUNs (read-only)	M6	-
 ISCS-017	iscsi	EXTENDED COPY through block cloning	M12	-
-ZPOO-001	zpool	import: scan devices, by name, by guid, -d dir	M1	-
-ZPOO-002	zpool	import -o readonly=on	M1	-
-ZPOO-003	zpool	import with missing devices (degraded)	M1	-
-ZPOO-004	zpool	list (-H, -p, -o, -v, -L, -P)	M1	-
-ZPOO-005	zpool	status (-v, -x, -P, -D, -t, -s, -e, -i, -g, -L)	M1	-
-ZPOO-006	zpool	get (all pool properties, -H, -p, -o)	M1	-
+ZPOO-001	zpool	import: scan devices, by name, by guid, -d dir	M1	golden.sh
+ZPOO-002	zpool	import -o readonly=on	M1	golden.sh
+ZPOO-003	zpool	import with missing devices (degraded)	M1	golden.sh
+ZPOO-004	zpool	list (-H, -p, -o, -v, -L, -P)	M1	golden.sh
+ZPOO-005	zpool	status (-v, -x, -P, -D, -t, -s, -e, -i, -g, -L)	M1	golden.sh
+ZPOO-006	zpool	get (all pool properties, -H, -p, -o)	M1	golden.sh
 ZPOO-007	zpool	history (-i, -l)	M1	-
 ZPOO-008	zpool	version	M1	-
 ZPOO-009	zpool	create: single-device pools (files, raw disks)	M3	-
@@ -72,8 +72,8 @@ ZPOO-046	zpool	checkpoint (create, -d discard, import --rewind-to-checkpoint)	M1
 ZPOO-047	zpool	raidz expansion (attach to raidz)	M14	-
 ZPOO-048	zpool	multihost protection and activity check	M14	-
 ZPOO-049	zpool	create anyraid	M14	-
-ZFS-001	zfs	list (-r, -d, -t, -o, -s, -S, -H, -p)	M1	-
-ZFS-002	zfs	get (-r, -d, -H, -p, -o, -s, all properties)	M1	-
+ZFS-001	zfs	list (-r, -d, -t, -o, -s, -S, -H, -p)	M1	golden.sh
+ZFS-002	zfs	get (-r, -d, -H, -p, -o, -s, all properties)	M1	golden.sh
 ZFS-003	zfs	version	M1	-
 ZFS-004	zfs	create -V (thick), -s (sparse), -b volblocksize, -o properties, -p	M3	-
 ZFS-005	zfs	destroy (-f, -n, -v, -p)	M3	-
@@ -296,7 +296,7 @@ SMB-023	smb	SMB3 POSIX extensions	M11	-
 SMB-024	smb	NetBIOS session service	M11	-
 SMB-025	smb	mDNS and WS-Discovery advertisement	M11	-
 SMB-026	smb	server-side copy (copychunk, duplicate extents) through block cloning	M12	-
-INTE-001	interop	read pools from OpenZFS 2.1, 2.2, 2.3, 2.4 on Linux and FreeBSD	M1	-
+INTP-001	interop	read pools from OpenZFS 2.1, 2.2, 2.3, 2.4 on Linux and FreeBSD	M1	golden.sh
 INTE-002	interop	pools written by userzfs pass zdb -bcc and scrub on OpenZFS	M3	-
 INTE-003	interop	pools exchanged in both directions after mixed workloads	M3	-
 INTE-004	interop	send streams exchanged in both directions for every stream type	M10	-

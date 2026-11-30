@@ -34,11 +34,18 @@ void logMessage(int level, const char* subsystem, const std::string& msg) {
     }
 }
 
-int fail(int code, std::string detail) {
+} // namespace
+
+// Shared with the other api/*.cpp files.
+int uzfsFail(int code, std::string detail) {
     setLastError(std::move(detail));
     return code;
 }
+bool uzfsInitialized() { return g_initialized.load(); }
+void uzfsLog(int level, const char* subsystem, const std::string& msg) { logMessage(level, subsystem, msg); }
 
+namespace {
+int fail(int code, std::string detail) { return uzfsFail(code, std::move(detail)); }
 } // namespace
 
 extern "C" {
@@ -102,22 +109,6 @@ const char* uzfs_strerror(int code) {
 const char* uzfs_last_error(void) { return t_lastError.c_str(); }
 
 void uzfs_free(void* ptr) { std::free(ptr); }
-
-int uzfs_pool_import_paths(const char* name, const char* const* device_paths, size_t ndevices,
-                           int readonly, uzfs_pool_t** out) {
-    (void)device_paths;
-    (void)ndevices;
-    (void)readonly;
-    if (out) *out = nullptr;
-    if (!g_initialized.load()) return fail(UZFS_ESTATE, "library not initialised");
-    if (!name || !*name) return fail(UZFS_EINVAL, "pool name missing");
-    return fail(UZFS_ENOTSUP, "pool engine not implemented yet");
-}
-
-int uzfs_pool_export(uzfs_pool_t* pool) {
-    if (!pool) return fail(UZFS_EINVAL, "pool handle missing");
-    return fail(UZFS_ENOTSUP, "pool engine not implemented yet");
-}
 
 static int fillInfo(const userzfs::platform::Device& d, uzfs_device_info_t* out) {
     if (!out || out->size < sizeof(uzfs_device_info_t)) return fail(UZFS_EINVAL, "uzfs_device_info_t.size too small");

@@ -4,6 +4,7 @@
 #include "config.h"
 #include "control_server.h"
 #include "json.h"
+#include "pools.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -57,6 +58,7 @@ private:
     std::unique_ptr<smb::SmbService> m_smb;
     std::unique_ptr<nbd::NbdService> m_nbd;
     bool m_engineUp = false;
+    std::unique_ptr<PoolManager> m_pools;
 
     std::mutex m_stopMutex;
     std::condition_variable m_stopCv;

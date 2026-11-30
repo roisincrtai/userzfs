@@ -75,18 +75,8 @@ bool Daemon::start(int controlFd) {
         if (rc != UZFS_OK) logError("device", "RAM disk " + r.name + ": " + uzfs_last_error());
     }
 
-    for (const PoolSection& p : m_config.pools) {
-        if (!p.import) {
-            logInfo("pool", p.name + ": configured, import disabled");
-            continue;
-        }
-        std::vector<const char*> devs;
-        for (const std::string& d : p.devices) devs.push_back(d.c_str());
-        uzfs_pool_t* pool = nullptr;
-        rc = uzfs_pool_import_paths(p.name.c_str(), devs.data(), devs.size(), p.readOnly ? 1 : 0, &pool);
-        if (rc != UZFS_OK)
-            logWarn("pool", p.name + ": not imported: " + uzfs_last_error());
-    }
+    m_pools = std::make_unique<PoolManager>(m_config);
+    m_pools->importConfigured();
 
     auto sink = [](int level, const std::string& cat, const std::string& msg) {
         Logger::instance().log(level, cat, msg);
@@ -136,6 +126,10 @@ void Daemon::stop() {
     if (m_iscsi) {
         m_iscsi->stop();
         m_iscsi.reset();
+    }
+    if (m_pools) {
+        m_pools->exportAll();
+        m_pools.reset();
     }
     if (m_engineUp) {
         uzfs_fini();
@@ -194,7 +188,7 @@ Value Daemon::cmdStatus() const {
     r.set("config", m_config.path);
     r.set("control_socket", m_config.daemon.controlSocket);
     r.set("log_level", Logger::levelName(Logger::instance().level()));
-    r.set("engine", m_engineUp ? "initialised (pool engine not implemented yet)" : "down");
+    r.set("engine", m_engineUp ? "running (read-only import)" : "down");
 
     Value pools = Value::array();
     for (const PoolSection& p : m_config.pools) {
@@ -202,8 +196,9 @@ Value Daemon::cmdStatus() const {
         pv.set("name", p.name);
         pv.set("devices", static_cast<long long>(p.devices.size()));
         pv.set("device_status", poolDevices(p));
-        pv.set("state", p.import ? "not imported (pool engine not implemented yet)"
-                                 : "import disabled");
+        Value info = m_pools ? m_pools->info(p.name) : Value();
+        pv.set("state", !info.isNull() ? "imported read-only, " + info.get("state").asString()
+                        : p.import ? "not imported" : "import disabled");
         pools.push(pv);
     }
     r.set("pools", pools);
@@ -239,29 +234,20 @@ Value Daemon::cmdStatus() const {
 Value Daemon::cmdZpool(const std::string& sub, const Value& args) {
     if (!kZpoolCommands.count(sub)) return control::makeError("unknown zpool command '" + sub + "'", UZFS_EINVAL);
     if (sub == "version") return control::makeOk(cmdVersion());
-    if (sub == "list" || sub == "status" || sub == "iostat") {
-        // No pool can be imported until the engine exists: report an empty set,
-        // as the official tools do when no pools are imported.
-        Value r = Value::object();
-        r.set("pools", Value::array());
-        Value configured = Value::array();
-        for (const PoolSection& p : m_config.pools) configured.push(p.name);
-        r.set("configured_not_imported", configured);
-        return control::makeOk(r);
-    }
-    (void)args;
+    std::vector<std::string> argv;
+    for (const Value& a : args.get("argv").items()) argv.push_back(a.asString());
+    if (m_pools)
+        if (auto r = m_pools->zpool(sub == "iostat" ? "list" : sub, argv)) return *r;
     return notImplemented("zpool " + sub);
 }
 
 Value Daemon::cmdZfs(const std::string& sub, const Value& args) {
     if (!kZfsCommands.count(sub)) return control::makeError("unknown zfs command '" + sub + "'", UZFS_EINVAL);
     if (sub == "version") return control::makeOk(cmdVersion());
-    if (sub == "list") {
-        Value r = Value::object();
-        r.set("datasets", Value::array());
-        return control::makeOk(r);
-    }
-    (void)args;
+    std::vector<std::string> argv;
+    for (const Value& a : args.get("argv").items()) argv.push_back(a.asString());
+    if (m_pools)
+        if (auto r = m_pools->zfs(sub, argv)) return *r;
     return notImplemented("zfs " + sub);
 }
 

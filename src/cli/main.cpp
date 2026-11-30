@@ -11,6 +11,7 @@
 
 #include "control_protocol.h"
 #include "json.h"
+#include "zfs_format.h"
 #include "paths.h"
 #include "yaml.h"
 
@@ -362,10 +363,8 @@ int main(int argc, char** argv) {
         one.push(r);
         printDevices(one);
     }
-    else if (kind == "zpool.list" || kind == "zpool.status" || kind == "zpool.iostat") {
-        if (r.get("pools").items().empty()) std::printf("no pools available\n");
-    } else if (kind == "zfs.list") {
-        if (r.get("datasets").items().empty()) std::printf("no datasets available\n");
-    } else printGeneric(r);
+    else if (kind.rfind("zpool.", 0) == 0) cli::printZpool(kind.substr(6), std::vector<std::string>(args.begin() + 1, args.end()), r);
+    else if (kind.rfind("zfs.", 0) == 0) cli::printZfs(kind.substr(4), std::vector<std::string>(args.begin() + 1, args.end()), r);
+    else printGeneric(r);
     return 0;
 }

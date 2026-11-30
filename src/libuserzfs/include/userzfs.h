@@ -106,15 +106,42 @@ UZFS_API int uzfs_device_create_file(const char *path, uint64_t bytes);
 UZFS_API int uzfs_device_probe(const char *spec, uzfs_device_info_t *out);
 
 /*
- * Pools. The pool engine is under construction: these entry points exist so
- * callers can be written against the final API; they return UZFS_ENOTSUP
- * until the engine lands.
+ * Pools (milestone M1: read-only).  Results that describe pools and datasets
+ * are JSON documents returned in *out_json; free them with uzfs_free().
+ * GUIDs are 64-bit values and are given as decimal strings.
  */
 typedef struct uzfs_pool uzfs_pool_t;
+typedef struct uzfs_volume uzfs_volume_t;
 
+/* Reads the labels of the given device specifications (files, /dev paths,
+ * ram:NAME) and describes every pool found: {"pools":[{name, guid, state,
+ * txg, devices:[...], problems:[...]}], "devices":[{path, readable, labels, error}]}. */
+UZFS_API int uzfs_pool_scan(const char *const *specs, size_t nspecs, char **out_json);
+
+/* Imports the pool `name` (a name, or a decimal GUID; NULL = the only pool on
+ * the devices) found on `device_paths`.  Only read-only imports exist yet:
+ * readonly = 0 fails with UZFS_EROFS. */
 UZFS_API int uzfs_pool_import_paths(const char *name, const char *const *device_paths,
                                     size_t ndevices, int readonly, uzfs_pool_t **out);
+/* Closes an imported pool (read-only: nothing is written). */
 UZFS_API int uzfs_pool_export(uzfs_pool_t *pool);
+
+/* The pool's status: {name, guid, state, txg, version, readonly, timestamp,
+ * features:{name:refcount}, vdevs:{type, guid, path, state, error, children:[...]},
+ * warnings:[...], read_stats:{blocks, bytes, checksum_errors, ...}}. */
+UZFS_API int uzfs_pool_info(uzfs_pool_t *pool, char **out_json);
+
+/* Every filesystem, volume and snapshot: {"datasets":[{name, type, used,
+ * referenced, compressed, uncompressed, creation, createtxg, guid, objsetid,
+ * origin, volsize, volblocksize, inconsistent}]}. */
+UZFS_API int uzfs_pool_datasets(uzfs_pool_t *pool, char **out_json);
+
+/* Opens a volume (or a volume snapshot) for reading. */
+UZFS_API int uzfs_volume_open(uzfs_pool_t *pool, const char *name, uzfs_volume_t **out,
+                              uint64_t *size, uint32_t *block_size);
+/* Reads `len` bytes at `offset` (within the volume size). Thread-safe per volume. */
+UZFS_API int uzfs_volume_read(uzfs_volume_t *vol, uint64_t offset, void *buf, size_t len);
+UZFS_API void uzfs_volume_close(uzfs_volume_t *vol);
 
 #ifdef __cplusplus
 }

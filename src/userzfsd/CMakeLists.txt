@@ -7,6 +7,7 @@ add_library(userzfsd_runtime SHARED
     start_userzfs.cpp
     config.cpp
     daemon.cpp
+    pools.cpp
     control_server.cpp
     logger.cpp
 )

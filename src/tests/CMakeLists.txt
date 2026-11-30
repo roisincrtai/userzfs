@@ -42,9 +42,15 @@ target_include_directories(rawdisk_exercise PRIVATE ${PROJECT_SOURCE_DIR}/src/li
 target_link_libraries(rawdisk_exercise PRIVATE userzfs_engine)
 set_target_properties(rawdisk_exercise PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 
+# Golden pool images as sparse files, for product tests.
+find_package(ZLIB REQUIRED)
+add_executable(golden_unpack tools/golden_unpack.cpp)
+target_link_libraries(golden_unpack PRIVATE ZLIB::ZLIB)
+set_target_properties(golden_unpack PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+
 find_program(BASH_EXECUTABLE bash REQUIRED)
 add_test(NAME product
          COMMAND ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/product/run.sh
                  $<TARGET_FILE:userzfsd> $<TARGET_FILE:userzfs_cli>)
 set_tests_properties(product PROPERTIES TIMEOUT 300
-    ENVIRONMENT "NBD_PROBE=$<TARGET_FILE:nbd_probe>;UI_PROBE=${CMAKE_BINARY_DIR}/tests/userzfs-ui-probe")
+    ENVIRONMENT "NBD_PROBE=$<TARGET_FILE:nbd_probe>;UI_PROBE=${CMAKE_BINARY_DIR}/tests/userzfs-ui-probe;GOLDEN_UNPACK=$<TARGET_FILE:golden_unpack>;GOLDEN_POOLS=${CMAKE_CURRENT_SOURCE_DIR}/golden/pools")
