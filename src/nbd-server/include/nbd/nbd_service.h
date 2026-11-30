@@ -46,6 +46,7 @@ struct ExportStatus {
     bool readOnly = false;
     bool online = false;
     std::string error;
+    uint64_t readOps = 0, writeOps = 0, bytesRead = 0, bytesWritten = 0;
 };
 
 struct NbdServiceStatus {

@@ -106,6 +106,7 @@ struct Export {
     ExportSpec spec;
     std::unique_ptr<BlockBackend> backend;
     ExportStatus status;
+    std::atomic<uint64_t> bytesRead{0}, bytesWritten{0}, readOps{0}, writeOps{0};
 };
 
 const char* backendName(ExportBackend b) {
@@ -580,6 +581,8 @@ struct NbdService::Impl {
                 }
                 bytesRead.fetch_add(rq.length);
                 readOps.fetch_add(1);
+                e.bytesRead.fetch_add(rq.length);
+                e.readOps.fetch_add(1);
                 if (!s.structured) {
                     if (!simpleReply(c, rq.cookie, 0, buf.data(), buf.size())) return;
                 } else {
@@ -603,6 +606,8 @@ struct NbdService::Impl {
                 if (!err) {
                     bytesWritten.fetch_add(rq.length);
                     writeOps.fetch_add(1);
+                    e.bytesWritten.fetch_add(rq.length);
+                    e.writeOps.fetch_add(1);
                 }
                 if (!replyStatus(c, s, rq, err)) return;
                 break;
@@ -809,6 +814,14 @@ NbdServiceStatus NbdService::status() const {
     s.bytesWritten = d.bytesWritten.load();
     s.readOps = d.readOps.load();
     s.writeOps = d.writeOps.load();
+    for (ExportStatus& es : s.exports) {
+        auto it = d.exports.find(es.name);
+        if (it == d.exports.end()) continue;
+        es.readOps = it->second->readOps.load();
+        es.writeOps = it->second->writeOps.load();
+        es.bytesRead = it->second->bytesRead.load();
+        es.bytesWritten = it->second->bytesWritten.load();
+    }
     return s;
 }
 

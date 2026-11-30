@@ -25,13 +25,17 @@ set(USERZFS_VERSION ${VERSION})
 configure_file(${PLIST_IN} ${APP}/Contents/Info.plist @ONLY)
 file(WRITE ${APP}/Contents/PkgInfo "APPL????")
 
-# Ad-hoc signature, nested code first.
-foreach(item ${APP}/Contents/Frameworks/${LIBNAME} ${APP}/Contents/Frameworks/${DLIBNAME} ${APP})
+# Ad-hoc signature, nested code first; the app itself with its sandbox entitlements.
+foreach(item ${APP}/Contents/Frameworks/${LIBNAME} ${APP}/Contents/Frameworks/${DLIBNAME})
     execute_process(COMMAND codesign --force --sign - ${item} RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
     if(NOT rc EQUAL 0)
         message(WARNING "ad-hoc signing of ${item} failed")
     endif()
 endforeach()
+execute_process(COMMAND codesign --force --sign - --entitlements ${ENTITLEMENTS} ${APP} RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
+if(NOT rc EQUAL 0)
+    message(WARNING "ad-hoc signing of ${APP} failed")
+endif()
 
 file(MAKE_DIRECTORY ${TESTS_DIR})
 file(COPY ${BIN}/userzfs-ui-probe DESTINATION ${TESTS_DIR})

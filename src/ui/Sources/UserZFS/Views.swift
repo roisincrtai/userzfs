@@ -1,69 +1,161 @@
-// Views.swift — UserZFS windows and panes.
+// Views.swift — the UserZFS window: sidebar with the pool tree, detail
+// panes, sheets, confirmations and operation results.
 
 import SwiftUI
 import UserZFSKit
 
-enum Pane: String, CaseIterable, Identifiable {
-    case overview = "Overview"
-    case performance = "Performance"
-    case pools = "Pools"
-    case datasets = "Datasets"
-    case iscsi = "iSCSI"
-    case nbd = "NBD"
-    case smb = "SMB"
-    case log = "Daemon Log"
-
-    var id: String { rawValue }
-
-    var symbol: String {
-        switch self {
-        case .overview: return "gauge.with.dots.needle.33percent"
-        case .performance: return "chart.xyaxis.line"
-        case .pools: return "cylinder.split.1x2"
-        case .datasets: return "folder"
-        case .iscsi: return "externaldrive.connected.to.line.below"
-        case .nbd: return "server.rack"
-        case .smb: return "network"
-        case .log: return "doc.text"
-        }
-    }
-}
+// MARK: - window
 
 struct ContentView: View {
     @Environment(AppModel.self) private var model
-    @State private var selection: Pane? = .overview
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        @Bindable var m = model
         NavigationSplitView {
-            List(Pane.allCases, selection: $selection) { pane in
-                Label(pane.rawValue, systemImage: pane.symbol).tag(pane)
-            }
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190)
-            .safeAreaInset(edge: .bottom) { ConnectionBadge().padding(10) }
+            SidebarView()
+                .navigationSplitViewColumnWidth(min: 240, ideal: 280)
+                .safeAreaInset(edge: .bottom) { ConnectionBadge().padding(10) }
         } detail: {
-            Group {
-                if !model.connected, selection != .log {
-                    DisconnectedView()
-                } else {
-                    switch selection ?? .overview {
-                    case .overview: OverviewView()
-                    case .performance: PerformanceView()
-                    case .pools: PoolsView()
-                    case .datasets: DatasetsView()
-                    case .iscsi: IscsiView()
-                    case .nbd: NbdView()
-                    case .smb: SmbView()
-                    case .log: DaemonLogView()
-                    }
-                }
+            VStack(spacing: 0) {
+                if !model.connected { DisconnectedBar() }
+                if model.needsApply { ApplyBar() }
+                detail.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .navigationTitle(selection?.rawValue ?? "UserZFS")
             .toolbar {
-                ToolbarItem {
+                ToolbarItemGroup {
+                    Menu {
+                        Button("New Pool…") { model.sheet = .createPool }
+                        Button("Import Pool…") { model.sheet = .importPool }
+                        Button("New RAM Disk…") { model.sheet = .createRamDisk }
+                    } label: {
+                        Label("New", systemImage: "plus")
+                    }
+                    Button { openWindow(id: DaemonLogWindow.id) } label: { Label("Daemon Log", systemImage: "doc.text") }
                     Button { Task { await model.refresh() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 }
             }
         }
+        .sheet(item: $m.sheet) { sheet in
+            SheetView(sheet: sheet).environment(model)
+        }
+        .confirmationDialog(confirmTitle, isPresented: confirmBinding, presenting: model.confirmation) { c in
+            confirmButtons(c)
+        } message: { c in
+            Text(confirmMessage(c))
+        }
+        .alert(model.outcome?.ok == true ? "Done" : "Not completed", isPresented: outcomeBinding, presenting: model.outcome) { _ in
+            Button("OK") {}
+        } message: { o in
+            Text(o.message)
+        }
+        .overlay(alignment: .top) {
+            if model.busy { ProgressView().padding(8).background(.regularMaterial, in: Capsule()).padding(.top, 8) }
+        }
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        let sel = model.selection ?? Sidebar.root
+        Group {
+            if let n = Sidebar.value(sel, "pool:") {
+                PoolDetailView(pool: n)
+            } else if let n = Sidebar.value(sel, "ds:") ?? Sidebar.value(sel, "dt:") {
+                DatasetDetailView(name: n)
+            } else if let iqn = Sidebar.value(sel, "target:") {
+                TargetDetailView(iqn: iqn)
+            } else if let (iqn, lun) = Sidebar.lunParts(sel) {
+                LunDetailView(iqn: iqn, lun: lun)
+            } else if let n = Sidebar.value(sel, "export:") {
+                ExportDetailView(name: n)
+            } else if let n = Sidebar.value(sel, "share:") {
+                ShareDetailView(name: n)
+            } else {
+                switch sel {
+                case Sidebar.pools: PoolsView()
+                case Sidebar.datasets: DatasetsListView(type: nil)
+                case Sidebar.filesystems: DatasetsListView(type: .filesystem)
+                case Sidebar.volumes: DatasetsListView(type: .volume)
+                case Sidebar.snapshots: DatasetsListView(type: .snapshot)
+                case Sidebar.sharing: SharingOverviewView()
+                case Sidebar.iscsi: IscsiEditorView()
+                case Sidebar.smb: SmbEditorView()
+                case Sidebar.nbd: NbdEditorView()
+                default: OverviewView()
+                }
+            }
+        }
+        .id(sel)
+    }
+
+    // MARK: confirmations
+
+    private var confirmBinding: Binding<Bool> {
+        Binding(get: { model.confirmation != nil }, set: { if !$0 { model.confirmation = nil } })
+    }
+    private var outcomeBinding: Binding<Bool> {
+        Binding(get: { model.outcome != nil }, set: { if !$0 { model.outcome = nil } })
+    }
+
+    private var confirmTitle: String {
+        switch model.confirmation {
+        case .destroyPool(let n): return "Destroy pool \(n)?"
+        case .removePool(let n): return "Remove \(n) from the configuration?"
+        case .destroyDataset(let n): return "Destroy \(n)?"
+        case .rollback(let n): return "Roll back to \(n)?"
+        case .deleteRamDisk(let n): return "Delete RAM disk \(n)?"
+        case nil: return ""
+        }
+    }
+
+    private func confirmMessage(_ c: Confirmation) -> String {
+        switch c {
+        case .destroyPool: return "All datasets, volumes and snapshots in the pool are destroyed. This cannot be undone."
+        case .removePool: return "The pool is no longer imported at startup. Its devices are left untouched unless you also move its files to the Trash."
+        case .destroyDataset(let n): return n.contains("@") ? "The snapshot is destroyed." : "The dataset, its children and their snapshots are destroyed. This cannot be undone."
+        case .rollback: return "Changes made after the snapshot are lost; later snapshots are destroyed."
+        case .deleteRamDisk: return "Its contents are lost. A RAM disk in use by a pool cannot be deleted."
+        }
+    }
+
+    @ViewBuilder
+    private func confirmButtons(_ c: Confirmation) -> some View {
+        switch c {
+        case .destroyPool(let n):
+            Button("Destroy", role: .destructive) { model.perform(.destroyPool(n)) }
+        case .removePool(let n):
+            Button("Remove") { model.removePoolFromConfiguration(n, trashFiles: false) }
+            if model.config.pools.first(where: { $0.name == n })?.fileFolder != nil {
+                Button("Remove and Move Files to Trash", role: .destructive) { model.removePoolFromConfiguration(n, trashFiles: true) }
+            }
+        case .destroyDataset(let n):
+            Button("Destroy", role: .destructive) { model.perform(.destroy(n, recursive: !n.contains("@"))) }
+        case .rollback(let n):
+            Button("Roll Back", role: .destructive) { model.perform(.rollback(n, destroyLater: true)) }
+        case .deleteRamDisk(let n):
+            Button("Delete", role: .destructive) { model.deleteRamDisk(name: n) }
+        }
+        Button("Cancel", role: .cancel) {}
+    }
+}
+
+struct ApplyBar: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        HStack {
+            Image(systemName: "exclamationmark.circle")
+            if model.configProblems.isEmpty {
+                Text("Configuration changed. Apply it to restart the daemon with the new settings.")
+            } else {
+                Text("Configuration has problems: " + model.configProblems.joined(separator: "; ")).lineLimit(2)
+            }
+            Spacer()
+            Button("Apply") { model.apply() }
+                .keyboardShortcut("s")
+                .disabled(!model.configProblems.isEmpty)
+        }
+        .padding(10)
+        .background(.yellow.opacity(0.18))
     }
 }
 
@@ -72,48 +164,44 @@ struct ConnectionBadge: View {
     var body: some View {
         HStack(spacing: 6) {
             Circle().fill(model.connected ? Color.green : Color.red).frame(width: 8, height: 8)
-            Text(model.connected ? "Connected" : "Not connected").font(.caption)
+            Text(model.connected ? "Daemon running" : "Daemon not reachable").font(.caption)
             Spacer()
         }
     }
 }
 
-struct DisconnectedView: View {
+struct DisconnectedBar: View {
     @Environment(AppModel.self) private var model
     var body: some View {
-        ContentUnavailableView {
-            Label("userzfsd is not reachable", systemImage: "bolt.horizontal.circle")
-        } description: {
-            VStack(spacing: 8) {
-                Text(model.lastError ?? "Connecting…")
-                Text(model.useExternalDaemon ? "Start userzfsd, or check its control socket in Settings."
-                                             : "The app's userzfsd: \(model.daemonState). See Daemon Log.")
-                    .foregroundStyle(.secondary)
-            }
-        } actions: {
+        HStack {
+            Image(systemName: "bolt.horizontal.circle")
+            Text(model.useExternalDaemon ? "userzfsd is not reachable: \(model.lastError ?? "connecting…")"
+                                         : "The daemon is \(model.daemonState). \(model.lastError ?? "")")
+                .lineLimit(2)
+            Spacer()
             Button("Retry") { Task { await model.refresh() } }
-            SettingsLink { Text("Settings…") }
+            if !model.useExternalDaemon { Button("Restart Daemon") { model.apply() } }
         }
+        .padding(10)
+        .background(.red.opacity(0.12))
     }
 }
 
-// MARK: - Overview
+// MARK: - overview
 
 struct OverviewView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         Form {
+            Section { ObjectPerformanceView(key: StatsKey.all) }
             if let s = model.status {
                 Section("Daemon") {
                     LabeledContent("Version", value: model.version?.userzfsd ?? "?")
                     LabeledContent("Pool version", value: model.version.map { String($0.poolVersion) } ?? "?")
                     LabeledContent("Process", value: "pid \(s.pid), \(s.mode)")
                     LabeledContent("Uptime", value: Format.duration(s.uptimeSeconds))
-                    LabeledContent("Configuration", value: s.config)
-                    LabeledContent("Control socket", value: s.controlSocket)
                     LabeledContent("Engine", value: s.engine)
-                    LogLevelPicker(current: s.logLevel)
                 }
                 Section("Services") {
                     ServiceRow(name: "iSCSI", service: s.services.iscsi)
@@ -121,16 +209,22 @@ struct OverviewView: View {
                     ServiceRow(name: "SMB", service: s.services.smb)
                 }
                 Section("Pools") {
-                    if s.pools.isEmpty {
-                        Text("No pools configured").foregroundStyle(.secondary)
-                    }
+                    if s.pools.isEmpty { Text("No pools yet. Use New Pool… to create one.").foregroundStyle(.secondary) }
                     ForEach(s.pools) { p in
-                        LabeledContent(p.name, value: "\(p.devices) device(s) — \(p.state)")
+                        Button { model.selection = Sidebar.pool(p.name) } label: {
+                            LabeledContent(p.name, value: "\(p.devices) device(s) — \(p.state)")
+                        }
+                        .buttonStyle(.plain)
                     }
+                }
+                Section("RAM disks") {
+                    if model.ramDisks.isEmpty { Text("None").foregroundStyle(.secondary) }
+                    ForEach(model.ramDisks) { d in LabeledContent(d.name, value: Format.bytes(d.size)) }
                 }
             }
         }
         .formStyle(.grouped)
+        .navigationTitle("UserZFS")
     }
 }
 
@@ -148,179 +242,18 @@ struct ServiceRow: View {
     }
 }
 
-struct LogLevelPicker: View {
-    @Environment(AppModel.self) private var model
-    let current: String
-    var body: some View {
-        Picker("Log level", selection: Binding(get: { current.lowercased() }, set: { level in
-            Task { await model.setLogLevel(level) }
-        })) {
-            ForEach(["trace", "debug", "info", "warn", "error"], id: \.self) { Text($0.capitalized).tag($0) }
-        }
-    }
-}
+// MARK: - daemon log
 
-// MARK: - Pools and datasets
-
-struct PoolsView: View {
-    @Environment(AppModel.self) private var model
-    var body: some View {
-        if let pools = model.status?.pools, !pools.isEmpty {
-            Table(pools) {
-                TableColumn("Name", value: \.name)
-                TableColumn("Devices") { Text("\($0.devices)") }
-                TableColumn("State", value: \.state)
-            }
-        } else {
-            ContentUnavailableView("No pools", systemImage: "cylinder.split.1x2",
-                                   description: Text("Pools listed in userzfs.yaml appear here. Create and import pools with `zpool` commands in the Console."))
-        }
-    }
-}
-
-struct DatasetsView: View {
-    var body: some View {
-        ContentUnavailableView("No datasets", systemImage: "folder",
-                               description: Text("Datasets appear once a pool is imported."))
-    }
-}
-
-// MARK: - Services
-
-struct IscsiView: View {
-    @Environment(AppModel.self) private var model
-    var body: some View {
-        if let s = model.iscsi {
-            List {
-                Section {
-                    LabeledContent("Portal", value: "\(s.address):\(s.port)")
-                    LabeledContent("State", value: s.running ? "running" : (s.enabled ? "not running" : "disabled"))
-                    if let e = s.error { LabeledContent("Error", value: e) }
-                }
-                ForEach(s.targets) { t in
-                    Section(t.alias.isEmpty ? t.iqn : "\(t.iqn) (\(t.alias))") {
-                        ForEach(t.luns) { l in
-                            LabeledContent("LUN \(l.lun) — \(l.backend)") {
-                                Text("\(Format.bytes(l.size)) · \(l.online ? "online" : "offline")\(l.error.map { " · \($0)" } ?? "")")
-                            }
-                        }
-                        if t.sessions.isEmpty {
-                            Text("No sessions").foregroundStyle(.secondary)
-                        }
-                        ForEach(t.sessions) { se in
-                            LabeledContent(se.initiator, value: "\(se.address) · read \(Format.bytes(se.bytesRead)) · written \(Format.bytes(se.bytesWritten))")
-                        }
-                    }
-                }
-            }
-        } else {
-            ProgressView()
-        }
-    }
-}
-
-struct NbdView: View {
-    @Environment(AppModel.self) private var model
-    var body: some View {
-        if let s = model.nbd {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("\(s.address):\(s.port)\(s.unixSocket.isEmpty ? "" : " · \(s.unixSocket)")").font(.headline)
-                    Spacer()
-                    Text("\(s.connections) connection(s) · read \(Format.bytes(s.bytesRead)) · written \(Format.bytes(s.bytesWritten))")
-                        .foregroundStyle(.secondary)
-                }
-                if let e = s.error { Text(e).foregroundStyle(.red) }
-                Table(s.exports) {
-                    TableColumn("Export", value: \.name)
-                    TableColumn("Backend", value: \.backend)
-                    TableColumn("Size") { Text(Format.bytes($0.size)) }
-                    TableColumn("Block") { Text("\($0.blockSize)") }
-                    TableColumn("Mode") { Text($0.readonly ? "read-only" : "read-write") }
-                    TableColumn("State") { Text($0.online ? "online" : ($0.error ?? "offline")) }
-                    TableColumn("Source", value: \.source)
-                }
-            }
-            .padding()
-        } else {
-            ContentUnavailableView("NBD unavailable", systemImage: "server.rack")
-        }
-    }
-}
-
-struct SmbView: View {
-    @Environment(AppModel.self) private var model
-    var body: some View {
-        if let s = model.smb {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("\(s.address):\(s.port) · \(s.running ? "running" : (s.enabled ? "not running" : "disabled"))").font(.headline)
-                if let e = s.error { Text(e).foregroundStyle(.secondary) }
-                Table(s.shares) {
-                    TableColumn("Share", value: \.name)
-                    TableColumn("Dataset", value: \.dataset)
-                    TableColumn("Mode") { Text($0.readonly ? "read-only" : "read-write") }
-                    TableColumn("State") { Text($0.online ? "online" : ($0.error ?? "offline")) }
-                }
-            }
-            .padding()
-        } else {
-            ProgressView()
-        }
-    }
-}
-
-// MARK: - Performance
-
-struct PerformanceView: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        @Bindable var m = model
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Picker("Source", selection: $m.statsSource) {
-                    ForEach(StatsSource.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 420)
-                Spacer()
-                Text(String(format: "read %.1f MB/s · %.0f IOPS   write %.1f MB/s · %.0f IOPS",
-                            model.rates.readMBps, model.rates.readIops, model.rates.writeMBps, model.rates.writeIops))
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-            Grid(horizontalSpacing: 12, verticalSpacing: 12) {
-                GridRow {
-                    RealtimePlotView(viewModel: model.readMBPlot)
-                    RealtimePlotView(viewModel: model.writeMBPlot)
-                }
-                GridRow {
-                    RealtimePlotView(viewModel: model.readIopsPlot)
-                    RealtimePlotView(viewModel: model.writeIopsPlot)
-                }
-            }
-            if let st = model.latestStats {
-                let c = st.counters(for: model.statsSource)
-                Text("Total: \(c.reads) reads (\(Format.bytes(c.bytesRead))), \(c.writes) writes (\(Format.bytes(c.bytesWritten)))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding()
-    }
-}
-
-// MARK: - Daemon log
-
-struct DaemonLogView: View {
+struct DaemonLogWindow: View {
+    static let id = "daemon-log"
     @Environment(AppModel.self) private var model
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("userzfsd: \(model.useExternalDaemon ? "external" : model.daemonState)").font(.headline)
+                Text("Daemon: \(model.useExternalDaemon ? "external" : model.daemonState)").font(.headline)
                 Spacer()
                 if !model.useExternalDaemon {
-                    Button("Restart") { model.restartManagedDaemon() }
+                    Button("Restart") { model.apply() }
                     Button("Stop") { model.stopManagedDaemon() }
                 }
             }
@@ -337,24 +270,30 @@ struct DaemonLogView: View {
     }
 }
 
-// MARK: - Settings
+// MARK: - app settings (Settings window)
 
-struct SettingsView: View {
+struct AppSettingsView: View {
+    var body: some View {
+        TabView {
+            GeneralSettingsView().tabItem { Label("General", systemImage: "gearshape") }
+            DaemonSettingsView().tabItem { Label("Daemon", systemImage: "server.rack") }
+        }
+        .frame(width: 560, height: 420)
+    }
+}
+
+struct GeneralSettingsView: View {
     @Environment(AppModel.self) private var model
     var body: some View {
         @Bindable var m = model
         Form {
-            Toggle("Connect to an external userzfsd", isOn: $m.useExternalDaemon)
+            Toggle("Connect to an external userzfsd (development)", isOn: $m.useExternalDaemon)
             if model.useExternalDaemon {
                 TextField("Control socket", text: $m.externalSocketPath)
-            } else if let d = model.managedDaemon {
-                LabeledContent("Configuration", value: d.paths.config.path)
-                LabeledContent("Control socket", value: d.paths.socket.path)
             }
             Slider(value: $m.refreshInterval, in: 1...10, step: 1) {
                 Text("Refresh every \(Int(model.refreshInterval)) s")
             }
-            Button("Reconnect") { Task { await model.refresh() } }
         }
         .padding()
     }

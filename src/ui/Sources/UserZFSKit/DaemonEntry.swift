@@ -16,6 +16,14 @@ public enum DaemonEntry {
     public static func runIfRequested(arguments: [String] = CommandLine.arguments) {
         guard arguments.count >= 2, arguments[1] == flag else { return }
         let config = arguments.count >= 3 ? arguments[2] : nil
+        if let config {
+            // the user's chosen folders (bookmarks.plist beside the configuration)
+            let file = URL(fileURLWithPath: config).deletingLastPathComponent().appendingPathComponent("bookmarks.plist")
+            let r = FolderAccess.activateAll(in: file)
+            if !r.failed.isEmpty {
+                FileHandle.standardError.write("UserZFS: no access to \(r.failed.joined(separator: ", ")); choose them again in the app\n".data(using: .utf8)!)
+            }
+        }
         exit(run(config: config, mode: Int32(USERZFSD_MODE_SUBPROCESS)))
     }
 

@@ -197,23 +197,51 @@ public struct DaemonStats: Decodable, Sendable, Equatable {
     public let iscsi: IoCounters
     public let nbd: IoCounters
     public let devices: IoCounters
+    /// Per-object counters keyed "kind:name" (pool:, dataset:, device:, lun:, export:, share:, service:).
+    public let objects: [String: IoCounters]
 
-    public func counters(for source: StatsSource) -> IoCounters {
-        switch source {
-        case .all: return iscsi + nbd
-        case .iscsi: return iscsi
-        case .nbd: return nbd
-        case .devices: return devices
-        }
+    public init(timeMs: Int64, iscsi: IoCounters = .init(), nbd: IoCounters = .init(), devices: IoCounters = .init(),
+                objects: [String: IoCounters] = [:]) {
+        self.timeMs = timeMs
+        self.iscsi = iscsi
+        self.nbd = nbd
+        self.devices = devices
+        self.objects = objects
+    }
+
+    struct Entry: Decodable {
+        let id: String
+        let reads, writes, bytesRead, bytesWritten: Int64
+    }
+    enum CodingKeys: String, CodingKey { case timeMs, iscsi, nbd, devices, objects }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        timeMs = try c.decode(Int64.self, forKey: .timeMs)
+        iscsi = (try? c.decode(IoCounters.self, forKey: .iscsi)) ?? .init()
+        nbd = (try? c.decode(IoCounters.self, forKey: .nbd)) ?? .init()
+        devices = (try? c.decode(IoCounters.self, forKey: .devices)) ?? .init()
+        let entries = (try? c.decode([Entry].self, forKey: .objects)) ?? []
+        var o: [String: IoCounters] = [:]
+        for e in entries { o[e.id] = IoCounters(reads: e.reads, writes: e.writes, bytesRead: e.bytesRead, bytesWritten: e.bytesWritten) }
+        objects = o
+    }
+
+    /// Counters of one object ("all" is every iSCSI and NBD request).
+    public func counters(for key: String) -> IoCounters? {
+        key == StatsKey.all ? iscsi + nbd : objects[key]
     }
 }
 
-public enum StatsSource: String, CaseIterable, Sendable, Identifiable {
-    case all = "iSCSI + NBD"
-    case iscsi = "iSCSI"
-    case nbd = "NBD"
-    case devices = "Devices"
-    public var id: String { rawValue }
+/// Keys of the objects whose I/O the app plots.
+public enum StatsKey {
+    public static let all = "all"
+    public static func pool(_ n: String) -> String { "pool:" + n }
+    public static func dataset(_ n: String) -> String { "dataset:" + n }
+    public static func device(_ spec: String) -> String { "device:" + spec }
+    public static func lun(_ iqn: String, _ lun: Int) -> String { "lun:\(iqn)/\(lun)" }
+    public static func export(_ n: String) -> String { "export:" + n }
+    public static func share(_ n: String) -> String { "share:" + n }
+    public static func service(_ n: String) -> String { "service:" + n }
 }
 
 /// Rates between two samples (per second). Counters that went backwards
@@ -223,10 +251,10 @@ public struct IoRates: Sendable, Equatable {
 
     public init() {}
 
-    public init(from a: DaemonStats, to b: DaemonStats, source: StatsSource) {
+    public init(from a: DaemonStats, to b: DaemonStats, key: String) {
         let dt = Double(b.timeMs - a.timeMs) / 1000
-        guard dt > 0 else { return }
-        let x = a.counters(for: source), y = b.counters(for: source)
+        guard dt > 0, let y = b.counters(for: key) else { return }
+        let x = a.counters(for: key) ?? IoCounters()
         func rate(_ p: Int64, _ q: Int64) -> Double { q >= p ? Double(q - p) / dt : 0 }
         readIops = rate(x.reads, y.reads)
         writeIops = rate(x.writes, y.writes)

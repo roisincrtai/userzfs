@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <map>
 #include <set>
 #include <unistd.h>
 
@@ -521,44 +522,83 @@ Value Daemon::cmdDevice(const std::string& sub, const Value& args) {
 }
 
 Value Daemon::cmdStats() const {
-    auto counters = [](uint64_t ro, uint64_t wo, uint64_t br, uint64_t bw) {
-        Value v = Value::object();
-        v.set("reads", static_cast<long long>(ro));
-        v.set("writes", static_cast<long long>(wo));
-        v.set("bytes_read", static_cast<long long>(br));
-        v.set("bytes_written", static_cast<long long>(bw));
-        return v;
+    struct Io {
+        uint64_t ro = 0, wo = 0, br = 0, bw = 0;
+        void add(uint64_t r, uint64_t w, uint64_t b1, uint64_t b2) { ro += r; wo += w; br += b1; bw += b2; }
+        void add(const Io& o) { add(o.ro, o.wo, o.br, o.bw); }
+        Value json() const {
+            Value v = Value::object();
+            v.set("reads", static_cast<long long>(ro));
+            v.set("writes", static_cast<long long>(wo));
+            v.set("bytes_read", static_cast<long long>(br));
+            v.set("bytes_written", static_cast<long long>(bw));
+            return v;
+        }
     };
+    // Per-object counters, keyed "kind:name": device:SPEC, pool:NAME,
+    // dataset:NAME, target:IQN, lun:IQN/N, export:NAME, share:NAME, pools
+    // (all pools) and service:iscsi|nbd|smb.
+    std::map<std::string, Io> objects;
     Value r = Value::object();
     r.set("time_ms", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                 std::chrono::steady_clock::now() - m_started).count()));
-    uint64_t ro = 0, wo = 0, br = 0, bw = 0;
+    Io iscsiTotal, nbdTotal, devTotal;
     if (m_iscsi) {
         for (const auto& t : m_iscsi->status().targets)
             for (const auto& l : t.luns) {
-                ro += l.readOps;
-                wo += l.writeOps;
-                br += l.bytesRead;
-                bw += l.bytesWritten;
+                Io io;
+                io.add(l.readOps, l.writeOps, l.bytesRead, l.bytesWritten);
+                iscsiTotal.add(io);
+                objects["lun:" + t.iqn + "/" + std::to_string(l.lun)].add(io);
+                objects["target:" + t.iqn].add(io);
+                if (l.backend == "volume" && !l.source.empty()) objects["dataset:" + l.source].add(io);
             }
     }
-    r.set("iscsi", counters(ro, wo, br, bw));
     auto ns = m_nbd ? m_nbd->status() : nbd::NbdServiceStatus{};
-    r.set("nbd", counters(ns.readOps, ns.writeOps, ns.bytesRead, ns.bytesWritten));
+    nbdTotal.add(ns.readOps, ns.writeOps, ns.bytesRead, ns.bytesWritten);
+    for (const auto& e : ns.exports) {
+        Io io;
+        io.add(e.readOps, e.writeOps, e.bytesRead, e.bytesWritten);
+        objects["export:" + e.name].add(io);
+        if (e.backend == "volume" && !e.source.empty()) objects["dataset:" + e.source].add(io);
+    }
     size_t count = 0;
     uzfs_ramdisk_list(nullptr, 0, &count);
     std::vector<uzfs_device_info_t> list(count);
     for (auto& d : list) d.size = sizeof(d);
-    ro = wo = br = bw = 0;
     if (uzfs_ramdisk_list(list.data(), list.size(), &count) == UZFS_OK) {
         for (size_t i = 0; i < count && i < list.size(); ++i) {
-            ro += list[i].reads;
-            wo += list[i].writes;
-            br += list[i].bytes_read;
-            bw += list[i].bytes_written;
+            Io io;
+            io.add(list[i].reads, list[i].writes, list[i].bytes_read, list[i].bytes_written);
+            devTotal.add(io);
+            objects[std::string("device:ram:") + list[i].name].add(io);
         }
     }
-    r.set("devices", counters(ro, wo, br, bw));
+    // A pool's I/O is the I/O of its devices.
+    for (const PoolSection& p : m_config.pools) {
+        Io io;
+        for (const std::string& spec : p.devices) {
+            auto it = objects.find("device:" + spec);
+            if (it != objects.end()) io.add(it->second);
+        }
+        objects["pool:" + p.name].add(io);
+        objects["pools"].add(io);
+    }
+    objects["pools"];
+    for (const auto& sh : m_config.smb.shares) objects["share:" + sh.name];  // no SMB I/O yet
+    objects["service:iscsi"] = iscsiTotal;
+    objects["service:nbd"] = nbdTotal;
+    objects["service:smb"];
+    r.set("iscsi", iscsiTotal.json());
+    r.set("nbd", nbdTotal.json());
+    r.set("devices", devTotal.json());
+    Value obj = Value::array();
+    for (const auto& [k, v] : objects) {
+        Value o = v.json();
+        o.set("id", k);
+        obj.push(o);
+    }
+    r.set("objects", obj);
     return r;
 }
 

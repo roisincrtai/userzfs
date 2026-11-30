@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# covers: UI-001 UI-002 UI-007 UI-008
+# covers: UI-001 UI-002 UI-005 UI-007 UI-008 UI-009 UI-010
 #
 # ui.sh — the UserZFS app: its Swift control client against the real
 # daemon, and the app bundle produced by the build (macOS only).
@@ -51,8 +51,19 @@ if [[ -f "$APP/Contents/Resources/userzfs.yaml" ]]; then ok "app bundles the con
 
 # The app's way of running the daemon: it relaunches itself with
 # --start-userzfs, and that subprocess calls start_userzfs() (subprocess mode).
-# The support directory must be short enough for a Unix socket path.
-SUP=$(mktemp -d /tmp/uzsup.XXXXXX)
+# The app is sandboxed, and so is that subprocess: its support directory must
+# be inside the app's container (made on first launch).
+CONTAINER="$HOME/Library/Containers/com.cetuslab.userzfs.ui/Data"
+if [[ ! -d "$CONTAINER" ]]; then
+    "$APP/Contents/MacOS/UserZFS" --start-userzfs /nonexistent/userzfs.yaml > /dev/null 2>&1
+fi
+if [[ -d "$CONTAINER/tmp" ]]; then ok "app sandbox container exists"; else bad "app sandbox container exists" "$CONTAINER"; fi
+if codesign -d --entitlements - "$APP" 2>/dev/null | grep -q "com.apple.security.app-sandbox"; then
+    ok "app is signed with the App Sandbox entitlement"
+else
+    bad "app is signed with the App Sandbox entitlement"
+fi
+SUP=$(mktemp -d "$CONTAINER/tmp/t.XXXXXX")
 expect "managed child daemon: start, status, stop, restart" 0 "$UI_PROBE" --managed "$APP/Contents/MacOS/UserZFS" "$SUP"
 contains "runs in subprocess mode" "subprocess mode, not detached"
 contains "watches its parent" "watches its parent"
@@ -64,8 +75,21 @@ else
     bad "child daemon stops when its parent dies (app crash)" "pid '$CHILD' still alive: $OUT"
     [[ -n "$CHILD" ]] && kill -9 "$CHILD" 2>/dev/null
 fi
-if [[ ! -e "$SUP/run/userzfsd.sock" ]]; then ok "orphaned daemon cleaned up its socket"; else bad "orphaned daemon cleaned up its socket"; fi
-rm -rf "$SUP"
+if [[ ! -e "$SUP/run/userzfsd.sock" && ! -e "$CONTAINER/tmp/userzfs-run/userzfsd.sock" ]]; then ok "orphaned daemon cleaned up its socket"; else bad "orphaned daemon cleaned up its socket"; fi
+/bin/rm -rf "$SUP"
+
+# The app's own configuration: every section the app edits, written as YAML
+# by the app model, checked by userzfsd -t and run by the app's daemon.
+SUP=$(mktemp -d "$CONTAINER/tmp/c.XXXXXX")
+expect "app configuration runs in the app's daemon" 0 "$UI_PROBE" --app-config "$APP/Contents/MacOS/UserZFS" "$SUP"
+contains "configuration validates" "sample configuration validates"
+contains "RAM disks created" "RAM disks from the app configuration exist"
+contains "NBD exports" "NBD exports from the app configuration"
+contains "iSCSI LUNs" "iSCSI target and LUNs from the app configuration"
+contains "scan finds pool file" "scan finds the pool file in the scan folder"
+contains "daemon is sandboxed" "cannot open a file outside the container"
+expect "userzfsd -t accepts the YAML the app wrote" 0 "$DAEMON" -t -c "$SUP/userzfs.yaml"
+/bin/rm -rf "$SUP"
 ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist" 2>/dev/null)
 if [[ "$ID" == "com.cetuslab.userzfs.ui" ]]; then ok "bundle identifier com.cetuslab.userzfs.ui"; else bad "bundle identifier" "got '$ID'"; fi
 NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$APP/Contents/Info.plist" 2>/dev/null)

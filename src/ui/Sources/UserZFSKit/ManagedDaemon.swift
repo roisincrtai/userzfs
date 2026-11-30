@@ -12,7 +12,22 @@ public final class ManagedDaemon: @unchecked Sendable {
     public struct Paths: Sendable, Equatable {
         public var supportDirectory: URL
         public var config: URL { supportDirectory.appendingPathComponent("userzfs.yaml") }
-        public var runDirectory: URL { supportDirectory.appendingPathComponent("run") }
+        /// support/run, or — when a socket path there would be too long, as in
+        /// the app sandbox's container — a short folder in the temporary directory.
+        public var runDirectory: URL {
+            let run = supportDirectory.appendingPathComponent("run")
+            if run.appendingPathComponent("userzfsd.sock").path.utf8.count <= Self.maxSocketPath { return run }
+            // stay in the same app container (the sandboxed daemon can reach nothing else)
+            let p = supportDirectory.path
+            if let c = p.range(of: "/Library/Containers/"), let data = p.range(of: "/Data/", range: c.upperBound..<p.endIndex) {
+                return URL(fileURLWithPath: String(p[..<data.upperBound]) + "tmp/userzfs-run")
+            }
+            return URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("userzfs-run")
+        }
+        /// sun_path holds 104 bytes including the terminating NUL.
+        public static let maxSocketPath = 103
+        /// Security-scoped bookmarks of folders and files the user chose.
+        public var bookmarks: URL { supportDirectory.appendingPathComponent("bookmarks.plist") }
         public var socket: URL { runDirectory.appendingPathComponent("userzfsd.sock") }
         public var pidFile: URL { runDirectory.appendingPathComponent("userzfsd.pid") }
         public var stateDirectory: URL { supportDirectory.appendingPathComponent("state") }
@@ -41,6 +56,9 @@ public final class ManagedDaemon: @unchecked Sendable {
     public let launchArguments: [String]
     public let paths: Paths
     public let template: String?
+    /// When set, written as the configuration on every start (the app's own
+    /// configuration); otherwise a missing configuration is made from `template`.
+    public var configText: String?
 
     private let lock = NSLock()
     private var process: Process?
@@ -89,11 +107,12 @@ public final class ManagedDaemon: @unchecked Sendable {
         let fm = FileManager.default
         try fm.createDirectory(at: paths.runDirectory, withIntermediateDirectories: true)
         try fm.createDirectory(at: paths.stateDirectory, withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: paths.config.path) {
+        if let configText {
+            try configText.write(to: paths.config, atomically: true, encoding: .utf8)
+        } else if !fm.fileExists(atPath: paths.config.path) {
             try Self.makeConfig(template: template, paths: paths).write(to: paths.config, atomically: true, encoding: .utf8)
         }
-        let maxSocketPath = 103
-        if paths.socket.path.utf8.count > maxSocketPath {
+        if paths.socket.path.utf8.count > Paths.maxSocketPath {
             throw ControlError.connect("control socket path too long (\(paths.socket.path.utf8.count) bytes): \(paths.socket.path)")
         }
     }

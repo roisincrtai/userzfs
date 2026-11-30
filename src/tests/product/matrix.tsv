@@ -328,7 +328,7 @@ UI-001	ui	UserZFSKit control client talks to userzfsd (status, services, console
 UI-002	ui	UserZFS.app bundle built and signed (bundle id com.cetuslab.userzfs.ui)	M0	ui.sh
 UI-003	ui	pool management in the app (create, import, export, scrub, status)	M3	-
 UI-004	ui	dataset and volume management in the app (create, snapshot, clone, properties)	M6	-
-UI-005	ui	iSCSI, NBD and SMB configuration from the app	M5	-
+UI-005	ui	iSCSI, NBD and SMB configuration from the app (app model → YAML → daemon)	M0	ui.sh
 UI-006	ui	app UI automation tests (launch, navigate every pane)	M3	-
 UI-007	ui	app runs its daemon as a subprocess of itself calling start_userzfs() (subprocess mode) and stops it on quit	M0	ui.sh
 UI-008	ui	child userzfsd stops by itself when the app dies	M0	ui.sh
@@ -338,3 +338,5 @@ DEV-003	device	pool device status: available / unavailable per configured device
 DEV-004	device	raw disk devices (/dev/rdiskN, block devices): probe, I/O, flush, discard	M1	-
 DEV-005	device	pools on RAM disks and files: create, import, export (quick test pools)	M3	-
 DEV-006	device	device scan limited to named devices and folders of vdev files (CLI; no /dev sweep)	M0	devices.sh
+UI-009	ui	app runs in the App Sandbox; its daemon subprocess is sandboxed too and reaches only the container and chosen folders	M0	ui.sh
+UI-010	ui	app writes its own userzfs.yaml (compatible with userzfsd -t) in its container	M0	ui.sh

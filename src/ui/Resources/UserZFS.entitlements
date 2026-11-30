@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- UserZFS runs in the App Sandbox; its daemon is the same app relaunched and gets the same sandbox. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- iSCSI, NBD and SMB listeners -->
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- pool files, scan folders and image files the user chooses (Documents or anywhere else) -->
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<!-- keep that access across launches, for the app and its daemon -->
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
+	<!-- disks the user names as pool devices or scan locations (/dev/diskN, /dev/rdiskN) -->
+	<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+	<array>
+		<string>/dev/</string>
+	</array>
+</dict>
+</plist>

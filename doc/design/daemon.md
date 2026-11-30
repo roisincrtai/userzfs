@@ -114,7 +114,7 @@ served concurrently, one thread per connection.
 | `daemon.ping` | — | `{pong: true}` |
 | `daemon.version` | — | daemon, library and ABI versions, pool version |
 | `daemon.status` | — | pid, uptime, mode, config, pools, service states |
-| `daemon.stats` | — | cumulative I/O counters (operations, bytes) for iSCSI, NBD and devices, with a timestamp; clients derive rates |
+| `daemon.stats` | — | cumulative I/O counters (operations, bytes) for iSCSI, NBD and devices, plus `objects`: one entry per device, pool, dataset, target, LUN, export, share and service (`id` = `kind:name`, see [ui.md](ui.md)); with a timestamp; clients derive rates |
 | `daemon.log_level` | `level` (optional) | current level |
 | `daemon.shutdown` | — | stops the daemon after replying |
 | `ramdisk.create` / `ramdisk.destroy` / `ramdisk.list` | `name`, `size`, `sector_size` | RAM disks of the daemon |

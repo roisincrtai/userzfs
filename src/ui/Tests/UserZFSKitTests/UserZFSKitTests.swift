@@ -89,6 +89,120 @@ final class UserZFSKitTests: XCTestCase {
         XCTAssertFalse(DaemonEntry.libraryCandidates().isEmpty)
     }
 
+    func testSizes() {
+        XCTAssertEqual(AppConfig.bytes("4096"), 4096)
+        XCTAssertEqual(AppConfig.bytes("64M"), 64 << 20)
+        XCTAssertEqual(AppConfig.bytes("1g"), 1 << 30)
+        XCTAssertEqual(AppConfig.bytes("2GiB"), 2 << 30)
+        XCTAssertEqual(AppConfig.bytes("1KB"), 1024)
+        XCTAssertNil(AppConfig.bytes(""))
+        XCTAssertNil(AppConfig.bytes("1.5G"))
+        XCTAssertNil(AppConfig.bytes("99999999999P"))
+    }
+
+    func testAppConfigValidation() {
+        var c = AppConfig()
+        XCTAssertTrue(c.validate().isEmpty)
+        c.ramdisks = [.init(name: "r0", size: "64M"), .init(name: "r0", size: "1M"), .init(name: "bad name", size: "64M")]
+        c.pools = [.init(name: "m", layout: .mirror, devices: ["ram:r0"]), .init(name: "z", layout: .raidz2, devices: ["a", "b"])]
+        var t = AppConfig.Target(iqn: "target")
+        t.auth = "mutual_chap"
+        t.chapUser = "u"
+        t.chapSecret = "123456789012"
+        t.luns = [.init(lun: 0), .init(lun: 0)]
+        c.iscsi.targets = [t]
+        var e = AppConfig.Export(name: "e")
+        e.backend = .file
+        e.blockSize = 1024
+        c.nbd.exports = [e]
+        c.nbd.port = 0
+        let p = c.validate().joined(separator: "\n")
+        for needle in ["defined twice", "invalid name", "at least 64M", "mirror needs at least 2", "raidz2 needs at least",
+                       "not an iqn.", "mutual CHAP", "LUN 0 is defined twice", "needs a path", "block size", "ports"] {
+            XCTAssertTrue(p.contains(needle), "missing problem '\(needle)' in:\n\(p)")
+        }
+        XCTAssertFalse(p.contains("target 'target': CHAP needs"))
+    }
+
+    func testAppConfigYaml() throws {
+        let paths = ManagedDaemon.Paths(supportDirectory: URL(fileURLWithPath: "/tmp/uz app"))
+        var c = AppConfig()
+        c.ramdisks = [.init(name: "r0", size: "1G", sectorSize: 4096)]
+        c.scan = ["/tmp/pools"]
+        c.pools = [.init(name: "tank", layout: .mirror, devices: ["ram:r0", "/tmp/pools/a.img"])]
+        var t = AppConfig.Target(iqn: "iqn.2026-11.com.example:t")
+        t.alias = "say \"hi\"\\"
+        var l = AppConfig.Lun(lun: 3)
+        l.backend = .volume
+        l.volume = "tank/vol"
+        t.luns = [l]
+        c.iscsi.targets = [t]
+        c.smb.shares = [.init(name: "s", dataset: "tank/fs")]
+        let y = c.yaml(paths: paths)
+        XCTAssertTrue(y.contains("control_socket: \"/tmp/uz app/run/userzfsd.sock\""))
+        XCTAssertTrue(y.contains("  - name: \"r0\"\n    size: \"1G\"\n    sector_size: 4096\n"))
+        XCTAssertTrue(y.contains("scan:\n  - \"/tmp/pools\"\n"))
+        XCTAssertTrue(y.contains("      - \"ram:r0\"\n      - \"/tmp/pools/a.img\"\n"))
+        XCTAssertTrue(y.contains("alias: \"say \\\"hi\\\"\\\\\""))
+        XCTAssertTrue(y.contains("backend: volume\n          volume: \"tank/vol\""))
+        XCTAssertTrue(y.contains("exports: []"))
+        XCTAssertTrue(y.contains("dataset: \"tank/fs\""))
+        XCTAssertFalse(y.contains("\t"))
+        // round trip through the app's JSON store
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("uzcfg-\(getpid()).json")
+        try c.save(to: url)
+        XCTAssertEqual(AppConfig.load(from: url), c)
+        try? FileManager.default.removeItem(at: url)
+        XCTAssertEqual(AppConfig.load(from: URL(fileURLWithPath: "/nonexistent.json")), AppConfig())
+    }
+
+    func testDatasetTrees() throws {
+        let json = """
+        {"datasets": [
+          {"name": "tank", "type": "filesystem", "used": 100},
+          {"name": "tank@base", "type": "snapshot"},
+          {"name": "tank/vol", "type": "volume", "volsize": 1073741824},
+          {"name": "tank/fs", "type": "filesystem"},
+          {"name": "tank/fs/child", "type": "filesystem", "origin": "tank/fs@s1"},
+          {"name": "tank/fs@s1", "type": "snapshot"},
+          {"name": "tank/fs@s0", "type": "snapshot"},
+          {"name": "other", "type": "filesystem"}
+        ]}
+        """
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        let listing = try d.decode(DatasetListing.self, from: Data(json.utf8))
+        let trees = DatasetNode.trees(listing.datasets)
+        XCTAssertEqual(Set(trees.keys), ["tank", "other"])
+        XCTAssertEqual(trees["tank"]?.map(\.id), ["tank/fs", "tank/vol", "tank@base"])
+        let fs = try XCTUnwrap(trees["tank"]?.first)
+        XCTAssertEqual(fs.children.map(\.id), ["tank/fs/child", "tank/fs@s0", "tank/fs@s1"])
+        XCTAssertEqual(fs.children[1].info.shortName, "s0")
+        XCTAssertEqual(fs.children[0].info.parent, "tank/fs")
+        XCTAssertEqual(fs.children[0].info.pool, "tank")
+        XCTAssertEqual(trees["other"]?.count, 0)
+    }
+
+    func testOperations() {
+        XCTAssertEqual(ZfsOperation.createPool("tank", layout: .raidz1, devices: ["a", "b", "c"], properties: ["ashift": "12"]).commandLine,
+                       "zpool create -o ashift=12 tank raidz1 a b c")
+        XCTAssertEqual(ZfsOperation.createPool("t", layout: .stripe, devices: ["a"]).argv, ["t", "a"])
+        XCTAssertEqual(ZfsOperation.importPool("t", searchDirectories: ["/p"], readOnly: true).argv, ["-d", "/p", "-o", "readonly=on", "t"])
+        XCTAssertEqual(ZfsOperation.importPool(nil, searchDirectories: ["/p", "/q"]).argv, ["-d", "/p", "-d", "/q"])
+        XCTAssertEqual(ZfsOperation.scrub("t", stop: true).argv, ["-s", "t"])
+        XCTAssertEqual(ZfsOperation.scrub("t", pause: true).argv, ["-p", "t"])
+        XCTAssertEqual(ZfsOperation.createVolume("t/v", size: "10G", blockSize: "16K", sparse: true, properties: ["compression": "lz4"]).commandLine,
+                       "zfs create -p -s -b 16K -o compression=lz4 -V 10G t/v")
+        XCTAssertEqual(ZfsOperation.createFilesystem("t/f", properties: ["casesensitivity": "insensitive", "compression": "zstd"]).argv,
+                       ["-p", "-o", "casesensitivity=insensitive", "-o", "compression=zstd", "t/f"])
+        XCTAssertEqual(ZfsOperation.snapshot("t", name: "s", recursive: true).command, "zfs.snapshot")
+        XCTAssertEqual(ZfsOperation.snapshot("t", name: "s", recursive: true).argv, ["-r", "t@s"])
+        XCTAssertEqual(ZfsOperation.clone("t@s", to: "t/c").argv, ["-p", "t@s", "t/c"])
+        XCTAssertEqual(ZfsOperation.hold("t@s", tag: "k").argv, ["k", "t@s"])
+        XCTAssertEqual(ZfsOperation.setProperty("t", "atime", "off").argv, ["atime=off", "t"])
+        XCTAssertEqual(ZfsOperation.destroy("t/f", recursive: true).commandLine, "zfs destroy -r t/f")
+    }
+
     func testUnreachableSocket() {
         let client = ControlClient(socketPath: "/nonexistent/userzfsd.sock")
         XCTAssertThrowsError(try client.ping()) { error in

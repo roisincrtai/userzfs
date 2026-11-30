@@ -49,7 +49,7 @@ APP="$DIST/UserZFS.app"
 /bin/rm -rf "$APP"
 /usr/bin/ditto --norsrc --noextattr --noqtn "$APP_SRC" "$APP"
 for lib in "$APP"/Contents/Frameworks/*.dylib; do sign "$lib"; done
-sign "$APP"
+sign --entitlements "$SRC/src/ui/Resources/UserZFS.entitlements" "$APP"
 /usr/bin/codesign --verify --deep --strict "$APP"
 echo "app:   $APP (signed: $IDENTITY)"
 
