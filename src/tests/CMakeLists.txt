@@ -8,6 +8,10 @@ add_executable(userzfs_unit_tests
     unit/test_main.cpp
     unit/test_yaml_json.cpp
     unit/test_components.cpp
+    unit/test_codec_nvlist.cpp
+    unit/test_codec_checksum.cpp
+    unit/test_codec_compress.cpp
+    unit/test_codec_features.cpp
     ${PROJECT_SOURCE_DIR}/src/userzfsd/config.cpp
 )
 target_include_directories(userzfs_unit_tests PRIVATE
@@ -15,7 +19,7 @@ target_include_directories(userzfs_unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/iscsi-target/common)
 target_compile_definitions(userzfs_unit_tests PRIVATE USERZFS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(userzfs_unit_tests PRIVATE
-    userzfs userzfs_common userzfs_iscsi_target userzfs_smbfs Threads::Threads)
+    userzfs userzfs_engine userzfs_common userzfs_iscsi_target userzfs_smbfs Threads::Threads)
 
 set_target_properties(userzfs_unit_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 

@@ -283,4 +283,6 @@ The total is 168 bytes.
 
 ## 8. Open questions
 
-None yet.
+| # | Question | Status |
+|---|---|---|
+| Q1 | XDR arrays with `nelem` = 0: §4.2 says the value is absent. Do some producers still write the 4-byte count word for empty variable arrays? Readers tolerate either form (they skip to the end of the pair); writers omit it. Confirm against golden pools. | open (M0) |

@@ -44,8 +44,8 @@ std::string describeMismatch(const A& a, const B& b) {
 
 #define CHECK_EQ(actual, expected)                                                  \
     do {                                                                            \
-        auto&& _a = (actual);                                                       \
-        auto&& _b = (expected);                                                     \
+        const auto _a = (actual);                                                   \
+        const auto _b = (expected);                                                 \
         if (!(_a == _b)) uzt::fail(__FILE__, __LINE__, #actual ": " + uzt::describeMismatch(_a, _b)); \
     } while (0)
 
