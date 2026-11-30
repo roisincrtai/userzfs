@@ -332,3 +332,8 @@ UI-005	ui	iSCSI, NBD and SMB configuration from the app	M5	-
 UI-006	ui	app UI automation tests (launch, navigate every pane)	M3	-
 UI-007	ui	app runs its daemon as a subprocess of itself calling start_userzfs() (subprocess mode) and stops it on quit	M0	ui.sh
 UI-008	ui	child userzfsd stops by itself when the app dies	M0	ui.sh
+DEV-001	device	RAM disks: create, list, destroy through userzfs_cli; ramdisks section of userzfs.yaml	M0	devices.sh
+DEV-002	device	file devices: mkfile, probe, file-backed vdevs	M0	devices.sh
+DEV-003	device	pool device status: available / unavailable per configured device	M0	devices.sh
+DEV-004	device	raw disk devices (/dev/rdiskN, block devices): probe, I/O, flush, discard	M1	-
+DEV-005	device	pools on RAM disks and files: create, import, export (quick test pools)	M3	-

@@ -17,9 +17,9 @@ Implementations:
 
 | Device | Use |
 |---|---|
-| `FileDevice` | regular file (pre-sized or sparse); hole punching for discard |
+| `FileDevice` | regular file (created sparse with `mkfile`); hole punching for discard |
 | `DiskDevice` | raw block device; geometry from platform ioctls |
-| `MemoryDevice` | tests |
+| `MemoryDevice` | RAM disks: sparse memory, named and managed by the device registry (`ram:NAME`), for quick test pools |
 | `FaultDevice` | wraps another device to inject errors, latency, torn writes, and loss of unflushed writes |
 
 Each device has a submission queue drained by I/O executor workers. The queue

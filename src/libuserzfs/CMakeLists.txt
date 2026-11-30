@@ -12,6 +12,7 @@ add_library(userzfs_engine STATIC
     src/codec/checksum.cpp
     src/codec/compress.cpp
     src/codec/features.cpp
+    src/platform/device.cpp
 )
 target_include_directories(userzfs_engine
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)

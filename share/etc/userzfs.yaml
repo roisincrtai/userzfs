@@ -15,12 +15,20 @@ engine:
   io_threads: 0           # 0 = automatic
   cpu_threads: 0          # 0 = automatic
 
-# Pools imported at startup. Devices are files or raw disks.
+# RAM disks created at startup (lost when the daemon stops), for quick tests.
+# Use them as pool devices with "ram:NAME".
+ramdisks: []
+#  - name: r0
+#    size: 1G
+#    sector_size: 512     # or 4096
+
+# Pools imported at startup. Devices: files, raw disks (/dev/...), ram:NAME.
 pools: []
 #  - name: tank
 #    devices:
 #      - /dev/disk4
 #      - /srv/userzfs/tank-1.img
+#      - ram:r0
 #    import: true
 #    readonly: false
 

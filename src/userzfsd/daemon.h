@@ -44,6 +44,9 @@ private:
     json::Value cmdSmbStatus() const;
     json::Value cmdNbdStatus() const;
     json::Value cmdLogLevel(const json::Value& args);
+    json::Value cmdRamDisk(const std::string& sub, const json::Value& args);
+    json::Value cmdDevice(const std::string& sub, const json::Value& args);
+    json::Value poolDevices(const PoolSection& p) const;
 
     Config m_config;
     std::string m_mode;

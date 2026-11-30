@@ -24,6 +24,12 @@ struct EngineSection {
     unsigned cpuThreads = 0;
 };
 
+struct RamDiskSection {
+    std::string name;
+    unsigned long long size = 0;
+    unsigned sectorSize = 512;
+};
+
 struct PoolSection {
     std::string name;
     std::vector<std::string> devices;
@@ -35,6 +41,7 @@ struct Config {
     std::string path;  // file the config was loaded from
     DaemonSection daemon;
     EngineSection engine;
+    std::vector<RamDiskSection> ramdisks;
     std::vector<PoolSection> pools;
     iscsi::IscsiServiceConfig iscsi;
     nbd::NbdServiceConfig nbd;

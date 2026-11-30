@@ -41,6 +41,9 @@ void usage(FILE* out) {
         "  daemon ping|version|status|log-level [LEVEL]|shutdown\n"
         "  iscsi status\n"
         "  nbd status\n"
+        "  ramdisk create NAME SIZE [--sector 4096] | destroy NAME | list\n"
+        "  device probe SPEC          (ram:NAME, /dev/..., or a file)\n"
+        "  mkfile SIZE PATH           sparse file for a file vdev\n"
         "  smb status\n"
         "\n"
         "options:\n"
@@ -111,8 +114,12 @@ void printStatus(const Value& r) {
     std::printf("engine       %s\n", r.get("engine").asString().c_str());
     const auto& pools = r.get("pools").items();
     std::printf("pools        %zu configured\n", pools.size());
-    for (const Value& p : pools)
+    for (const Value& p : pools) {
         std::printf("  %-12s %s\n", p.get("name").asString().c_str(), p.get("state").asString().c_str());
+        for (const Value& d : p.get("device_status").items())
+            std::printf("    %-24s %s%s\n", d.get("spec").asString().c_str(), d.get("state").asString().c_str(),
+                        d.has("error") ? (" (" + d.get("error").asString() + ")").c_str() : "");
+    }
     const Value& svc = r.get("services");
     for (const char* name : {"iscsi", "nbd", "smb"}) {
         const Value& s = svc.get(name);
@@ -187,6 +194,14 @@ void printNbd(const Value& r) {
     }
 }
 
+void printDevices(const Value& list) {
+    std::printf("%-20s %-7s %-9s %-7s %-12s %s\n", "NAME", "KIND", "SIZE", "SECTOR", "READ", "WRITTEN");
+    for (const Value& d : list.items())
+        std::printf("%-20s %-7s %-9s %-7lld %-12s %s\n", d.get("name").asString().c_str(), d.get("kind").asString().c_str(),
+                    humanSize(d.get("size").asInt()).c_str(), static_cast<long long>(d.get("logical_sector").asInt()),
+                    humanSize(d.get("bytes_read").asInt()).c_str(), humanSize(d.get("bytes_written").asInt()).c_str());
+}
+
 void printGeneric(const Value& r) {
     for (const auto& [k, v] : r.members()) std::printf("%-14s %s\n", k.c_str(), describe(v).c_str());
 }
@@ -245,6 +260,32 @@ int main(int argc, char** argv) {
         if (sub == "log-level" && args.size() > 2) a.set("level", args[2]);
         request = control::makeRequest("daemon." + (sub == "log-level" ? std::string("log_level") : sub), a);
         kind = "daemon." + sub;
+    } else if (group == "ramdisk" && (sub == "list" || sub == "create" || sub == "destroy")) {
+        Value a = Value::object();
+        if (sub == "create") {
+            if (args.size() < 4) { std::fprintf(stderr, "usage: userzfs_cli ramdisk create NAME SIZE [--sector 4096]\n"); return 2; }
+            a.set("name", args[2]);
+            a.set("size", args[3]);
+            if (args.size() >= 6 && args[4] == "--sector") a.set("sector_size", std::atoll(args[5].c_str()));
+        } else if (sub == "destroy") {
+            if (args.size() < 3) { std::fprintf(stderr, "usage: userzfs_cli ramdisk destroy NAME\n"); return 2; }
+            a.set("name", args[2]);
+        }
+        request = control::makeRequest("ramdisk." + sub, a);
+        kind = "ramdisk." + sub;
+    } else if (group == "device" && sub == "probe") {
+        if (args.size() < 3) { std::fprintf(stderr, "usage: userzfs_cli device probe SPEC\n"); return 2; }
+        Value a = Value::object();
+        a.set("spec", args[2]);
+        request = control::makeRequest("device.probe", a);
+        kind = "device.probe";
+    } else if (group == "mkfile") {
+        if (args.size() < 3) { std::fprintf(stderr, "usage: userzfs_cli mkfile SIZE PATH\n"); return 2; }
+        Value a = Value::object();
+        a.set("size", args[1]);
+        a.set("path", args[2]);
+        request = control::makeRequest("device.mkfile", a);
+        kind = "device.mkfile";
     } else if ((group == "iscsi" || group == "smb" || group == "nbd") && sub == "status") {
         request = control::makeRequest(group + ".status");
         kind = group + ".status";
@@ -288,6 +329,17 @@ int main(int argc, char** argv) {
     else if (kind == "iscsi.status") printIscsi(r);
     else if (kind == "smb.status") printSmb(r);
     else if (kind == "nbd.status") printNbd(r);
+    else if (kind == "ramdisk.list") {
+        if (r.get("ramdisks").items().empty()) std::printf("no RAM disks\n");
+        else printDevices(r.get("ramdisks"));
+    } else if (kind == "ramdisk.create") std::printf("RAM disk %s created\n", args[2].c_str());
+    else if (kind == "ramdisk.destroy") std::printf("RAM disk %s destroyed\n", args[2].c_str());
+    else if (kind == "device.mkfile") std::printf("created %s (%s)\n", args[2].c_str(), args[1].c_str());
+    else if (kind == "device.probe") {
+        Value one = Value::array();
+        one.push(r);
+        printDevices(one);
+    }
     else if (kind == "zpool.list" || kind == "zpool.status" || kind == "zpool.iostat") {
         if (r.get("pools").items().empty()) std::printf("no pools available\n");
     } else if (kind == "zfs.list") {

@@ -78,7 +78,8 @@ Unknown keys are errors, so typos are caught.
 |---|---|
 | `daemon` | `control_socket`, `pid_file`, `log_file` (empty: stderr or syslog), `log_level` (trace, debug, info, warn, error), `state_dir` |
 | `engine` | `memory_limit` (size; 0 = automatic), `io_threads`, `cpu_threads` |
-| `pools[]` | `name`, `devices` (files or raw disks), `import` (at startup), `readonly` |
+| `ramdisks[]` | `name`, `size` (≥ 64M), `sector_size` (512 or 4096): RAM disks created at startup for quick tests |
+| `pools[]` | `name`, `devices` (files, raw disks under `/dev`, or `ram:NAME`), `import` (at startup), `readonly` |
 | `iscsi` | `enabled`, `portal {address, port}`, `negotiation {max_recv_data_segment_length, max_burst_length, first_burst_length, initial_r2t, immediate_data, header_digest, data_digest}`, `targets[]` |
 | `iscsi.targets[]` | `iqn`, `alias`, `auth {method: none, chap or mutual_chap; user, secret, mutual_user, mutual_secret}`, `luns[]` |
 | `iscsi.targets[].luns[]` | `lun`, `backend` (ram, file, volume), `path`, `volume`, `size`, `block_size` (512 or 4096), `readonly`, `alias` |
@@ -114,6 +115,9 @@ served concurrently, one thread per connection.
 | `daemon.status` | — | pid, uptime, mode, config, pools, service states |
 | `daemon.log_level` | `level` (optional) | current level |
 | `daemon.shutdown` | — | stops the daemon after replying |
+| `ramdisk.create` / `ramdisk.destroy` / `ramdisk.list` | `name`, `size`, `sector_size` | RAM disks of the daemon |
+| `device.probe` | `spec` | size, sectors, kind, I/O counters of a device |
+| `device.mkfile` | `path`, `size` | creates a sparse file vdev |
 | `iscsi.status` | — | portal, targets, LUNs, sessions |
 | `smb.status` | — | listener, shares, sessions |
 | `nbd.status` | — | listeners, exports, connections, traffic |
@@ -138,6 +142,9 @@ userzfs_cli [-s socket | -c config] [--json] <group> <command> [args...]
 | `daemon` | `ping`, `version`, `status`, `log-level [LEVEL]`, `shutdown` |
 | `iscsi` | `status` (runtime target/LUN management comes with M5) |
 | `nbd` | `status` |
+| `ramdisk` | `create NAME SIZE [--sector 4096]`, `destroy NAME`, `list` |
+| `device` | `probe SPEC` |
+| `mkfile` | `SIZE PATH`: sparse file for a file vdev |
 | `smb` | `status` (share management comes with M8) |
 
 Socket lookup: `-s`, then `daemon.control_socket` from `-c config`, then

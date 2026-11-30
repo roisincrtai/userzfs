@@ -52,6 +52,25 @@ void loadEngine(const Node& n, EngineSection& e) {
     e.cpuThreads = static_cast<unsigned>(n.getInt("cpu_threads", e.cpuThreads));
 }
 
+void loadRamDisks(const Node& n, std::vector<RamDiskSection>& out) {
+    if (n.isNull()) return;
+    if (!n.isSeq()) bad(n, "ramdisks: expected a list");
+    std::set<std::string> names;
+    for (const Node& r : n.items()) {
+        checkKeys(r, {"name", "size", "sector_size"}, "ramdisks[]");
+        RamDiskSection rd;
+        rd.name = r.getString("name");
+        if (rd.name.empty() || rd.name.find_first_of(" /:") != std::string::npos)
+            bad(r, "ramdisks[]: name is required and must not contain spaces, '/' or ':'");
+        if (!names.insert(rd.name).second) bad(r, "duplicate RAM disk " + rd.name);
+        rd.size = r.getSize("size", 0);
+        rd.sectorSize = static_cast<unsigned>(r.getInt("sector_size", 512));
+        if (rd.sectorSize != 512 && rd.sectorSize != 4096) bad(r, rd.name + ": sector_size must be 512 or 4096");
+        if (rd.size < (64ULL << 20) || rd.size % rd.sectorSize) bad(r, rd.name + ": size must be at least 64M and a multiple of sector_size");
+        out.push_back(rd);
+    }
+}
+
 void loadPools(const Node& n, std::vector<PoolSection>& pools) {
     if (n.isNull()) return;
     if (!n.isSeq()) bad(n, "pools: expected a list");
@@ -269,9 +288,10 @@ Config loadConfig(const std::string& path) {
         c.path = path;
         if (root.isNull()) return c;
         if (!root.isMap()) bad(root, "top level must be a mapping");
-        checkKeys(root, {"daemon", "engine", "pools", "iscsi", "nbd", "smb"}, "top level");
+        checkKeys(root, {"daemon", "engine", "ramdisks", "pools", "iscsi", "nbd", "smb"}, "top level");
         loadDaemon(root["daemon"], c.daemon);
         loadEngine(root["engine"], c.engine);
+        loadRamDisks(root["ramdisks"], c.ramdisks);
         loadPools(root["pools"], c.pools);
         loadIscsi(root["iscsi"], c.iscsi, c.daemon.stateDir);
         loadNbd(root["nbd"], c.nbd);

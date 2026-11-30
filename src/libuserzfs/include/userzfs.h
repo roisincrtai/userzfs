@@ -77,6 +77,34 @@ UZFS_API const char *uzfs_last_error(void);   /* per-thread detail of the last f
 UZFS_API void uzfs_free(void *ptr);
 
 /*
+ * Block devices used as vdevs. A device specification is "ram:NAME" (a RAM
+ * disk created below), a path under /dev (a raw disk) or a file path.
+ */
+enum { UZFS_DEVICE_MEMORY = 0, UZFS_DEVICE_FILE = 1, UZFS_DEVICE_DISK = 2 };
+
+typedef struct uzfs_device_info {
+    uint32_t size;              /* sizeof(uzfs_device_info_t), set by the caller */
+    char name[1024];            /* RAM disk name or path */
+    int32_t kind;               /* UZFS_DEVICE_* */
+    uint64_t bytes;             /* capacity */
+    uint32_t logical_sector;
+    uint32_t physical_sector;
+    int32_t read_only;
+    int32_t supports_discard;
+    uint64_t reads, writes, bytes_read, bytes_written;
+} uzfs_device_info_t;
+
+/* RAM disks live in this process until destroyed or uzfs_fini(). */
+UZFS_API int uzfs_ramdisk_create(const char *name, uint64_t bytes, uint32_t sector_size);
+UZFS_API int uzfs_ramdisk_destroy(const char *name);
+/* Fills up to `capacity` entries (each with .size set) and stores the total in *count. */
+UZFS_API int uzfs_ramdisk_list(uzfs_device_info_t *out, size_t capacity, size_t *count);
+/* Creates a sparse file of `bytes` for use as a file vdev (fails if it exists). */
+UZFS_API int uzfs_device_create_file(const char *path, uint64_t bytes);
+/* Opens a device specification read-only and describes it. */
+UZFS_API int uzfs_device_probe(const char *spec, uzfs_device_info_t *out);
+
+/*
  * Pools. The pool engine is under construction: these entry points exist so
  * callers can be written against the final API; they return UZFS_ENOTSUP
  * until the engine lands.

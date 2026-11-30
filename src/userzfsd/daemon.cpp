@@ -8,6 +8,7 @@
 #include "nbd/nbd_service.h"
 #include "smbfs/smb_service.h"
 #include "userzfs.h"
+#include "yaml.h"
 
 #include <set>
 #include <unistd.h>
@@ -65,6 +66,11 @@ bool Daemon::start(int controlFd) {
         return false;
     }
     m_engineUp = true;
+
+    for (const RamDiskSection& r : m_config.ramdisks) {
+        rc = uzfs_ramdisk_create(r.name.c_str(), r.size, r.sectorSize);
+        if (rc != UZFS_OK) logError("device", "RAM disk " + r.name + ": " + uzfs_last_error());
+    }
 
     for (const PoolSection& p : m_config.pools) {
         if (!p.import) {
@@ -154,6 +160,8 @@ Value Daemon::handle(const Value& request) {
         requestStop("shutdown requested over the control socket");
         return control::makeOk();
     }
+    if (cmd.rfind("ramdisk.", 0) == 0) return cmdRamDisk(cmd.substr(8), args);
+    if (cmd.rfind("device.", 0) == 0) return cmdDevice(cmd.substr(7), args);
     if (cmd == "iscsi.status") return control::makeOk(cmdIscsiStatus());
     if (cmd == "smb.status") return control::makeOk(cmdSmbStatus());
     if (cmd == "nbd.status") return control::makeOk(cmdNbdStatus());
@@ -189,6 +197,7 @@ Value Daemon::cmdStatus() const {
         Value pv = Value::object();
         pv.set("name", p.name);
         pv.set("devices", static_cast<long long>(p.devices.size()));
+        pv.set("device_status", poolDevices(p));
         pv.set("state", p.import ? "not imported (pool engine not implemented yet)"
                                  : "import disabled");
         pools.push(pv);
@@ -345,6 +354,115 @@ Value Daemon::cmdNbdStatus() const {
     }
     r.set("exports", exports);
     return r;
+}
+
+namespace {
+
+Value deviceInfoJson(const uzfs_device_info_t& d) {
+    static const char* kinds[] = {"memory", "file", "disk"};
+    Value v = Value::object();
+    v.set("name", d.name);
+    v.set("kind", (d.kind >= 0 && d.kind <= 2) ? kinds[d.kind] : "?");
+    v.set("size", static_cast<long long>(d.bytes));
+    v.set("logical_sector", static_cast<long long>(d.logical_sector));
+    v.set("physical_sector", static_cast<long long>(d.physical_sector));
+    v.set("readonly", d.read_only != 0);
+    v.set("discard", d.supports_discard != 0);
+    v.set("reads", static_cast<long long>(d.reads));
+    v.set("writes", static_cast<long long>(d.writes));
+    v.set("bytes_read", static_cast<long long>(d.bytes_read));
+    v.set("bytes_written", static_cast<long long>(d.bytes_written));
+    return v;
+}
+
+// Sizes arrive as strings ("1G") or integers.
+bool parseSize(const Value& v, unsigned long long& out, std::string& err) {
+    if (v.isNumber()) {
+        out = static_cast<unsigned long long>(v.asInt());
+        return true;
+    }
+    try {
+        out = yaml::Node::scalar(v.asString(), 0).asSize();
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+} // namespace
+
+Value Daemon::poolDevices(const PoolSection& p) const {
+    Value arr = Value::array();
+    for (const std::string& spec : p.devices) {
+        Value d = Value::object();
+        d.set("spec", spec);
+        uzfs_device_info_t info{};
+        info.size = sizeof(info);
+        if (uzfs_device_probe(spec.c_str(), &info) == UZFS_OK) {
+            d.set("state", "available");
+            d.set("size", static_cast<long long>(info.bytes));
+        } else {
+            d.set("state", "unavailable");
+            d.set("error", uzfs_last_error());
+        }
+        arr.push(d);
+    }
+    return arr;
+}
+
+Value Daemon::cmdRamDisk(const std::string& sub, const Value& args) {
+    if (sub == "list") {
+        size_t count = 0;
+        uzfs_ramdisk_list(nullptr, 0, &count);
+        std::vector<uzfs_device_info_t> list(count);
+        for (auto& d : list) d.size = sizeof(d);
+        if (uzfs_ramdisk_list(list.data(), list.size(), &count) != UZFS_OK)
+            return control::makeError(uzfs_last_error(), UZFS_EIO);
+        Value r = Value::object();
+        Value arr = Value::array();
+        for (size_t i = 0; i < count && i < list.size(); ++i) arr.push(deviceInfoJson(list[i]));
+        r.set("ramdisks", arr);
+        return control::makeOk(r);
+    }
+    const std::string& name = args.get("name").asString();
+    if (name.empty()) return control::makeError("ramdisk " + sub + ": name missing", UZFS_EINVAL);
+    if (sub == "create") {
+        unsigned long long size = 0;
+        std::string err;
+        if (!parseSize(args.get("size"), size, err)) return control::makeError("ramdisk create: " + err, UZFS_EINVAL);
+        uint32_t sector = static_cast<uint32_t>(args.get("sector_size").asInt(512));
+        int rc = uzfs_ramdisk_create(name.c_str(), size, sector);
+        if (rc != UZFS_OK) return control::makeError(uzfs_last_error(), rc);
+        return control::makeOk();
+    }
+    if (sub == "destroy") {
+        int rc = uzfs_ramdisk_destroy(name.c_str());
+        if (rc != UZFS_OK) return control::makeError(uzfs_last_error(), rc);
+        return control::makeOk();
+    }
+    return control::makeError("unknown ramdisk command '" + sub + "'", UZFS_EINVAL);
+}
+
+Value Daemon::cmdDevice(const std::string& sub, const Value& args) {
+    if (sub == "probe") {
+        const std::string& spec = args.get("spec").asString();
+        uzfs_device_info_t info{};
+        info.size = sizeof(info);
+        int rc = uzfs_device_probe(spec.c_str(), &info);
+        if (rc != UZFS_OK) return control::makeError(uzfs_last_error(), rc);
+        return control::makeOk(deviceInfoJson(info));
+    }
+    if (sub == "mkfile") {
+        const std::string& path = args.get("path").asString();
+        unsigned long long size = 0;
+        std::string err;
+        if (!parseSize(args.get("size"), size, err)) return control::makeError("mkfile: " + err, UZFS_EINVAL);
+        int rc = uzfs_device_create_file(path.c_str(), size);
+        if (rc != UZFS_OK) return control::makeError(uzfs_last_error(), rc);
+        return control::makeOk();
+    }
+    return control::makeError("unknown device command '" + sub + "'", UZFS_EINVAL);
 }
 
 Value Daemon::cmdLogLevel(const Value& args) {
