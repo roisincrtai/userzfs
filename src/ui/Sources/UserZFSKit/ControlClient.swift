@@ -96,6 +96,7 @@ public final class ControlClient: @unchecked Sendable {
     public func ping() throws -> Bool { try call("daemon.ping", as: Ping.self).pong }
     public func version() throws -> VersionInfo { try call("daemon.version") }
     public func status() throws -> DaemonStatus { try call("daemon.status") }
+    public func stats() throws -> DaemonStats { try call("daemon.stats") }
     public func iscsiStatus() throws -> IscsiStatus { try call("iscsi.status") }
     public func nbdStatus() throws -> NbdStatus { try call("nbd.status") }
     public func smbStatus() throws -> SmbStatus { try call("smb.status") }

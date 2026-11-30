@@ -59,6 +59,8 @@ struct NbdServiceStatus {
     uint32_t connections = 0;
     uint64_t bytesRead = 0;
     uint64_t bytesWritten = 0;
+    uint64_t readOps = 0;
+    uint64_t writeOps = 0;
 };
 
 class NbdService {

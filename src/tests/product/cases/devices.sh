@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# covers: DEV-001 DEV-002 DEV-003
+# covers: DEV-001 DEV-002 DEV-003 DEV-006
 #
 # devices.sh — RAM disks and file devices for quick test pools.
 
@@ -13,6 +13,8 @@ daemon:
   control_socket: $SOCK
   pid_file: $WORK/run/userzfsd.pid
   state_dir: $WORK/state
+scan:
+  - $WORK/zpool1/
 ramdisks:
   - {name: r0, size: 256M}
   - {name: r1, size: 128M, sector_size: 4096}
@@ -54,6 +56,23 @@ expect "mkfile refuses an existing file" 1 "$CLI" -s "$SOCK" mkfile 512M "$WORK/
 expect "device probe on the file" 0 "$CLI" -s "$SOCK" device probe "$WORK/vdev0.img"
 contains "probe reports file" "file"
 expect "device probe on a missing device" 1 "$CLI" -s "$SOCK" device probe ram:nope
+
+# Device scan: only named locations.
+mkdir -p "$WORK/zpool1" "$WORK/other"
+"$CLI" -s "$SOCK" mkfile 128M "$WORK/zpool1/a.img" >/dev/null
+"$CLI" -s "$SOCK" mkfile 64M "$WORK/zpool1/b.img" >/dev/null
+head -c 4096 /dev/zero > "$WORK/zpool1/notes.txt"
+"$CLI" -s "$SOCK" mkfile 64M "$WORK/other/c.img" >/dev/null
+expect "device scan of the configured locations" 0 "$CLI" -s "$SOCK" device scan
+contains "a.img found" "a.img"
+contains "b.img found" "b.img"
+if [[ "$OUT" != *notes.txt* && "$OUT" != *c.img* ]]; then ok "scan skips small files and unnamed folders"; else bad "scan skips small files and unnamed folders" "$OUT"; fi
+expect "device scan of an explicit folder" 0 "$CLI" -s "$SOCK" device scan "$WORK/other"
+contains "c.img found" "c.img"
+if [[ "$OUT" != *a.img* ]]; then ok "explicit scan looks only where asked"; else bad "explicit scan looks only where asked"; fi
+expect "device scan of an explicit device" 0 "$CLI" -s "$SOCK" --json device scan ram:r0 "$WORK/missing.img"
+contains "ram disk scanned" '"name": "r0"'
+contains "missing path reported" '"path": "'"$WORK"'/missing.img"'
 
 expect "daemon status shows pool devices" 0 "$CLI" -s "$SOCK" daemon status
 contains "ram:r0 available" "ram:r0"

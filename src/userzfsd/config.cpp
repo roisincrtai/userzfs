@@ -288,10 +288,11 @@ Config loadConfig(const std::string& path) {
         c.path = path;
         if (root.isNull()) return c;
         if (!root.isMap()) bad(root, "top level must be a mapping");
-        checkKeys(root, {"daemon", "engine", "ramdisks", "pools", "iscsi", "nbd", "smb"}, "top level");
+        checkKeys(root, {"daemon", "engine", "ramdisks", "scan", "pools", "iscsi", "nbd", "smb"}, "top level");
         loadDaemon(root["daemon"], c.daemon);
         loadEngine(root["engine"], c.engine);
         loadRamDisks(root["ramdisks"], c.ramdisks);
+        c.scan = stringList(root["scan"], "scan");
         loadPools(root["pools"], c.pools);
         loadIscsi(root["iscsi"], c.iscsi, c.daemon.stateDir);
         loadNbd(root["nbd"], c.nbd);

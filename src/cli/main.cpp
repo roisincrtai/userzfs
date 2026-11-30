@@ -38,11 +38,13 @@ void usage(FILE* out) {
         "groups:\n"
         "  zpool <subcommand> [args]   pool administration (zpool syntax)\n"
         "  zfs <subcommand> [args]     dataset administration (zfs syntax)\n"
-        "  daemon ping|version|status|log-level [LEVEL]|shutdown\n"
+        "  daemon ping|version|status|stats|log-level [LEVEL]|shutdown\n"
         "  iscsi status\n"
         "  nbd status\n"
         "  ramdisk create NAME SIZE [--sector 4096] | destroy NAME | list\n"
         "  device probe SPEC          (ram:NAME, /dev/..., or a file)\n"
+        "  device scan [PATH...]      scan the named devices and folders of vdev files\n"
+        "                             (default: the scan list of userzfs.yaml; /dev is never swept)\n"
         "  mkfile SIZE PATH           sparse file for a file vdev\n"
         "  smb status\n"
         "\n"
@@ -251,9 +253,9 @@ int main(int argc, char** argv) {
         request = control::makeRequest(group + "." + sub, a);
         kind = group + "." + sub;
     } else if (group == "daemon") {
-        static const std::set<std::string> cmds = {"ping", "version", "status", "log-level", "shutdown"};
+        static const std::set<std::string> cmds = {"ping", "version", "status", "stats", "log-level", "shutdown"};
         if (!cmds.count(sub)) {
-            std::fprintf(stderr, "userzfs_cli: daemon commands: ping, version, status, log-level, shutdown\n");
+            std::fprintf(stderr, "userzfs_cli: daemon commands: ping, version, status, stats, log-level, shutdown\n");
             return 2;
         }
         Value a = Value::object();
@@ -273,6 +275,11 @@ int main(int argc, char** argv) {
         }
         request = control::makeRequest("ramdisk." + sub, a);
         kind = "ramdisk." + sub;
+    } else if (group == "device" && sub == "scan") {
+        Value a = Value::object();
+        a.set("paths", argvArray(args, 2));
+        request = control::makeRequest("device.scan", a);
+        kind = "device.scan";
     } else if (group == "device" && sub == "probe") {
         if (args.size() < 3) { std::fprintf(stderr, "usage: userzfs_cli device probe SPEC\n"); return 2; }
         Value a = Value::object();
@@ -325,6 +332,15 @@ int main(int argc, char** argv) {
                     r.get("libuserzfs").asString().c_str(), static_cast<long long>(r.get("pool_version").asInt()));
     } else if (kind == "daemon.status") printStatus(r);
     else if (kind == "daemon.shutdown") std::printf("userzfsd is shutting down\n");
+    else if (kind == "daemon.stats") {
+        std::printf("%-8s %12s %12s %12s %12s\n", "SOURCE", "READS", "WRITES", "READ", "WRITTEN");
+        for (const char* src : {"iscsi", "nbd", "devices"}) {
+            const Value& c = r.get(src);
+            std::printf("%-8s %12lld %12lld %12s %12s\n", src, static_cast<long long>(c.get("reads").asInt()),
+                        static_cast<long long>(c.get("writes").asInt()), humanSize(c.get("bytes_read").asInt()).c_str(),
+                        humanSize(c.get("bytes_written").asInt()).c_str());
+        }
+    }
     else if (kind == "daemon.log-level") std::printf("log level %s\n", r.get("level").asString().c_str());
     else if (kind == "iscsi.status") printIscsi(r);
     else if (kind == "smb.status") printSmb(r);
@@ -335,7 +351,13 @@ int main(int argc, char** argv) {
     } else if (kind == "ramdisk.create") std::printf("RAM disk %s created\n", args[2].c_str());
     else if (kind == "ramdisk.destroy") std::printf("RAM disk %s destroyed\n", args[2].c_str());
     else if (kind == "device.mkfile") std::printf("created %s (%s)\n", args[2].c_str(), args[1].c_str());
-    else if (kind == "device.probe") {
+    else if (kind == "device.scan") {
+        if (r.get("scanned").items().empty()) std::printf("nothing to scan: name devices or folders, or set 'scan' in userzfs.yaml\n");
+        else if (r.get("devices").items().empty()) std::printf("no devices found\n");
+        else printDevices(r.get("devices"));
+        for (const Value& e : r.get("errors").items())
+            std::fprintf(stderr, "%s: %s\n", e.get("path").asString().c_str(), e.get("error").asString().c_str());
+    } else if (kind == "device.probe") {
         Value one = Value::array();
         one.push(r);
         printDevices(one);

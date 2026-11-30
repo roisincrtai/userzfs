@@ -79,6 +79,7 @@ Unknown keys are errors, so typos are caught.
 | `daemon` | `control_socket`, `pid_file`, `log_file` (empty: stderr or syslog), `log_level` (trace, debug, info, warn, error), `state_dir` |
 | `engine` | `memory_limit` (size; 0 = automatic), `io_threads`, `cpu_threads` |
 | `ramdisks[]` | `name`, `size` (≥ 64M), `sector_size` (512 or 4096): RAM disks created at startup for quick tests |
+| `scan[]` | device paths and folders of vdev files that the device scan may examine (nothing else is scanned) |
 | `pools[]` | `name`, `devices` (files, raw disks under `/dev`, or `ram:NAME`), `import` (at startup), `readonly` |
 | `iscsi` | `enabled`, `portal {address, port}`, `negotiation {max_recv_data_segment_length, max_burst_length, first_burst_length, initial_r2t, immediate_data, header_digest, data_digest}`, `targets[]` |
 | `iscsi.targets[]` | `iqn`, `alias`, `auth {method: none, chap or mutual_chap; user, secret, mutual_user, mutual_secret}`, `luns[]` |
@@ -113,11 +114,13 @@ served concurrently, one thread per connection.
 | `daemon.ping` | — | `{pong: true}` |
 | `daemon.version` | — | daemon, library and ABI versions, pool version |
 | `daemon.status` | — | pid, uptime, mode, config, pools, service states |
+| `daemon.stats` | — | cumulative I/O counters (operations, bytes) for iSCSI, NBD and devices, with a timestamp; clients derive rates |
 | `daemon.log_level` | `level` (optional) | current level |
 | `daemon.shutdown` | — | stops the daemon after replying |
 | `ramdisk.create` / `ramdisk.destroy` / `ramdisk.list` | `name`, `size`, `sector_size` | RAM disks of the daemon |
 | `device.probe` | `spec` | size, sectors, kind, I/O counters of a device |
 | `device.mkfile` | `path`, `size` | creates a sparse file vdev |
+| `device.scan` | `paths` (optional) | probes the named devices and the vdev-sized files (≥ 64M, 512-byte multiple) in named folders; without paths, the config's `scan` list. `/dev` is never enumerated |
 | `iscsi.status` | — | portal, targets, LUNs, sessions |
 | `smb.status` | — | listener, shares, sessions |
 | `nbd.status` | — | listeners, exports, connections, traffic |
@@ -139,11 +142,11 @@ userzfs_cli [-s socket | -c config] [--json] <group> <command> [args...]
 | `zpool` | every `zpool` subcommand, with the official syntax: `userzfs_cli zpool create tank mirror /dev/disk4 /dev/disk5`, `userzfs_cli zpool status -v`, … |
 | `zfs` | every `zfs` subcommand, with the official syntax: `userzfs_cli zfs create -V 10G tank/vol`, `userzfs_cli zfs snapshot -r tank@daily`, … (aliases `snap`, `recv`, `umount` accepted) |
 | `zdb` | (planned) read-only pool inspection |
-| `daemon` | `ping`, `version`, `status`, `log-level [LEVEL]`, `shutdown` |
+| `daemon` | `ping`, `version`, `status`, `stats`, `log-level [LEVEL]`, `shutdown` |
 | `iscsi` | `status` (runtime target/LUN management comes with M5) |
 | `nbd` | `status` |
 | `ramdisk` | `create NAME SIZE [--sector 4096]`, `destroy NAME`, `list` |
-| `device` | `probe SPEC` |
+| `device` | `probe SPEC`, `scan [PATH…]` |
 | `mkfile` | `SIZE PATH`: sparse file for a file vdev |
 | `smb` | `status` (share management comes with M8) |
 

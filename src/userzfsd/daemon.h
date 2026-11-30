@@ -43,6 +43,7 @@ private:
     json::Value cmdIscsiStatus() const;
     json::Value cmdSmbStatus() const;
     json::Value cmdNbdStatus() const;
+    json::Value cmdStats() const;
     json::Value cmdLogLevel(const json::Value& args);
     json::Value cmdRamDisk(const std::string& sub, const json::Value& args);
     json::Value cmdDevice(const std::string& sub, const json::Value& args);

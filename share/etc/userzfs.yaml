@@ -22,6 +22,12 @@ ramdisks: []
 #    size: 1G
 #    sector_size: 512     # or 4096
 
+# Locations the device scan may look at: device paths and folders holding
+# vdev files. Nothing else is scanned (hardware devices are never swept).
+scan: []
+#  - /dev/disk4
+#  - /srv/userzfs/zpool1/
+
 # Pools imported at startup. Devices: files, raw disks (/dev/...), ram:NAME.
 pools: []
 #  - name: tank

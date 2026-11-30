@@ -189,6 +189,12 @@ IscsiServiceStatus IscsiService::status() const {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     const Impl& d = *m_impl;
     IscsiServiceStatus s = d.status;
+    if (d.disks) {
+        for (TargetStatus& ts : s.targets)
+            for (LunStatus& ls : ts.luns)
+                d.disks->diskStats(ts.iqn + "#lun" + std::to_string(ls.lun), &ls.bytesRead, &ls.bytesWritten,
+                                   &ls.readOps, &ls.writeOps);
+    }
     if (d.target) {
         for (TargetStatus& ts : s.targets) {
             for (const TargetSessionSnapshot& snap : d.target->sessionSnapshotsForTarget(ts.iqn)) {

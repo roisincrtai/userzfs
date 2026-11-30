@@ -44,7 +44,7 @@ standalone macOS app written in pure Swift (SwiftUI, Swift Package Manager).
 | iSCSI | portal, targets, LUNs, sessions | (M5) configure targets and LUNs |
 | NBD | listeners, exports, connections, traffic | (M5) configure exports |
 | SMB | listener and shares | (M8) configure shares |
-| Console | runs any `zpool …` / `zfs …` command line and shows the reply | — |
+| Performance | live plots of read/write MB/s and IOPS for iSCSI, NBD or devices (from `daemon.stats`) | choose source |
 | Daemon Log | the child userzfsd's output and state | restart, stop |
 
 The app refreshes every 2 seconds (configurable in Settings). The control

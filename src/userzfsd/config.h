@@ -42,6 +42,7 @@ struct Config {
     DaemonSection daemon;
     EngineSection engine;
     std::vector<RamDiskSection> ramdisks;
+    std::vector<std::string> scan;   // device paths and folders the device scan may look at
     std::vector<PoolSection> pools;
     iscsi::IscsiServiceConfig iscsi;
     nbd::NbdServiceConfig nbd;

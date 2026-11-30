@@ -15,9 +15,17 @@ public struct LogLevel: Decodable, Sendable { public let level: String }
 
 public struct DaemonStatus: Decodable, Sendable, Equatable {
     public struct Pool: Decodable, Sendable, Equatable, Identifiable {
+        public struct Device: Decodable, Sendable, Equatable, Identifiable {
+            public let spec: String
+            public let state: String
+            public let size: Int64?
+            public let error: String?
+            public var id: String { spec }
+        }
         public let name: String
         public let devices: Int
         public let state: String
+        public let deviceStatus: [Device]?
         public var id: String { name }
     }
 
@@ -159,5 +167,70 @@ public enum Format {
         if h > 0 { return "\(h)h \(m)m" }
         if m > 0 { return "\(m)m \(s)s" }
         return "\(s)s"
+    }
+}
+
+// MARK: - performance statistics
+
+public struct IoCounters: Decodable, Sendable, Equatable {
+    public var reads: Int64
+    public var writes: Int64
+    public var bytesRead: Int64
+    public var bytesWritten: Int64
+
+    public init(reads: Int64 = 0, writes: Int64 = 0, bytesRead: Int64 = 0, bytesWritten: Int64 = 0) {
+        self.reads = reads
+        self.writes = writes
+        self.bytesRead = bytesRead
+        self.bytesWritten = bytesWritten
+    }
+
+    public static func + (a: IoCounters, b: IoCounters) -> IoCounters {
+        IoCounters(reads: a.reads + b.reads, writes: a.writes + b.writes,
+                   bytesRead: a.bytesRead + b.bytesRead, bytesWritten: a.bytesWritten + b.bytesWritten)
+    }
+}
+
+/// Result of `daemon.stats`: cumulative counters and the daemon's clock.
+public struct DaemonStats: Decodable, Sendable, Equatable {
+    public let timeMs: Int64
+    public let iscsi: IoCounters
+    public let nbd: IoCounters
+    public let devices: IoCounters
+
+    public func counters(for source: StatsSource) -> IoCounters {
+        switch source {
+        case .all: return iscsi + nbd
+        case .iscsi: return iscsi
+        case .nbd: return nbd
+        case .devices: return devices
+        }
+    }
+}
+
+public enum StatsSource: String, CaseIterable, Sendable, Identifiable {
+    case all = "iSCSI + NBD"
+    case iscsi = "iSCSI"
+    case nbd = "NBD"
+    case devices = "Devices"
+    public var id: String { rawValue }
+}
+
+/// Rates between two samples (per second). Counters that went backwards
+/// (a restarted daemon or a removed LUN) give zero.
+public struct IoRates: Sendable, Equatable {
+    public var readIops = 0.0, writeIops = 0.0, readMBps = 0.0, writeMBps = 0.0
+
+    public init() {}
+
+    public init(from a: DaemonStats, to b: DaemonStats, source: StatsSource) {
+        let dt = Double(b.timeMs - a.timeMs) / 1000
+        guard dt > 0 else { return }
+        let x = a.counters(for: source), y = b.counters(for: source)
+        func rate(_ p: Int64, _ q: Int64) -> Double { q >= p ? Double(q - p) / dt : 0 }
+        readIops = rate(x.reads, y.reads)
+        writeIops = rate(x.writes, y.writes)
+        readMBps = rate(x.bytesRead, y.bytesRead) / 1_048_576
+        writeMBps = rate(x.bytesWritten, y.bytesWritten) / 1_048_576
     }
 }

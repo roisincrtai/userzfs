@@ -10,6 +10,8 @@
 #include "userzfs.h"
 #include "yaml.h"
 
+#include <algorithm>
+#include <filesystem>
 #include <set>
 #include <unistd.h>
 
@@ -155,6 +157,7 @@ Value Daemon::handle(const Value& request) {
     }
     if (cmd == "daemon.version") return control::makeOk(cmdVersion());
     if (cmd == "daemon.status") return control::makeOk(cmdStatus());
+    if (cmd == "daemon.stats") return control::makeOk(cmdStats());
     if (cmd == "daemon.log_level") return cmdLogLevel(args);
     if (cmd == "daemon.shutdown") {
         requestStop("shutdown requested over the control socket");
@@ -444,7 +447,59 @@ Value Daemon::cmdRamDisk(const std::string& sub, const Value& args) {
     return control::makeError("unknown ramdisk command '" + sub + "'", UZFS_EINVAL);
 }
 
+namespace {
+
+// Probes one device specification into `out`; records failures in `errors`.
+void scanOne(const std::string& spec, Value& out, Value& errors) {
+    uzfs_device_info_t info{};
+    info.size = sizeof(info);
+    if (uzfs_device_probe(spec.c_str(), &info) == UZFS_OK) {
+        Value v = deviceInfoJson(info);
+        v.set("zfs_label", "unknown (label reader not implemented yet)");
+        out.push(v);
+    } else {
+        Value e = Value::object();
+        e.set("path", spec);
+        e.set("error", uzfs_last_error());
+        errors.push(e);
+    }
+}
+
+} // namespace
+
 Value Daemon::cmdDevice(const std::string& sub, const Value& args) {
+    if (sub == "scan") {
+        // Only the locations named in the request, or else in the config's
+        // scan list, are looked at: never an automatic sweep of /dev.
+        std::vector<std::string> locations;
+        for (const Value& p : args.get("paths").items()) locations.push_back(p.asString());
+        if (locations.empty()) locations = m_config.scan;
+        Value r = Value::object();
+        Value devices = Value::array();
+        Value errors = Value::array();
+        Value scanned = Value::array();
+        for (const std::string& loc : locations) {
+            scanned.push(loc);
+            std::error_code ec;
+            if (std::filesystem::is_directory(loc, ec)) {
+                std::vector<std::string> files;
+                for (const auto& entry : std::filesystem::directory_iterator(loc, ec)) {
+                    if (!entry.is_regular_file(ec)) continue;
+                    auto size = entry.file_size(ec);
+                    if (ec || size < (64ULL << 20) || size % 512) continue;  // not a plausible vdev file
+                    files.push_back(entry.path().string());
+                }
+                std::sort(files.begin(), files.end());
+                for (const auto& f : files) scanOne(f, devices, errors);
+            } else {
+                scanOne(loc, devices, errors);
+            }
+        }
+        r.set("scanned", scanned);
+        r.set("devices", devices);
+        r.set("errors", errors);
+        return control::makeOk(r);
+    }
     if (sub == "probe") {
         const std::string& spec = args.get("spec").asString();
         uzfs_device_info_t info{};
@@ -463,6 +518,48 @@ Value Daemon::cmdDevice(const std::string& sub, const Value& args) {
         return control::makeOk();
     }
     return control::makeError("unknown device command '" + sub + "'", UZFS_EINVAL);
+}
+
+Value Daemon::cmdStats() const {
+    auto counters = [](uint64_t ro, uint64_t wo, uint64_t br, uint64_t bw) {
+        Value v = Value::object();
+        v.set("reads", static_cast<long long>(ro));
+        v.set("writes", static_cast<long long>(wo));
+        v.set("bytes_read", static_cast<long long>(br));
+        v.set("bytes_written", static_cast<long long>(bw));
+        return v;
+    };
+    Value r = Value::object();
+    r.set("time_ms", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - m_started).count()));
+    uint64_t ro = 0, wo = 0, br = 0, bw = 0;
+    if (m_iscsi) {
+        for (const auto& t : m_iscsi->status().targets)
+            for (const auto& l : t.luns) {
+                ro += l.readOps;
+                wo += l.writeOps;
+                br += l.bytesRead;
+                bw += l.bytesWritten;
+            }
+    }
+    r.set("iscsi", counters(ro, wo, br, bw));
+    auto ns = m_nbd ? m_nbd->status() : nbd::NbdServiceStatus{};
+    r.set("nbd", counters(ns.readOps, ns.writeOps, ns.bytesRead, ns.bytesWritten));
+    size_t count = 0;
+    uzfs_ramdisk_list(nullptr, 0, &count);
+    std::vector<uzfs_device_info_t> list(count);
+    for (auto& d : list) d.size = sizeof(d);
+    ro = wo = br = bw = 0;
+    if (uzfs_ramdisk_list(list.data(), list.size(), &count) == UZFS_OK) {
+        for (size_t i = 0; i < count && i < list.size(); ++i) {
+            ro += list[i].reads;
+            wo += list[i].writes;
+            br += list[i].bytes_read;
+            bw += list[i].bytes_written;
+        }
+    }
+    r.set("devices", counters(ro, wo, br, bw));
+    return r;
 }
 
 Value Daemon::cmdLogLevel(const Value& args) {

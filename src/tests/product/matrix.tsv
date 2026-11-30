@@ -337,3 +337,4 @@ DEV-002	device	file devices: mkfile, probe, file-backed vdevs	M0	devices.sh
 DEV-003	device	pool device status: available / unavailable per configured device	M0	devices.sh
 DEV-004	device	raw disk devices (/dev/rdiskN, block devices): probe, I/O, flush, discard	M1	-
 DEV-005	device	pools on RAM disks and files: create, import, export (quick test pools)	M3	-
+DEV-006	device	device scan limited to named devices and folders of vdev files (CLI; no /dev sweep)	M0	devices.sh

@@ -68,7 +68,7 @@ do {
     let p = try client.zpoolList()
     check(p.configuredNotImported == s.pools.map(\.name), "UserZFSKit: zpool list decodes")
     let out = try client.runCommandLine("zpool status")
-    check(out.contains("\"ok\" : true"), "UserZFSKit: console runs 'zpool status'")
+    check(out.contains("\"ok\" : true"), "UserZFSKit: zpool command request round trip")
     do {
         _ = try client.call("no.such.command", as: Ping.self)
         check(false, "UserZFSKit: daemon errors are reported")

@@ -5,12 +5,12 @@ import UserZFSKit
 
 enum Pane: String, CaseIterable, Identifiable {
     case overview = "Overview"
+    case performance = "Performance"
     case pools = "Pools"
     case datasets = "Datasets"
     case iscsi = "iSCSI"
     case nbd = "NBD"
     case smb = "SMB"
-    case console = "Console"
     case log = "Daemon Log"
 
     var id: String { rawValue }
@@ -18,12 +18,12 @@ enum Pane: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
+        case .performance: return "chart.xyaxis.line"
         case .pools: return "cylinder.split.1x2"
         case .datasets: return "folder"
         case .iscsi: return "externaldrive.connected.to.line.below"
         case .nbd: return "server.rack"
         case .smb: return "network"
-        case .console: return "terminal"
         case .log: return "doc.text"
         }
     }
@@ -42,17 +42,17 @@ struct ContentView: View {
             .safeAreaInset(edge: .bottom) { ConnectionBadge().padding(10) }
         } detail: {
             Group {
-                if !model.connected, selection != .console, selection != .log {
+                if !model.connected, selection != .log {
                     DisconnectedView()
                 } else {
                     switch selection ?? .overview {
                     case .overview: OverviewView()
+                    case .performance: PerformanceView()
                     case .pools: PoolsView()
                     case .datasets: DatasetsView()
                     case .iscsi: IscsiView()
                     case .nbd: NbdView()
                     case .smb: SmbView()
-                    case .console: ConsoleView()
                     case .log: DaemonLogView()
                     }
                 }
@@ -269,42 +269,44 @@ struct SmbView: View {
     }
 }
 
-// MARK: - Console
+// MARK: - Performance
 
-struct ConsoleView: View {
+struct PerformanceView: View {
     @Environment(AppModel.self) private var model
-    @State private var command = "zpool status"
-    @State private var output = ""
-    @State private var running = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        @Bindable var m = model
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                TextField("zpool … or zfs …", text: $command)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
-                    .onSubmit(run)
-                Button("Run", action: run).disabled(running || command.isEmpty)
+                Picker("Source", selection: $m.statsSource) {
+                    ForEach(StatsSource.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 420)
+                Spacer()
+                Text(String(format: "read %.1f MB/s · %.0f IOPS   write %.1f MB/s · %.0f IOPS",
+                            model.rates.readMBps, model.rates.readIops, model.rates.writeMBps, model.rates.writeIops))
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.secondary)
             }
-            ScrollView {
-                Text(output.isEmpty ? "Results appear here." : output)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .padding(8)
+            Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+                GridRow {
+                    RealtimePlotView(viewModel: model.readMBPlot)
+                    RealtimePlotView(viewModel: model.writeMBPlot)
+                }
+                GridRow {
+                    RealtimePlotView(viewModel: model.readIopsPlot)
+                    RealtimePlotView(viewModel: model.writeIopsPlot)
+                }
             }
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
+            if let st = model.latestStats {
+                let c = st.counters(for: model.statsSource)
+                Text("Total: \(c.reads) reads (\(Format.bytes(c.bytesRead))), \(c.writes) writes (\(Format.bytes(c.bytesWritten)))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding()
-    }
-
-    private func run() {
-        let line = command
-        running = true
-        Task {
-            output = await model.run(line)
-            running = false
-        }
     }
 }
 

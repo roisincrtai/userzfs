@@ -91,6 +91,37 @@ final class AppModel {
 
     private var timer: Task<Void, Never>?
 
+    // Performance plots (Performance pane).
+    var statsSource: StatsSource = .all {
+        didSet { if statsSource != oldValue { clearPlots() } }
+    }
+    @ObservationIgnored let readMBPlot = RealtimePlotViewModel(title: "Read", yAxisLabel: "MB/s", lineColor: .plotRead)
+    @ObservationIgnored let writeMBPlot = RealtimePlotViewModel(title: "Write", yAxisLabel: "MB/s", lineColor: .plotWrite)
+    @ObservationIgnored let readIopsPlot = RealtimePlotViewModel(title: "Read", yAxisLabel: "IOPS", lineColor: .plotRead)
+    @ObservationIgnored let writeIopsPlot = RealtimePlotViewModel(title: "Write", yAxisLabel: "IOPS", lineColor: .plotWrite)
+    private(set) var rates = IoRates()
+    private(set) var latestStats: DaemonStats?
+    @ObservationIgnored private var previousStats: DaemonStats?
+
+    private func clearPlots() {
+        for p in [readMBPlot, writeMBPlot, readIopsPlot, writeIopsPlot] { p.clear() }
+        previousStats = nil
+        rates = IoRates()
+    }
+
+    private func sample(_ stats: DaemonStats?) {
+        guard let stats else { return }
+        latestStats = stats
+        if let prev = previousStats, stats.timeMs > prev.timeMs {
+            rates = IoRates(from: prev, to: stats, source: statsSource)
+            readMBPlot.addDataPoint(rates.readMBps)
+            writeMBPlot.addDataPoint(rates.writeMBps)
+            readIopsPlot.addDataPoint(rates.readIops)
+            writeIopsPlot.addDataPoint(rates.writeIops)
+        }
+        previousStats = stats
+    }
+
     func start() {
         guard timer == nil else { return }
         if let daemon = managedDaemon {
@@ -119,6 +150,7 @@ final class AppModel {
             var nbd: NbdStatus?
             var smb: SmbStatus?
             var pools: [String] = []
+            var stats: DaemonStats?
             var error: String?
         }
         let snap = await Task.detached { () -> Snapshot in
@@ -130,6 +162,7 @@ final class AppModel {
                 s.nbd = try? client.nbdStatus()
                 s.smb = try client.smbStatus()
                 s.pools = (try? client.zpoolList().configuredNotImported) ?? []
+                s.stats = try? client.stats()
             } catch {
                 s.error = "\(error)"
             }
@@ -149,6 +182,7 @@ final class AppModel {
         nbd = snap.nbd
         smb = snap.smb
         configuredPools = snap.pools
+        sample(snap.stats)
     }
 
     func startManagedDaemon() {
@@ -193,14 +227,6 @@ final class AppModel {
         case .failed(let message): daemonState = "failed: \(message)"
         }
         daemonLog = daemon.output
-    }
-
-    /// Runs a "zpool …" or "zfs …" command line and returns the daemon's reply.
-    func run(_ line: String) async -> String {
-        let client = ControlClient(socketPath: socketPath)
-        return await Task.detached { () -> String in
-            do { return try client.runCommandLine(line) } catch { return "\(error)" }
-        }.value
     }
 
     func setLogLevel(_ level: String) async {

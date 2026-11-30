@@ -41,7 +41,7 @@ if wait_for 10 "$CLI" -s "$SOCK" daemon ping; then ok "daemon started for the ap
 
 expect "UserZFSKit probe against userzfsd" 0 "$UI_PROBE" "$SOCK"
 contains "status decodes" "daemon status decodes"
-contains "console works" "console runs"
+contains "zpool request round trip" "zpool command request round trip"
 
 if [[ -x "$APP/Contents/MacOS/UserZFS" ]]; then ok "UserZFS.app built"; else bad "UserZFS.app built" "$APP"; fi
 if [[ ! -e "$APP/Contents/MacOS/userzfsd" ]]; then ok "app has no separate daemon executable"; else bad "app has no separate daemon executable"; fi

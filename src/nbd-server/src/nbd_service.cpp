@@ -134,7 +134,7 @@ struct NbdService::Impl {
     std::list<std::thread> connThreads;
     std::list<int> connFds;
     std::atomic<uint32_t> connections{0};
-    std::atomic<uint64_t> bytesRead{0}, bytesWritten{0};
+    std::atomic<uint64_t> bytesRead{0}, bytesWritten{0}, readOps{0}, writeOps{0};
 
     void log(int level, const std::string& msg) {
         if (sink) sink(level, "nbd", msg);
@@ -579,6 +579,7 @@ struct NbdService::Impl {
                     break;
                 }
                 bytesRead.fetch_add(rq.length);
+                readOps.fetch_add(1);
                 if (!s.structured) {
                     if (!simpleReply(c, rq.cookie, 0, buf.data(), buf.size())) return;
                 } else {
@@ -599,7 +600,10 @@ struct NbdService::Impl {
                 if (dev.readOnly()) err = kErrPerm;
                 else if (!inRange) err = rq.offset > size ? kErrInval : kErrNoSpc;
                 else err = dev.write(rq.offset, buf.data(), buf.size(), rq.flags & kCmdFlagFua);
-                if (!err) bytesWritten.fetch_add(rq.length);
+                if (!err) {
+                    bytesWritten.fetch_add(rq.length);
+                    writeOps.fetch_add(1);
+                }
                 if (!replyStatus(c, s, rq, err)) return;
                 break;
             }
@@ -803,6 +807,8 @@ NbdServiceStatus NbdService::status() const {
     s.connections = d.connections.load();
     s.bytesRead = d.bytesRead.load();
     s.bytesWritten = d.bytesWritten.load();
+    s.readOps = d.readOps.load();
+    s.writeOps = d.writeOps.load();
     return s;
 }
 
