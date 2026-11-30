@@ -4,10 +4,10 @@
 
 | Part | Rule |
 |---|---|
-| `libuserzfs/` (ZFS engine, including the filesystem layer) | clean room: written from `doc/spec/`, no code from any ZFS implementation |
-| `smbfs/` (SMB server) | clean room: written from Microsoft's published protocol specifications; no code from, and no reading of, other SMB servers' sources |
-| `iscsi-target/` | a copy of the Cetus iSCSI target core (our own code) plus an adapter; not subject to the rule |
-| `userzfsd/`, `cli/`, `common/`, `tests/` | original code; ZFS format facts used in tests come from `doc/spec/` |
+| `src/libuserzfs/` (ZFS engine, including the filesystem layer) | clean room: written from `doc/spec/`, no code from any ZFS implementation |
+| `src/smbfs/` (SMB server) | clean room: written from Microsoft's published protocol specifications; no code from, and no reading of, other SMB servers' sources |
+| `src/iscsi-target/` | a copy of the Cetus iSCSI target core (our own code) plus an adapter; not subject to the rule |
+| `src/userzfsd/`, `src/cli/`, `src/common/`, `src/tests/` | original code; ZFS format facts used in tests come from `doc/spec/` |
 
 ## SMB
 
@@ -109,7 +109,7 @@ Adding a project to this table needs a licence check first.
 
 ## Self-check before each commit
 
-A commit to `libuserzfs/` or `smbfs/` must meet all of these:
+A commit to `src/libuserzfs/` or `src/smbfs/` must meet all of these:
 
 - It contains no text copied from another implementation's source or comments.
 - Every format fact it uses is in `doc/spec/`. If not, the spec is updated

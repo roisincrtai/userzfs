@@ -190,7 +190,7 @@ talks to userzfsd over the control socket with `zpool`, `zfs` and `zdb`
 syntax. See [design/daemon.md](design/daemon.md) for the command set and the
 control protocol.
 
-Test-only tools live in `tests/`:
+Test-only tools live in `src/tests/`:
 
 | Tool | Purpose |
 |---|---|

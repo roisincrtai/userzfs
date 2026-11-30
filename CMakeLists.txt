@@ -25,16 +25,16 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_subdirectory(libuserzfs)
-add_subdirectory(common)
-add_subdirectory(iscsi-target)
-add_subdirectory(smbfs)
-add_subdirectory(userzfsd)
-add_subdirectory(cli)
+add_subdirectory(src/libuserzfs)
+add_subdirectory(src/common)
+add_subdirectory(src/iscsi-target)
+add_subdirectory(src/smbfs)
+add_subdirectory(src/userzfsd)
+add_subdirectory(src/cli)
 
 install(FILES share/etc/userzfs.yaml DESTINATION etc/userzfs)
 
 if(USERZFS_BUILD_TESTS)
     enable_testing()
-    add_subdirectory(tests)
+    add_subdirectory(src/tests)
 endif()

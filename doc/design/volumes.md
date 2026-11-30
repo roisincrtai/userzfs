@@ -46,7 +46,7 @@ The UI shows a warning for `disabled`.
 
 ## iSCSI target in userzfsd
 
-`iscsi-target/` holds a copy of the Cetus iSCSI target core plus a service
+`src/iscsi-target/` holds a copy of the Cetus iSCSI target core plus a service
 adapter (`service/iscsi_service.*`). userzfsd configures it from the `iscsi`
 section of `userzfs.yaml` ([daemon.md](daemon.md)). LUN backends:
 

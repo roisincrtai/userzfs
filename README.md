@@ -13,14 +13,14 @@ server are being written. See `doc/plan.md`.
 
 | Directory | Contents |
 |---|---|
-| `libuserzfs/` | the ZFS engine → `libuserzfs.so` / `libuserzfs.dylib` (C ABI `userzfs.h`) |
-| `userzfsd/` | the daemon |
-| `cli/` | `userzfs_cli` |
-| `smbfs/` | SMB1/2/3 server |
-| `iscsi-target/` | iSCSI target |
-| `common/` | YAML, JSON and control protocol shared by daemon and CLI |
+| `src/libuserzfs/` | the ZFS engine → `libuserzfs.so` / `libuserzfs.dylib` (C ABI `userzfs.h`) |
+| `src/userzfsd/` | the daemon |
+| `src/cli/` | `userzfs_cli` |
+| `src/smbfs/` | SMB1/2/3 server |
+| `src/iscsi-target/` | iSCSI target |
+| `src/common/` | YAML, JSON and control protocol shared by daemon and CLI |
 | `share/etc/userzfs.yaml` | sample configuration |
-| `tests/` | unit and product-level test suites |
+| `src/tests/` | unit and product-level test suites |
 | `doc/` | design documents and the on-disk format specification |
 
 ## Build

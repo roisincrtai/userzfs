@@ -18,7 +18,7 @@
                               files / raw disks (vdevs)
 ```
 
-- **libuserzfs** is the engine. It knows nothing about networks, sockets or
+- **libuserzfs** (`src/libuserzfs/`) is the engine. It knows nothing about networks, sockets or
   configuration files. Everything goes through its C ABI ([api.md](api.md)).
 - **userzfsd** owns the engine instance, imports pools from `userzfs.yaml`,
   runs the iSCSI and SMB services and serves the control socket
@@ -68,25 +68,27 @@ never through direct calls.
 
 ```
 userzfs/
-  CMakeLists.txt           # self-contained project
-  libuserzfs/              # the engine → libuserzfs.so / .dylib
-    include/userzfs.h      #   exported C ABI (only uzfs_* symbols)
-    include/userzfs.hpp    #   header-only C++ wrapper (planned)
-    exports/               #   version script / exported-symbols list
-    src/
-      api/ platform/ codec/ format/ vdev/ blockio/ space/ pool/ object/ zap/ sa/
-      dedup/ clone/ txg/ intentlog/ dataset/ zpl/ volume/ replication/ admin/ events/
-    third_party/           #   lz4, zstd, blake3, mbedtls, zlib (pinned, unmodified; planned)
-  userzfsd/                # the daemon
-  cli/                     # userzfs_cli
-  common/                  # YAML subset reader, JSON, control protocol (daemon + CLI)
-  iscsi-target/            # iSCSI target (copy of the Cetus target core + service adapter)
-  smbfs/                   # SMB1/2/3 server
-  share/etc/userzfs.yaml   # sample configuration
-  tests/
-    unit/                  # C++ unit tests (CTest "unit")
-    product/               # end-to-end tests through userzfsd + userzfs_cli (CTest "product")
-  doc/                     # this documentation and the format spec
+  CMakeLists.txt             # self-contained project
+  README.md
+  doc/                       # this documentation and the format spec
+  share/etc/userzfs.yaml     # sample configuration
+  src/
+    libuserzfs/              # the engine → libuserzfs.so / .dylib
+      include/userzfs.h      #   exported C ABI (only uzfs_* symbols)
+      include/userzfs.hpp    #   header-only C++ wrapper (planned)
+      exports/               #   version script / exported-symbols list
+      src/
+        api/ platform/ codec/ format/ vdev/ blockio/ space/ pool/ object/ zap/ sa/
+        dedup/ clone/ txg/ intentlog/ dataset/ zpl/ volume/ replication/ admin/ events/
+      third_party/           #   lz4, zstd, blake3, mbedtls, zlib (pinned, unmodified; planned)
+    userzfsd/                # the daemon
+    cli/                     # userzfs_cli
+    common/                  # YAML subset reader, JSON, control protocol (daemon + CLI)
+    iscsi-target/            # iSCSI target (copy of the Cetus target core + service adapter)
+    smbfs/                   # SMB1/2/3 server
+    tests/
+      unit/                  # C++ unit tests (CTest "unit")
+      product/               # end-to-end tests through userzfsd + userzfs_cli (CTest "product")
 ```
 
 ## Zero-copy data path
@@ -207,7 +209,7 @@ the cache first, then unload idle metaslabs.
 - The library is written in **C++20** (std::span, concepts, `std::atomic_ref`,
   designated initialisers). The public C header is **C11**. The rest of Cetus
   stays on C++17; only this target uses C++20.
-- CMake `SHARED` library `userzfs` in `libuserzfs/`, producing `libuserzfs.so` or
+- CMake `SHARED` library `userzfs` in `src/libuserzfs/`, producing `libuserzfs.so` or
   `libuserzfs.dylib`. Builds use `-fvisibility=hidden`, and only `uzfs_*` is
   exported (version script on Linux, `-exported_symbols_list` on macOS).
   Third-party libraries are linked statically with their symbols hidden.

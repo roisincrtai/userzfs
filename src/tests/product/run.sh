@@ -11,7 +11,7 @@ set -u
 
 DAEMON=${1:?usage: run.sh <userzfsd> <userzfs_cli>}
 CLI=${2:?usage: run.sh <userzfsd> <userzfs_cli>}
-SRC_DIR=$(cd "$(dirname "$0")/../.." && pwd)
+SRC_DIR=$(cd "$(dirname "$0")/../../.." && pwd)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/userzfs-product.XXXXXX")
 PASS=0

@@ -8,11 +8,11 @@ add_executable(userzfs_unit_tests
     unit/test_main.cpp
     unit/test_yaml_json.cpp
     unit/test_components.cpp
-    ${PROJECT_SOURCE_DIR}/userzfsd/config.cpp
+    ${PROJECT_SOURCE_DIR}/src/userzfsd/config.cpp
 )
 target_include_directories(userzfs_unit_tests PRIVATE
-    ${PROJECT_SOURCE_DIR}/userzfsd
-    ${PROJECT_SOURCE_DIR}/iscsi-target/common)
+    ${PROJECT_SOURCE_DIR}/src/userzfsd
+    ${PROJECT_SOURCE_DIR}/src/iscsi-target/common)
 target_compile_definitions(userzfs_unit_tests PRIVATE USERZFS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(userzfs_unit_tests PRIVATE
     userzfs userzfs_common userzfs_iscsi_target userzfs_smbfs Threads::Threads)

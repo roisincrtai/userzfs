@@ -3,7 +3,7 @@
 ## Test tree
 
 ```
-tests/
+src/tests/
   CMakeLists.txt     # registers the suites with CTest
   unit/              # C++ unit tests (userzfs_unit_tests), CTest "unit"
   product/run.sh     # product-level suite, CTest "product"
@@ -51,7 +51,7 @@ ZFS:
 - compressed, deduplicated, and encrypted datasets with known keys.
 
 The pool images and their expected content (checksums per volume, a `zdb`-style
-JSON dump of the structure) are stored compressed under `tests/golden/`. They
+JSON dump of the structure) are stored compressed under `src/tests/golden/`. They
 are produced by running the tools only, as black-box observation. Each image
 records the implementation version that made it.
 

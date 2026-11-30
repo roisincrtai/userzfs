@@ -14,8 +14,8 @@
    feature. Pools with unsupported features follow the feature-flag rules
    ([features.md](features.md)).
 3. **Serve storage.** userzfsd serves:
-   - **volumes** as iSCSI LUNs (`iscsi-target/`);
-   - **filesystems** over SMB (`smbfs/`, the full SMB1/SMB2/SMB3 protocol
+   - **volumes** as iSCSI LUNs (`src/iscsi-target/`);
+   - **filesystems** over SMB (`src/smbfs/`, the full SMB1/SMB2/SMB3 protocol
      family, written in C++, see [design/smb.md](design/smb.md)).
 4. **Zero-copy data path.** Data moves from devices through the cache to
    iSCSI and SMB without extra copies wherever the platform allows
@@ -33,14 +33,14 @@
 
 | Item | Location | Product |
 |---|---|---|
-| ZFS engine | `libuserzfs/` | `libuserzfs.so` / `libuserzfs.dylib`, C ABI `userzfs.h` |
-| Daemon | `userzfsd/` | `userzfsd`: foreground by default, `-d` to daemonize |
-| Admin client | `cli/` | `userzfs_cli`: zpool/zfs syntax over the control socket |
-| iSCSI target | `iscsi-target/` | static library linked into userzfsd |
-| SMB server | `smbfs/` | static library linked into userzfsd |
-| Shared code | `common/` | YAML subset reader, JSON, control protocol |
+| ZFS engine | `src/libuserzfs/` | `libuserzfs.so` / `libuserzfs.dylib`, C ABI `userzfs.h` |
+| Daemon | `src/userzfsd/` | `userzfsd`: foreground by default, `-d` to daemonize |
+| Admin client | `src/cli/` | `userzfs_cli`: zpool/zfs syntax over the control socket |
+| iSCSI target | `src/iscsi-target/` | static library linked into userzfsd |
+| SMB server | `src/smbfs/` | static library linked into userzfsd |
+| Shared code | `src/common/` | YAML subset reader, JSON, control protocol |
 | Configuration | `share/etc/userzfs.yaml` | YAML config of userzfsd |
-| Tests | `tests/` | unit and product-level suites (CTest) |
+| Tests | `src/tests/` | unit and product-level suites (CTest) |
 
 ## Non-goals
 
@@ -63,7 +63,7 @@
   are designed here.
 - **Spec before code.** Each milestone's part of the format spec is written
   and reviewed before its implementation starts.
-- **Product tests from day one.** Every milestone extends `tests/product`
+- **Product tests from day one.** Every milestone extends `src/tests/product`
   with end-to-end scenarios through userzfsd and userzfs_cli.
 
 ## Milestones
