@@ -14,7 +14,7 @@ server are being written. See `doc/plan.md`.
 | Directory | Contents |
 |---|---|
 | `src/libuserzfs/` | the ZFS engine → `libuserzfs.so` / `libuserzfs.dylib` (C ABI `userzfs.h`) |
-| `src/userzfsd/` | the daemon |
+| `src/userzfsd/` | libuserzfsd (`start_userzfs()`, the daemon runtime) and the `userzfsd` executable |
 | `src/cli/` | `userzfs_cli` |
 | `src/smbfs/` | SMB1/2/3 server |
 | `src/iscsi-target/` | iSCSI target |
@@ -43,7 +43,7 @@ otherwise `./build/userzfs/` (`USERZFS_BUILD_DIR` overrides both).
 | Path | Contents |
 |---|---|
 | `build/userzfs/bin/` | `userzfsd`, `userzfs_cli` |
-| `build/userzfs/lib/` | `libuserzfs` |
+| `build/userzfs/lib/` | `libuserzfs`, `libuserzfsd` |
 | `build/userzfs/etc/` | `userzfs.yaml` (copied from `share/etc/`) |
 | `build/userzfs/UserZFS.app` | the UserZFS app (macOS) |
 | `build/userzfs/cmake/` | CMake and SwiftPM intermediates, test binaries |

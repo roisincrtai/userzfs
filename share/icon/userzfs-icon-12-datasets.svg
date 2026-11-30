@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<title>UserZFS icon 12-datasets</title>
+<defs><linearGradient id="g12" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1F7FCB"/><stop offset="1" stop-color="#0D3C66"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g12)"/><path d="M230,250 q0,-30 30,-30 h126.0 l30,30 h234.0 q30,0 30,30 v270 q0,30 -30,30 h-390 q-30,0 -30,-30 z" fill="#9FD8FF"/><path d="M300,360 q0,-30 30,-30 h126.0 l30,30 h234.0 q30,0 30,30 v270 q0,30 -30,30 h-390 q-30,0 -30,-30 z" fill="#5FB8F5"/><path d="M370,470 q0,-30 30,-30 h126.0 l30,30 h234.0 q30,0 30,30 v270 q0,30 -30,30 h-390 q-30,0 -30,-30 z" fill="#fff"/><path d="M520,555 h120 v28 L555.0,642 H640 v28 H520 v-28 L605.0,583 H520 z" fill="#1F7FCB"/>
+</svg>

@@ -5,10 +5,12 @@ standalone macOS app written in pure Swift (SwiftUI, Swift Package Manager).
 
 ## The app owns its daemon
 
-- **Bundled:** `userzfsd` is in `Contents/MacOS/` and `libuserzfs` in
-  `Contents/Frameworks/`.
-- **Launch:** at launch the app starts `userzfsd -s` (subprocess mode) as a
-  child process (`ManagedDaemon` in UserZFSKit). The child's configuration,
+- **Bundled:** libuserzfsd (the daemon runtime) and libuserzfs are in
+  `Contents/Frameworks/`. There is no separate daemon executable.
+- **Launch:** at launch the app relaunches its own executable as a child
+  process, `UserZFS --start-userzfs CONFIG` (`ManagedDaemon` in UserZFSKit).
+  `DaemonEntry` in that child loads libuserzfsd and calls `start_userzfs()` in
+  subprocess mode. The child never opens a window. The child's configuration,
   control socket and state live in `~/Library/Application Support/UserZFS/`.
   The configuration is created from the bundled template on first launch and
   then belongs to the user.

@@ -330,5 +330,5 @@ UI-003	ui	pool management in the app (create, import, export, scrub, status)	M3	
 UI-004	ui	dataset and volume management in the app (create, snapshot, clone, properties)	M6	-
 UI-005	ui	iSCSI, NBD and SMB configuration from the app	M5	-
 UI-006	ui	app UI automation tests (launch, navigate every pane)	M3	-
-UI-007	ui	app runs its bundled userzfsd in subprocess mode (-s) and stops it on quit	M0	ui.sh
+UI-007	ui	app runs its daemon as a subprocess of itself calling start_userzfs() (subprocess mode) and stops it on quit	M0	ui.sh
 UI-008	ui	child userzfsd stops by itself when the app dies	M0	ui.sh

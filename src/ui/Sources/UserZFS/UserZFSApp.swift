@@ -20,7 +20,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
-@main
 struct UserZFSApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
@@ -64,9 +63,10 @@ final class AppModel {
     }
     var refreshInterval: Double = 2
 
-    /// The app's own userzfsd (bundled in Contents/MacOS).
+    /// The app's own daemon: this executable relaunched as a subprocess that
+    /// calls start_userzfs() from the bundled libuserzfsd.
     let managedDaemon: ManagedDaemon? = {
-        guard let exe = Bundle.main.url(forAuxiliaryExecutable: "userzfsd") else { return nil }
+        guard DaemonEntry.libraryURL != nil, let exe = Bundle.main.executableURL else { return nil }
         let template = Bundle.main.url(forResource: "userzfs", withExtension: "yaml")
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
         return ManagedDaemon(executable: exe, template: template)
@@ -99,7 +99,7 @@ final class AppModel {
             }
             if !useExternalDaemon { startManagedDaemon() }
         } else if !useExternalDaemon {
-            daemonState = "no bundled userzfsd (running outside the app bundle?)"
+            daemonState = "libuserzfsd not found (running outside the app bundle?)"
         }
         timer = Task { [weak self] in
             while !Task.isCancelled {

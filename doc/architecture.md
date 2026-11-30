@@ -22,9 +22,11 @@
 
 - **libuserzfs** (`src/libuserzfs/`) is the engine. It knows nothing about networks, sockets or
   configuration files. Everything goes through its C ABI ([api.md](api.md)).
-- **userzfsd** owns the engine instance, imports pools from `userzfs.yaml`,
-  runs the iSCSI and SMB services and serves the control socket
-  ([design/daemon.md](design/daemon.md)).
+- **libuserzfsd** is the daemon runtime: `start_userzfs()` owns the engine
+  instance, imports pools from `userzfs.yaml`, runs the iSCSI, NBD and SMB
+  services and serves the control socket ([design/daemon.md](design/daemon.md)).
+  The `userzfsd` executable is only an option parser around it. The UserZFS
+  app calls it in a subprocess of itself.
 - **userzfs_cli** is a thin client. It parses `zpool`/`zfs` syntax, sends
   requests over the control socket and formats the replies like the official
   tools. All administration goes through it.
@@ -83,7 +85,7 @@ userzfs/
         api/ platform/ codec/ format/ vdev/ blockio/ space/ pool/ object/ zap/ sa/
         dedup/ clone/ txg/ intentlog/ dataset/ zpl/ volume/ replication/ admin/ events/
       third_party/           #   lz4, zstd, blake3, mbedtls, zlib (pinned, unmodified; planned)
-    userzfsd/                # the daemon
+    userzfsd/                # libuserzfsd (start_userzfs) and the userzfsd executable
     cli/                     # userzfs_cli
     common/                  # YAML subset reader, JSON, control protocol (daemon + CLI)
     iscsi-target/            # iSCSI target (copy of the Cetus target core + service adapter)

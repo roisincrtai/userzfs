@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<title>UserZFS icon 04-snapshot-shutter</title>
+<defs><linearGradient id="g4" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3E4566"/><stop offset="1" stop-color="#1B1F33"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g4)"/><circle cx="512" cy="512" r="290" fill="#2A2F45"/><path d="M512,512 L732.0,512.0 A220,220 0 0 1 622.0,702.5 z" fill="#FFB347"/><path d="M512,512 L622.0,702.5 A220,220 0 0 1 402.0,702.5 z" fill="#FF9A3C"/><path d="M512,512 L402.0,702.5 A220,220 0 0 1 292.0,512.0 z" fill="#FF8331"/><path d="M512,512 L292.0,512.0 A220,220 0 0 1 402.0,321.5 z" fill="#FF6B26"/><path d="M512,512 L402.0,321.5 A220,220 0 0 1 622.0,321.5 z" fill="#FF8331"/><path d="M512,512 L622.0,321.5 A220,220 0 0 1 732.0,512.0 z" fill="#FF9A3C"/><circle cx="512" cy="512" r="70" fill="#2A2F45"/><circle cx="512" cy="512" r="24" fill="#FFD9A8"/>
+</svg>

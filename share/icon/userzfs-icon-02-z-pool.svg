@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<title>UserZFS icon 02-z-pool</title>
+<defs><linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#11A5C8"/><stop offset="1" stop-color="#0A5F9E"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g2)"/><path d="M300,220 h424 v90 L412.5,530 H724 v90 H300 v-90 L611.5,310 H300 z" fill="#fff"/><path d="M180,700 q83,-40 166,0 t166,0 t166,0 t166,0" fill="none" stroke="#fff" stroke-opacity="0.9" stroke-width="26" stroke-linecap="round"/><path d="M180,770 q83,-40 166,0 t166,0 t166,0 t166,0" fill="none" stroke="#fff" stroke-opacity="0.6" stroke-width="26" stroke-linecap="round"/><path d="M180,840 q83,-40 166,0 t166,0 t166,0 t166,0" fill="none" stroke="#fff" stroke-opacity="0.35" stroke-width="26" stroke-linecap="round"/>
+</svg>

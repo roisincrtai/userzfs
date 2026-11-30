@@ -33,8 +33,13 @@ case "$MODE" in
     *) echo "usage: $0 [release|debug|test]" >&2; exit 2 ;;
 esac
 
+EXTRA=()
+if [ "$(uname -s)" = Darwin ]; then
+    EXTRA+=("-DUSERZFS_BUILD_UI=${USERZFS_BUILD_UI:-ON}")  # UserZFS.app (needs Swift)
+fi
+
 mkdir -p "$OUT"
-cmake -S "$SRC" -B "$OUT/cmake" -DCMAKE_BUILD_TYPE="$TYPE" -DUSERZFS_OUTPUT_DIR="$OUT"
+cmake -S "$SRC" -B "$OUT/cmake" -DCMAKE_BUILD_TYPE="$TYPE" -DUSERZFS_OUTPUT_DIR="$OUT" ${EXTRA[@]+"${EXTRA[@]}"}
 cmake --build "$OUT/cmake" -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 
 if [ "$MODE" = test ]; then

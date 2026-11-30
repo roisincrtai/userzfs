@@ -44,18 +44,19 @@ contains "status decodes" "daemon status decodes"
 contains "console works" "console runs"
 
 if [[ -x "$APP/Contents/MacOS/UserZFS" ]]; then ok "UserZFS.app built"; else bad "UserZFS.app built" "$APP"; fi
-if [[ -x "$APP/Contents/MacOS/userzfsd" ]]; then ok "app bundles userzfsd"; else bad "app bundles userzfsd"; fi
-if ls "$APP"/Contents/Frameworks/libuserzfs.*dylib >/dev/null 2>&1; then ok "app bundles libuserzfs"; else bad "app bundles libuserzfs"; fi
+if [[ ! -e "$APP/Contents/MacOS/userzfsd" ]]; then ok "app has no separate daemon executable"; else bad "app has no separate daemon executable"; fi
+if [[ -f "$APP/Contents/Frameworks/libuserzfsd.0.dylib" ]]; then ok "app bundles libuserzfsd (start_userzfs)"; else bad "app bundles libuserzfsd"; fi
+if [[ -f "$APP/Contents/Frameworks/libuserzfs.0.dylib" ]]; then ok "app bundles libuserzfs"; else bad "app bundles libuserzfs"; fi
 if [[ -f "$APP/Contents/Resources/userzfs.yaml" ]]; then ok "app bundles the configuration template"; else bad "app bundles the configuration template"; fi
-expect "bundled userzfsd runs from inside the app" 0 "$APP/Contents/MacOS/userzfsd" -V
 
-# The app's way of running the daemon: subprocess mode (-s).
+# The app's way of running the daemon: it relaunches itself with
+# --start-userzfs, and that subprocess calls start_userzfs() (subprocess mode).
 # The support directory must be short enough for a Unix socket path.
 SUP=$(mktemp -d /tmp/uzsup.XXXXXX)
-expect "managed child daemon: start, status, stop, restart" 0 "$UI_PROBE" --managed "$APP/Contents/MacOS/userzfsd" "$SUP"
+expect "managed child daemon: start, status, stop, restart" 0 "$UI_PROBE" --managed "$APP/Contents/MacOS/UserZFS" "$SUP"
 contains "runs in subprocess mode" "subprocess mode, not detached"
 contains "watches its parent" "watches its parent"
-OUT=$("$UI_PROBE" --orphan "$APP/Contents/MacOS/userzfsd" "$SUP" 2>&1)
+OUT=$("$UI_PROBE" --orphan "$APP/Contents/MacOS/UserZFS" "$SUP" 2>&1)
 CHILD=$(echo "$OUT" | sed -n 's/^pid //p')
 if [[ -n "$CHILD" ]] && wait_for 10 bash -c "! kill -0 $CHILD 2>/dev/null"; then
     ok "child daemon stops when its parent dies (app crash)"

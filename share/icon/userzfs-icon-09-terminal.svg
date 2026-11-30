@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<title>UserZFS icon 09-terminal</title>
+<defs><linearGradient id="g9" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3A4256"/><stop offset="1" stop-color="#1A1E29"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g9)"/><rect x="190" y="230" width="644" height="564" rx="48" fill="#11141C"/><rect x="190" y="230" width="644" height="74" rx="48" fill="#2B3040"/><rect x="190" y="280" width="644" height="24" fill="#2B3040"/><circle cx="248" cy="267" r="15" fill="#FF6159"/><circle cx="296" cy="267" r="15" fill="#FFBD2E"/><circle cx="344" cy="267" r="15" fill="#28C941"/><path d="M260,420 l70,52 l-70,52" fill="none" stroke="#3CE18F" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/><path d="M380,400 h160 v34 L422.5,516 H540 v34 H380 v-34 L497.5,434 H380 z" fill="#3CE18F"/><rect x="580" y="520" width="120" height="30" rx="8" fill="#3CE18F"/>
+</svg>

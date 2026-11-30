@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<title>UserZFS icon 13-storage-cube</title>
+<defs><linearGradient id="g13" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1FA38E"/><stop offset="1" stop-color="#0B4F45"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g13)"/><path d="M512,200 L746.9,335.0 L512,470 L277.1,335.0 z" fill="#FFFFFF"/><path d="M277.1,335.0 L512,470 V740 L277.1,605.0 z" fill="#9AE6D8"/><path d="M746.9,335.0 L512,470 V740 L746.9,605.0 z" fill="#54C3B1"/><line x1="277.1" y1="425" x2="512" y2="560" stroke="#2E8F80" stroke-width="10"/><line x1="746.9" y1="425" x2="512" y2="560" stroke="#2E8F80" stroke-width="10"/><line x1="277.1" y1="515" x2="512" y2="650" stroke="#2E8F80" stroke-width="10"/><line x1="746.9" y1="515" x2="512" y2="650" stroke="#2E8F80" stroke-width="10"/>
+</svg>

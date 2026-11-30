@@ -1,9 +1,10 @@
 // ManagedDaemon.swift — runs userzfsd as a child process of the app.
 //
-// The app owns the daemon: it starts userzfsd in subprocess mode (-s: exit
-// when the parent exits), keeps its own configuration and control socket in the app's support
-// directory, and stops the daemon when the app quits. If the app dies, the
-// daemon stops by itself.
+// The app owns the daemon: it launches itself as a subprocess
+// (`APP --start-userzfs CONFIG`), which calls start_userzfs() from libuserzfsd
+// in subprocess mode (see DaemonEntry). The daemon's configuration and
+// control socket live in the app's support directory; the app stops the
+// daemon when it quits, and the daemon stops by itself if the app dies.
 
 import Foundation
 
@@ -34,7 +35,10 @@ public final class ManagedDaemon: @unchecked Sendable {
         case failed(String)
     }
 
+    /// The program launched as the daemon subprocess (normally the app itself)
+    /// and the arguments placed before the configuration path.
     public let executable: URL
+    public let launchArguments: [String]
     public let paths: Paths
     public let template: String?
 
@@ -48,8 +52,10 @@ public final class ManagedDaemon: @unchecked Sendable {
     /// Called (on a background queue) when the state or output changes.
     public var onChange: (@Sendable () -> Void)?
 
-    public init(executable: URL, paths: Paths = .standard, template: String? = nil) {
+    public init(executable: URL, launchArguments: [String] = [DaemonEntry.flag], paths: Paths = .standard,
+                template: String? = nil) {
         self.executable = executable
+        self.launchArguments = launchArguments
         self.paths = paths
         self.template = template
     }
@@ -100,7 +106,7 @@ public final class ManagedDaemon: @unchecked Sendable {
         try prepare()
         let p = Process()
         p.executableURL = executable
-        p.arguments = ["-s", "-c", paths.config.path]
+        p.arguments = launchArguments + [paths.config.path]
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
@@ -123,7 +129,7 @@ public final class ManagedDaemon: @unchecked Sendable {
             try p.run()
         } catch {
             setState(.failed("cannot start \(executable.path): \(error.localizedDescription)"))
-            throw ControlError.connect("cannot start userzfsd: \(error.localizedDescription)")
+            throw ControlError.connect("cannot start the daemon subprocess: \(error.localizedDescription)")
         }
         lock.lock()
         process = p

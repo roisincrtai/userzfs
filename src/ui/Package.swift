@@ -12,7 +12,8 @@ let package = Package(
         .library(name: "UserZFSKit", targets: ["UserZFSKit"]),
     ],
     targets: [
-        .target(name: "UserZFSKit"),
+        .target(name: "CUserZFSD"),
+        .target(name: "UserZFSKit", dependencies: ["CUserZFSD"]),
         .executableTarget(name: "UserZFS", dependencies: ["UserZFSKit"]),
         .executableTarget(name: "UserZFSProbe", dependencies: ["UserZFSKit"]),
         .testTarget(name: "UserZFSKitTests", dependencies: ["UserZFSKit"]),

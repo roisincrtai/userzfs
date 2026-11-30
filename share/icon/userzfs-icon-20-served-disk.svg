@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<title>UserZFS icon 20-served-disk</title>
+<defs><linearGradient id="g20" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2DA44E"/><stop offset="1" stop-color="#0F4D24"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g20)"/><path d="M312,470 v90 a200,56 0 0 0 400,0 v-90 z" fill="#2DA44E" opacity="1"/><ellipse cx="512" cy="470" rx="200" ry="56" fill="#C7F9CC" opacity="1"/><line x1="512" y1="616" x2="250" y2="760" stroke="#C7F9CC" stroke-width="18"/><circle cx="250" cy="760" r="44" fill="#fff"/><line x1="512" y1="616" x2="512" y2="800" stroke="#C7F9CC" stroke-width="18"/><circle cx="512" cy="800" r="44" fill="#fff"/><line x1="512" y1="616" x2="774" y2="760" stroke="#C7F9CC" stroke-width="18"/><circle cx="774" cy="760" r="44" fill="#fff"/><path d="M380,300 a190,190 0 0 1 264,0" fill="none" stroke="#fff" stroke-width="20" stroke-linecap="round"/><path d="M420,250 a250,250 0 0 1 184,0" fill="none" stroke="#fff" stroke-opacity=".6" stroke-width="20" stroke-linecap="round"/>
+</svg>

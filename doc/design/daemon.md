@@ -1,6 +1,24 @@
 # userzfsd, userzfs.yaml and userzfs_cli
 
-## userzfsd
+## libuserzfsd and userzfsd
+
+The daemon runtime is a shared library, **libuserzfsd**, with one entry
+point:
+
+```c
+#include <userzfsd.h>
+start_userzfs_options o = { .size = sizeof o, .config_path = "/etc/userzfs/userzfs.yaml",
+                            .mode = USERZFSD_MODE_SUBPROCESS };
+int status = start_userzfs(&o);   /* returns when the daemon stops */
+```
+
+- The **`userzfsd`** executable is only `main()` and the option parser; it
+  fills `start_userzfs_options` and calls `start_userzfs()`.
+- The **UserZFS app** has no daemon executable. It relaunches itself as a
+  subprocess (`UserZFS --start-userzfs CONFIG`), and that subprocess loads
+  libuserzfsd and calls `start_userzfs()` in subprocess mode ([ui.md](ui.md)).
+
+## userzfsd command line
 
 ```
 userzfsd [-c config] [-d | -s] [-t] [-V] [-h]

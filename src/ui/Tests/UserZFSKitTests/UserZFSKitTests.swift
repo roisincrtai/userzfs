@@ -77,10 +77,16 @@ final class UserZFSKitTests: XCTestCase {
 
     func testManagedDaemonMissingExecutable() {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("uzm-\(getpid())")
-        let d = ManagedDaemon(executable: URL(fileURLWithPath: "/nonexistent/userzfsd"), paths: .init(supportDirectory: dir))
+        let d = ManagedDaemon(executable: URL(fileURLWithPath: "/nonexistent/UserZFS"), paths: .init(supportDirectory: dir))
         XCTAssertThrowsError(try d.start())
         if case .failed = d.state {} else { XCTFail("expected failed state, got \(d.state)") }
         try? FileManager.default.removeItem(at: dir)
+    }
+
+    func testDaemonEntryIgnoresNormalLaunch() {
+        DaemonEntry.runIfRequested(arguments: ["UserZFS"])  // returns: not the daemon subprocess
+        DaemonEntry.runIfRequested(arguments: ["UserZFS", "-NSDocumentRevisionsDebugMode", "YES"])
+        XCTAssertFalse(DaemonEntry.libraryCandidates().isEmpty)
     }
 
     func testUnreachableSocket() {

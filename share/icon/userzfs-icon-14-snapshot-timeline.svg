@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<title>UserZFS icon 14-snapshot-timeline</title>
+<defs><linearGradient id="g14" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7B4FF0"/><stop offset="1" stop-color="#33157F"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g14)"/><line x1="220" y1="512" x2="804" y2="512" stroke="#fff" stroke-opacity=".5" stroke-width="20" stroke-linecap="round"/><circle cx="260" cy="512" r="44" fill="#C9B8FF"/><circle cx="420" cy="512" r="56" fill="#DCD0FF"/><circle cx="590" cy="512" r="70" fill="#F0EBFF"/><circle cx="770" cy="512" r="90" fill="#fff"/><path d="M745,512 l18,18 l36,-38" fill="none" stroke="#6A3FE0" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

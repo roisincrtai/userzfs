@@ -2,11 +2,13 @@
 // userzfsd (used by the product tests).
 //
 //   userzfs-ui-probe <control-socket>
-//   userzfs-ui-probe --managed <userzfsd> <support-dir>    start/stop a child daemon
-//   userzfs-ui-probe --orphan <userzfsd> <support-dir>     start one, then exit without stopping it
+//   userzfs-ui-probe --managed <app-executable> <support-dir>   start/stop the app's daemon subprocess
+//   userzfs-ui-probe --orphan <app-executable> <support-dir>    start one, then exit without stopping it
 
 import Foundation
 import UserZFSKit
+
+DaemonEntry.runIfRequested()
 
 var failures = 0
 func check(_ ok: Bool, _ what: String) {
@@ -29,7 +31,7 @@ if args.count == 4, args[1] == "--managed" || args[1] == "--orphan" {
         print("pid \(pid)")
         exit(0)  // like a crashed app: the child must notice and stop
     }
-    check(true, "ManagedDaemon: started userzfsd as a child (pid \(pid))")
+    check(true, "ManagedDaemon: app relaunched itself as the daemon subprocess (pid \(pid))")
     check(FileManager.default.fileExists(atPath: daemon.paths.config.path), "ManagedDaemon: config written to the support directory")
     let st = try? daemon.client.status()
     check(st?.mode == "subprocess", "ManagedDaemon: daemon runs in subprocess mode, not detached")
@@ -45,7 +47,7 @@ if args.count == 4, args[1] == "--managed" || args[1] == "--orphan" {
 }
 
 guard args.count == 2 else {
-    FileHandle.standardError.write("usage: userzfs-ui-probe <control-socket> | --managed|--orphan <userzfsd> <support-dir>\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: userzfs-ui-probe <control-socket> | --managed|--orphan <app-executable> <support-dir>\n".data(using: .utf8)!)
     exit(2)
 }
 

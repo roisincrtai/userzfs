@@ -1,0 +1,8 @@
+USERZFSD_1 {
+  global:
+    start_userzfs;
+    userzfsd_version;
+    userzfsd_default_config;
+  local:
+    *;
+};
