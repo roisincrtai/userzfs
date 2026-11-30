@@ -1,0 +1,49 @@
+// config.h — userzfs.yaml model for userzfsd.
+#pragma once
+
+#include "iscsi_service.h"
+#include "smbfs/smb_service.h"
+
+#include <string>
+#include <vector>
+
+namespace userzfs::daemon {
+
+struct DaemonSection {
+    std::string controlSocket = "/var/run/userzfs/userzfsd.sock";
+    std::string pidFile = "/var/run/userzfs/userzfsd.pid";
+    std::string logFile;        // empty: stderr in the foreground, syslog as a daemon
+    std::string logLevel = "info";
+    std::string stateDir = "/var/lib/userzfs";
+};
+
+struct EngineSection {
+    unsigned long long memoryLimit = 0;  // 0: automatic
+    unsigned ioThreads = 0;
+    unsigned cpuThreads = 0;
+};
+
+struct PoolSection {
+    std::string name;
+    std::vector<std::string> devices;
+    bool import = true;
+    bool readOnly = false;
+};
+
+struct Config {
+    std::string path;  // file the config was loaded from
+    DaemonSection daemon;
+    EngineSection engine;
+    std::vector<PoolSection> pools;
+    iscsi::IscsiServiceConfig iscsi;
+    smb::SmbServiceConfig smb;
+};
+
+// Loads and validates a config file. Throws std::runtime_error with a
+// message naming the file and line on any error.
+Config loadConfig(const std::string& path);
+
+// Log level names: trace, debug, info, warn, error. Returns -1 if unknown.
+int parseLogLevel(const std::string& name);
+
+} // namespace userzfs::daemon

@@ -1,0 +1,75 @@
+# userzfs.yaml — configuration of userzfsd.
+#
+# Sizes accept K, M, G, T suffixes (powers of 1024): 512M, 10G, 1TiB.
+# Booleans: true/false, yes/no, on/off.
+
+daemon:
+  control_socket: /var/run/userzfs/userzfsd.sock   # userzfs_cli connects here
+  pid_file: /var/run/userzfs/userzfsd.pid
+  log_file: ""            # empty: stderr in the foreground, syslog with -d
+  log_level: info         # trace, debug, info, warn, error
+  state_dir: /var/lib/userzfs
+
+engine:
+  memory_limit: 0         # cache + dirty data; 0 = automatic
+  io_threads: 0           # 0 = automatic
+  cpu_threads: 0          # 0 = automatic
+
+# Pools imported at startup. Devices are files or raw disks.
+pools: []
+#  - name: tank
+#    devices:
+#      - /dev/disk4
+#      - /srv/userzfs/tank-1.img
+#    import: true
+#    readonly: false
+
+iscsi:
+  enabled: false
+  portal:
+    address: 0.0.0.0
+    port: 3260
+  negotiation:
+    max_recv_data_segment_length: 256K
+    max_burst_length: 1M
+    first_burst_length: 256K
+    initial_r2t: false
+    immediate_data: true
+    header_digest: none   # none or crc32c
+    data_digest: none
+  targets: []
+#  - iqn: iqn.2026-11.io.userzfs:target0
+#    alias: demo
+#    auth:
+#      method: none        # none, chap, mutual_chap
+#      # user: initiator-user
+#      # secret: at-least-12-characters
+#    luns:
+#      - lun: 0
+#        backend: ram      # ram, file or volume
+#        size: 1G
+#      - lun: 1
+#        backend: file
+#        path: /var/lib/userzfs/disks/lun1.img
+#        size: 10G
+#        block_size: 512
+#      - lun: 2
+#        backend: volume   # a ZFS volume
+#        volume: tank/vols/vm1
+
+smb:
+  enabled: false
+  listen:
+    address: 0.0.0.0
+    port: 445
+  server_name: USERZFS
+  workgroup: WORKGROUP
+  min_dialect: "2.1"      # 1.0 (SMB1), 2.0.2, 2.1, 3.0, 3.0.2, 3.1.1
+  max_dialect: "3.1.1"
+  require_signing: false
+  require_encryption: false
+  shares: []
+#  - name: data
+#    dataset: tank/data
+#    comment: Shared data
+#    readonly: false

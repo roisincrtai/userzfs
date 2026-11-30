@@ -1,0 +1,59 @@
+// daemon.h — userzfsd runtime: modules, control commands, lifecycle.
+#pragma once
+
+#include "config.h"
+#include "control_server.h"
+#include "json.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+
+namespace userzfs::iscsi { class IscsiService; }
+namespace userzfs::smb { class SmbService; }
+
+namespace userzfs::daemon {
+
+class Daemon {
+public:
+    Daemon(Config config, bool foreground);
+    ~Daemon();
+
+    // Starts the engine and services and begins serving the control socket
+    // (already bound by the caller). Returns false if the engine fails.
+    bool start(int controlFd);
+
+    // Blocks until requestStop() is called (by a signal or a command).
+    void waitForStop();
+    void requestStop(const std::string& reason);
+
+    void stop();
+
+private:
+    json::Value handle(const json::Value& request);
+
+    json::Value cmdVersion() const;
+    json::Value cmdStatus() const;
+    json::Value cmdZpool(const std::string& sub, const json::Value& args);
+    json::Value cmdZfs(const std::string& sub, const json::Value& args);
+    json::Value cmdIscsiStatus() const;
+    json::Value cmdSmbStatus() const;
+    json::Value cmdLogLevel(const json::Value& args);
+
+    Config m_config;
+    bool m_foreground;
+    std::chrono::steady_clock::time_point m_started;
+    ControlServer m_control;
+    std::unique_ptr<iscsi::IscsiService> m_iscsi;
+    std::unique_ptr<smb::SmbService> m_smb;
+    bool m_engineUp = false;
+
+    std::mutex m_stopMutex;
+    std::condition_variable m_stopCv;
+    bool m_stopRequested = false;
+    std::string m_stopReason;
+};
+
+} // namespace userzfs::daemon

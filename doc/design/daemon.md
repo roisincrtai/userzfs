@@ -1,0 +1,118 @@
+# userzfsd, userzfs.yaml and userzfs_cli
+
+## userzfsd
+
+```
+userzfsd [-c config] [-d] [-t] [-V] [-h]
+```
+
+| Option | Meaning |
+|---|---|
+| `-c config` | configuration file (default `<prefix>/etc/userzfs/userzfs.yaml`) |
+| `-d` | run as a daemon: fork, `setsid`, `chdir /`, standard streams to `/dev/null` |
+| `-t` | validate the configuration and exit |
+| `-V` | print the version |
+| (none) | run in the foreground, logging to stderr |
+
+### Startup order
+
+1. Read and validate `userzfs.yaml`. Errors name the file and line.
+2. Open the log file if one is configured.
+3. Bind the control socket. If another daemon answers on it, refuse to
+   start; a stale socket file is replaced.
+4. With `-d`: fork. The parent waits on a pipe until the child reports
+   success or failure, so `userzfsd -d` exits non-zero if startup fails.
+   Without a log file, a daemon logs to syslog.
+5. Write the pid file.
+6. Initialise libuserzfs and import the configured pools.
+7. Start the iSCSI and SMB services. A service that fails (port in use,
+   unimplemented feature) reports its error in `status`; the daemon keeps
+   running.
+8. Serve the control socket.
+
+Forking happens before any thread is created.
+
+### Signals
+
+| Signal | Effect |
+|---|---|
+| SIGTERM, SIGINT | orderly stop: services stop, pools export, socket and pid file are removed, exit 0 |
+| SIGHUP | configuration reload (planned; logged and ignored for now) |
+| SIGPIPE | ignored |
+
+## userzfs.yaml
+
+The sample with every key and its default is `share/etc/userzfs.yaml`.
+Unknown keys are errors, so typos are caught.
+
+| Section | Keys |
+|---|---|
+| `daemon` | `control_socket`, `pid_file`, `log_file` (empty: stderr or syslog), `log_level` (trace, debug, info, warn, error), `state_dir` |
+| `engine` | `memory_limit` (size; 0 = automatic), `io_threads`, `cpu_threads` |
+| `pools[]` | `name`, `devices` (files or raw disks), `import` (at startup), `readonly` |
+| `iscsi` | `enabled`, `portal {address, port}`, `negotiation {max_recv_data_segment_length, max_burst_length, first_burst_length, initial_r2t, immediate_data, header_digest, data_digest}`, `targets[]` |
+| `iscsi.targets[]` | `iqn`, `alias`, `auth {method: none, chap or mutual_chap; user, secret, mutual_user, mutual_secret}`, `luns[]` |
+| `iscsi.targets[].luns[]` | `lun`, `backend` (ram, file, volume), `path`, `volume`, `size`, `block_size` (512 or 4096), `readonly`, `alias` |
+| `smb` | `enabled`, `listen {address, port}`, `server_name`, `workgroup`, `min_dialect`, `max_dialect` (1.0, 2.0.2, 2.1, 3.0, 3.0.2, 3.1.1), `require_signing`, `require_encryption`, `shares[]` |
+| `smb.shares[]` | `name`, `dataset`, `comment`, `readonly`, `browseable` |
+
+Sizes accept `K`, `M`, `G`, `T`, `P` (powers of 1024, optional `iB`/`B`).
+
+The YAML reader supports the subset these files need: block mappings and
+sequences, flow `[...]` and `{...}`, plain and quoted scalars, and comments.
+It rejects anchors, aliases, tags, block scalars and multiple documents.
+
+## Control protocol
+
+| Item | Value |
+|---|---|
+| Transport | Unix-domain stream socket at `daemon.control_socket` (mode 0660) |
+| Frame | 4-byte big-endian length (1 … 16 MiB), then UTF-8 JSON |
+| Request | `{"cmd": "<name>", "args": {...}}` |
+| Response | `{"ok": true, "result": ...}` or `{"ok": false, "error": "...", "code": <uzfs error>}` |
+
+A connection may carry any number of request/response pairs. Clients are
+served concurrently, one thread per connection.
+
+### Commands
+
+| Command | Arguments | Result |
+|---|---|---|
+| `daemon.ping` | — | `{pong: true}` |
+| `daemon.version` | — | daemon, library and ABI versions, pool version |
+| `daemon.status` | — | pid, uptime, mode, config, pools, service states |
+| `daemon.log_level` | `level` (optional) | current level |
+| `daemon.shutdown` | — | stops the daemon after replying |
+| `iscsi.status` | — | portal, targets, LUNs, sessions |
+| `smb.status` | — | listener, shares, sessions |
+| `zpool.<subcommand>` | `argv` (the arguments after the subcommand) | subcommand result |
+| `zfs.<subcommand>` | `argv` | subcommand result |
+| `zdb` (planned) | `argv` | read-only inspection output |
+
+`zpool.*` and `zfs.*` accept every subcommand name of the official tools.
+Those the engine cannot serve yet answer `ENOTSUP` with an explanation.
+
+## userzfs_cli
+
+```
+userzfs_cli [-s socket | -c config] [--json] <group> <command> [args...]
+```
+
+| Group | Commands |
+|---|---|
+| `zpool` | every `zpool` subcommand, with the official syntax: `userzfs_cli zpool create tank mirror /dev/disk4 /dev/disk5`, `userzfs_cli zpool status -v`, … |
+| `zfs` | every `zfs` subcommand, with the official syntax: `userzfs_cli zfs create -V 10G tank/vol`, `userzfs_cli zfs snapshot -r tank@daily`, … (aliases `snap`, `recv`, `umount` accepted) |
+| `zdb` | (planned) read-only pool inspection |
+| `daemon` | `ping`, `version`, `status`, `log-level [LEVEL]`, `shutdown` |
+| `iscsi` | `status` (runtime target/LUN management comes with M5) |
+| `smb` | `status` (share management comes with M8) |
+
+Socket lookup: `-s`, then `daemon.control_socket` from `-c config`, then
+`$USERZFS_SOCKET`, then the default config file, then
+`/var/run/userzfs/userzfsd.sock`.
+
+Output follows the official tools' formats: tables, `-H` (scripted), `-p`
+(parsable numbers), `-o` (columns). `--json` prints the raw response.
+
+Exit status: 0 on success, 1 when the daemon reports an error or cannot be
+reached, 2 for usage errors. This matches the official tools.

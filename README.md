@@ -1,0 +1,55 @@
+# userzfs
+
+A complete ZFS implementation in user space, written in C++. It uses the
+standard ZFS on-disk format of FreeBSD and Linux, with files or raw disks as
+devices. `userzfsd` serves ZFS volumes over iSCSI and ZFS filesystems over
+SMB. `userzfs_cli` administers it with `zpool`/`zfs` command syntax.
+
+The project is under construction: the daemon, CLI, configuration and iSCSI
+target (RAM and file LUNs) work today, while the pool engine and the SMB
+server are being written. See `doc/plan.md`.
+
+## Layout
+
+| Directory | Contents |
+|---|---|
+| `libuserzfs/` | the ZFS engine → `libuserzfs.so` / `libuserzfs.dylib` (C ABI `userzfs.h`) |
+| `userzfsd/` | the daemon |
+| `cli/` | `userzfs_cli` |
+| `smbfs/` | SMB1/2/3 server |
+| `iscsi-target/` | iSCSI target |
+| `common/` | YAML, JSON and control protocol shared by daemon and CLI |
+| `share/etc/userzfs.yaml` | sample configuration |
+| `tests/` | unit and product-level test suites |
+| `doc/` | design documents and the on-disk format specification |
+
+## Build
+
+Requires CMake ≥ 3.20 and a C++20 compiler (Apple clang, clang, GCC).
+
+```sh
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+Results land in `build/bin` (`userzfsd`, `userzfs_cli`) and `build/lib`
+(`libuserzfs`).
+
+## Run
+
+```sh
+build/bin/userzfsd -c share/etc/userzfs.yaml        # foreground
+build/bin/userzfsd -d -c /etc/userzfs/userzfs.yaml  # daemon
+build/bin/userzfs_cli daemon status
+build/bin/userzfs_cli zpool status
+```
+
+## Install
+
+```sh
+cmake --install build --prefix /usr/local
+```
+
+This installs `bin/userzfsd`, `bin/userzfs_cli`, `lib/libuserzfs.*`,
+`include/userzfs.h` and `etc/userzfs/userzfs.yaml`.

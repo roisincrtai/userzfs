@@ -1,0 +1,26 @@
+# Test suites. Run with: ctest --test-dir <build> --output-on-failure
+#
+#   unit     C++ unit tests of each component (tests/unit)
+#   product  end-to-end tests that run the built userzfsd and userzfs_cli
+#            the way an administrator would (tests/product)
+
+add_executable(userzfs_unit_tests
+    unit/test_main.cpp
+    unit/test_yaml_json.cpp
+    unit/test_components.cpp
+    ${PROJECT_SOURCE_DIR}/userzfsd/config.cpp
+)
+target_include_directories(userzfs_unit_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/userzfsd
+    ${PROJECT_SOURCE_DIR}/iscsi-target/common)
+target_compile_definitions(userzfs_unit_tests PRIVATE USERZFS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(userzfs_unit_tests PRIVATE
+    userzfs userzfs_common userzfs_iscsi_target userzfs_smbfs Threads::Threads)
+
+add_test(NAME unit COMMAND userzfs_unit_tests)
+
+find_program(BASH_EXECUTABLE bash REQUIRED)
+add_test(NAME product
+         COMMAND ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/product/run.sh
+                 $<TARGET_FILE:userzfsd> $<TARGET_FILE:userzfs_cli>)
+set_tests_properties(product PROPERTIES TIMEOUT 300)

@@ -1,0 +1,6 @@
+USERZFS_1 {
+  global:
+    uzfs_*;
+  local:
+    *;
+};
