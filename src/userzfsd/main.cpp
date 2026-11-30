@@ -10,6 +10,7 @@
 #include "control_protocol.h"
 #include "daemon.h"
 #include "logger.h"
+#include "paths.h"
 #include "userzfs.h"
 
 #include <cerrno>
@@ -37,7 +38,8 @@ namespace {
 void usage(FILE* out) {
     std::fprintf(out,
                  "usage: userzfsd [-c config] [-d] [-t] [-V] [-h]\n"
-                 "  -c config  configuration file (default " USERZFS_DEFAULT_CONFIG ")\n"
+                 "  -c config  configuration file (default " USERZFS_DEFAULT_CONFIG ",\n"
+                 "             or ../etc/userzfs.yaml next to the executable)\n"
                  "  -d         run as a daemon (detach from the terminal)\n"
                  "  -t         check the configuration and exit\n"
                  "  -V         print the version and exit\n"
@@ -115,7 +117,7 @@ void reportReady(int fd, char status) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string configPath = USERZFS_DEFAULT_CONFIG;
+    std::string configPath = paths::defaultConfigPath(USERZFS_DEFAULT_CONFIG);
     bool background = false;
     bool checkOnly = false;
     int opt;

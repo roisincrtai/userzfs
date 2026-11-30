@@ -17,6 +17,8 @@ target_compile_definitions(userzfs_unit_tests PRIVATE USERZFS_SOURCE_DIR="${PROJ
 target_link_libraries(userzfs_unit_tests PRIVATE
     userzfs userzfs_common userzfs_iscsi_target userzfs_smbfs Threads::Threads)
 
+set_target_properties(userzfs_unit_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+
 add_test(NAME unit COMMAND userzfs_unit_tests)
 
 find_program(BASH_EXECUTABLE bash REQUIRED)

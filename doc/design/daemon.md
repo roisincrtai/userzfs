@@ -8,7 +8,7 @@ userzfsd [-c config] [-d] [-t] [-V] [-h]
 
 | Option | Meaning |
 |---|---|
-| `-c config` | configuration file (default `<prefix>/etc/userzfs/userzfs.yaml`) |
+| `-c config` | configuration file (default `<prefix>/etc/userzfs/userzfs.yaml`; if that is missing, `../etc/userzfs.yaml` next to the executable, as in the build tree `build/userzfs/`) |
 | `-d` | run as a daemon: fork, `setsid`, `chdir /`, standard streams to `/dev/null` |
 | `-t` | validate the configuration and exit |
 | `-V` | print the version |

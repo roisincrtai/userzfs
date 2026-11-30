@@ -59,6 +59,10 @@ contains "usage lists -d" "-d"
 expect "userzfsd rejects unknown options" 2 "$DAEMON" -x
 expect "shipped userzfs.yaml passes -t" 0 "$DAEMON" -t -c "$SRC_DIR/share/etc/userzfs.yaml"
 contains "-t reports OK" "configuration OK"
+if [[ -f "$(dirname "$DAEMON")/../etc/userzfs.yaml" ]]; then
+    expect "without -c, the build tree's etc/userzfs.yaml is used" 0 "$DAEMON" -t
+    contains "fallback config path" "etc/userzfs.yaml"
+fi
 printf 'daemon:\n  log_level: loud\n' > "$WORK/bad.yaml"
 expect "invalid config is rejected" 1 "$DAEMON" -t -c "$WORK/bad.yaml"
 contains "error names file and line" "bad.yaml: line 2"

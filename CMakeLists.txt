@@ -11,9 +11,13 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# Build products form a ready-to-run tree: <build>/userzfs/{bin,etc,lib}.
+# Static helper libraries and test binaries stay outside it.
+set(USERZFS_OUTPUT_DIR ${CMAKE_BINARY_DIR}/userzfs)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${USERZFS_OUTPUT_DIR}/bin)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${USERZFS_OUTPUT_DIR}/lib)
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/archive)
+configure_file(share/etc/userzfs.yaml ${USERZFS_OUTPUT_DIR}/etc/userzfs.yaml COPYONLY)
 
 set(USERZFS_DEFAULT_CONFIG "${CMAKE_INSTALL_PREFIX}/etc/userzfs/userzfs.yaml"
     CACHE STRING "Default path of userzfs.yaml")

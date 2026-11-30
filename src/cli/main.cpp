@@ -11,6 +11,7 @@
 
 #include "control_protocol.h"
 #include "json.h"
+#include "paths.h"
 #include "yaml.h"
 
 #include <cstdio>
@@ -194,7 +195,7 @@ int main(int argc, char** argv) {
     if (socketPath.empty()) {
         if (const char* env = std::getenv("USERZFS_SOCKET")) socketPath = env;
     }
-    if (socketPath.empty()) socketPath = socketFromConfig(USERZFS_DEFAULT_CONFIG, false);
+    if (socketPath.empty()) socketPath = socketFromConfig(paths::defaultConfigPath(USERZFS_DEFAULT_CONFIG), false);
     if (socketPath.empty()) socketPath = control::kDefaultSocketPath;
 
     // Build the request.

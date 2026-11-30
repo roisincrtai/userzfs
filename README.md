@@ -36,16 +36,25 @@ ctest --test-dir build --output-on-failure
 The product suite prints the feature matrix (`src/tests/product/matrix.tsv`):
 every ZFS feature with its milestone and its status (passed, failed, pending).
 
-Results land in `build/bin` (`userzfsd`, `userzfs_cli`) and `build/lib`
-(`libuserzfs`).
+Build products form a ready-to-run tree in `build/userzfs/`:
+
+| Path | Contents |
+|---|---|
+| `build/userzfs/bin/` | `userzfsd`, `userzfs_cli` |
+| `build/userzfs/lib/` | `libuserzfs` |
+| `build/userzfs/etc/` | `userzfs.yaml` (copied from `share/etc/`) |
+
+Without `-c`, `userzfsd` and `userzfs_cli` use the installed default
+configuration, or `../etc/userzfs.yaml` next to the executable when that is
+missing.
 
 ## Run
 
 ```sh
-build/bin/userzfsd -c share/etc/userzfs.yaml        # foreground
-build/bin/userzfsd -d -c /etc/userzfs/userzfs.yaml  # daemon
-build/bin/userzfs_cli daemon status
-build/bin/userzfs_cli zpool status
+build/userzfs/bin/userzfsd                 # foreground, uses build/userzfs/etc/userzfs.yaml
+build/userzfs/bin/userzfsd -d -c my.yaml   # daemon
+build/userzfs/bin/userzfs_cli daemon status
+build/userzfs/bin/userzfs_cli zpool status
 ```
 
 ## Install
