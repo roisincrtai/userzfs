@@ -26,7 +26,7 @@ option(USERZFS_BUILD_TESTS "Build the test suites" ON)
 option(USERZFS_ENABLE_INSTALL "Generate install rules (off: build tree only)" OFF)
 if(APPLE)
     option(USERZFS_BUILD_UI "Build the UserZFS macOS app (needs Swift)" ON)
-    set(USERZFS_ICON "${PROJECT_SOURCE_DIR}/share/icon/userzfs-icon-01-stacked-disks.svg"
+    set(USERZFS_ICON "${PROJECT_SOURCE_DIR}/share/icon/userzfs-icon-10-hexagon-pool.svg"
         CACHE FILEPATH "SVG rendered into the app icon")
 endif()
 

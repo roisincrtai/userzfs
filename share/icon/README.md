@@ -5,10 +5,10 @@ macOS icon grid: 824×824 squircle at 100,100, corner radius 185). Each one
 carries the UserZFS wordmark. `preview.png` and `preview.html` show them
 side by side.
 
-The app build renders the chosen design into
+The app icon is **`userzfs-icon-10-hexagon-pool.svg`**. The app build renders it into
 `UserZFS.app/Contents/Resources/AppIcon.icns` with `make-icns.sh` (macOS's
-own `sips` and `iconutil`). The design is the CMake cache variable
-`USERZFS_ICON`:
+own `sips` and `iconutil`). Another design can be selected with the CMake
+cache variable `USERZFS_ICON`:
 
 ```bash
 USERZFS_ICON=share/icon/userzfs-icon-14-snapshot-timeline.svg scripts/macos/build.sh
@@ -25,7 +25,7 @@ USERZFS_ICON=share/icon/userzfs-icon-14-snapshot-timeline.svg scripts/macos/buil
 | 7 | userzfs-icon-07-layered-z.svg |
 | 8 | userzfs-icon-08-user-disk.svg |
 | 9 | userzfs-icon-09-terminal.svg |
-| 10 | userzfs-icon-10-hexagon-pool.svg |
+| 10 | userzfs-icon-10-hexagon-pool.svg (app icon) |
 | 11 | userzfs-icon-11-platter-z.svg |
 | 12 | userzfs-icon-12-datasets.svg |
 | 13 | userzfs-icon-13-storage-cube.svg |
