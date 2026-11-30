@@ -35,23 +35,23 @@ Status values: **planned**, **draft**, **reviewed**.
 | S02 | [Checksums](S02-checksums.md) | algorithm numbers and capabilities, fletcher-2/4, SHA-256, SHA-512/256, Skein, Edon-R, BLAKE3 (salting, output word order), byte order, embedded checksums (label, gang, intent log), crypt truncation | M0 | draft |
 | S03 | [Versions and features](S03-features.md) | pool versions, feature GUIDs, flags, dependencies, feature ZAPs (for read / for write / descriptions / enabled txg), states and refcounts, label feature list, import checks, compatibility files | M0 | draft |
 | S04 | [Compression](S04-compression.md) | algorithm numbers, lzjb, gzip (zlib), zle, lz4 framing, zstd framing and level/version header, decoding rules | M0 | draft |
-| S05 | Labels and device layout | label locations and sizes, boot region, data area start/end, label nvlist keys, vdev tree nvlist (types, GUIDs, ashift, metaslab array/shift, children, state flags) | M1 | planned |
-| S06 | Uberblocks | uberblock fields, ring slot size and count by ashift, selection rule, GUID sum, multihost and checkpoint fields, label write ordering on config change | M1 | planned |
-| S07 | Block pointers | DVA layout (vdev, offset, asize, gang bit), block pointer fields (sizes, compression, checksum, type, level, flags, birth txgs, fill), embedded block pointers and their payload packing, holes and hole births, gang headers (classic and dynamic) | M1 | planned |
-| S08 | MOS and object directory | MOS object types, object directory entries (config, root dataset, sync bplist, history, error logs, features, dedup/clone tables, removal, checkpoint, ...) | M1 | planned |
-| S09 | Object sets | object-set root layout by size class, meta-dnode, accounting dnodes, object-set types, MAC fields | M1 | planned |
-| S10 | Dnodes and block trees | dnode fields, slots and large dnodes, bonus area, spill pointer, indirect block shift, levels, block-id mapping, object types and bonus types list | M1 | planned |
-| S11 | ZAP | micro ZAP (entry format, limits, large micro ZAP), fat ZAP (header, pointer table, leaves, chunks, entry chains), name hash and salt, normalisation flags, integer and array values | M1 | planned |
-| S12 | Volume objects | volume object set contents, data object, volume ZAP entries, volume-specific property rules | M1 | planned |
+| S05 | [Labels and device layout](S05-labels.md) | label locations and sizes, boot region, data area start/end, label nvlist keys, vdev tree nvlist (types, GUIDs, ashift, metaslab array/shift, children, state flags) | M1 | draft |
+| S06 | [Uberblocks](S06-uberblocks.md) | uberblock fields, ring slot size and count by ashift, selection rule, GUID sum, multihost and checkpoint fields, label write ordering on config change | M1 | draft |
+| S07 | [Block pointers](S07-block-pointers.md) | DVA layout (vdev, offset, asize, gang bit), block pointer fields (sizes, compression, checksum, type, level, flags, birth txgs, fill), embedded block pointers and their payload packing, holes and hole births, gang headers (classic and dynamic) | M1 | draft |
+| S08 | [MOS and object directory](S08-mos.md) | MOS object types, object directory entries (config, root dataset, sync bplist, history, error logs, features, dedup/clone tables, removal, checkpoint, ...) | M1 | draft |
+| S09 | [Object sets](S09-object-sets.md) | object-set root layout by size class, meta-dnode, accounting dnodes, object-set types, MAC fields | M1 | draft |
+| S10 | [Dnodes and block trees](S10-dnodes.md) | dnode fields, slots and large dnodes, bonus area, spill pointer, indirect block shift, levels, block-id mapping, object types and bonus types list | M1 | draft |
+| S11 | [ZAP](S11-zap.md) | micro ZAP (entry format, limits, large micro ZAP), fat ZAP (header, pointer table, leaves, chunks, entry chains), name hash and salt, normalisation flags, integer and array values | M1 | draft |
+| S12 | [Volume objects](S12-volumes.md) | volume object set contents, data object, volume ZAP entries, volume-specific property rules | M1 | draft |
 | S13 | Metaslabs and allocation classes | metaslab array, sizing rules, vdev class assignment (normal, special, dedup, log, embedded log), slop rule | M3 | planned |
 | S14 | Space maps | space map object and header (with histogram), v1/v2 entry encoding, debug entries, condensing rules | M3 | planned |
 | S15 | Log space maps | pool log summary, per-txg log objects, metaslab unflushed txg, replay rule on import | M3 | planned |
 | S16 | Txg and durability rules | txg numbering, deferred-free window, sync-to-convergence constraints visible on disk, write/flush ordering, bpobj (sync frees, deferred frees, empty bpobj) | M3 | planned |
 | S17 | Intent log | log header in dataset, log block header/trailer, chain links and sequence, claim txg, record types and layouts (volume records in M4; filesystem records — create, remove, link, rename, write, truncate, setattr, ACL, xattr, clone — in M7), end-of-chain rules | M4, M7 | planned |
-| S18 | DSL directories and datasets | dsl_dir and dsl_dataset layouts, flags, child/snapshot ZAPs, origin/free/MOS directories created at pool creation, initial txg, extensible-dataset fields | M6 (read in M1) | planned |
+| S18 | [DSL directories and datasets](S18-dsl.md) | dsl_dir and dsl_dataset layouts, flags, child/snapshot ZAPs, origin/free/MOS directories created at pool creation, initial txg, extensible-dataset fields | M6 (read in M1) | draft |
 | S19 | Deadlists, livelists, destroy | deadlist structure and bucketing, merge rules on snapshot destroy, livelist layout, background destroy tree | M6 | planned |
 | S20 | Properties | property names, types, encodings, defaults, inheritance storage (local/received), user properties, bonus attribute layout needed for O1 | M6 | planned |
-| S21 | raidz | column layout, parity equations (P, Q, R) over GF(2^8), skip sectors, allocation size rounding, reconstruction combinations | M9 (read in M1) | planned |
+| S21 | [raidz](S21-raidz.md) | column layout, parity equations (P, Q, R) over GF(2^8), skip sectors, allocation size rounding, reconstruction combinations | M9 (read in M1) | draft |
 | S22 | Scan and dirty-time logs | scan state object, error scrub state, dirty-time log storage, resilver deferral | M9 | planned |
 | S23 | Vdev ZAPs, trim, initialize | per-vdev and root-vdev ZAP entries, trim and initialize progress records, rebuild state | M9 | planned |
 | S24 | Send stream | record types and layouts, begin/end payloads, compound stream header, resume token, redaction, raw-stream fields, running checksum | M10 | planned |
