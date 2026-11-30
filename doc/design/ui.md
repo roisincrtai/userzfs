@@ -34,13 +34,9 @@ socket path is set in Settings (default `/var/run/userzfs/userzfsd.sock`).
 
 ## Build
 
-On macOS, CMake builds the app by default (`-DUSERZFS_BUILD_UI=OFF`
-disables it). The output is `build/userzfs/UserZFS.app`. On its own:
-
-```sh
-swift build -c release --package-path src/ui
-swift test --package-path src/ui
-```
+On macOS, `./build.sh` builds the app by default (`-DUSERZFS_BUILD_UI=OFF`
+disables it). The output is `build/userzfs/UserZFS.app`; the SwiftPM scratch
+directory is `build/userzfs/cmake/ui`.
 
 ## Tests
 

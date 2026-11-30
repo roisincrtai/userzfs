@@ -31,15 +31,14 @@ Requires CMake ≥ 3.20 and a C++20 compiler (Apple clang, clang, GCC); the
 UserZFS app additionally needs Swift 5.10+ (macOS only).
 
 ```sh
-cmake -S . -B build
-cmake --build build -j
-ctest --test-dir build --output-on-failure
+./build.sh          # release build
+./build.sh test     # build and run all test suites
+./build.sh debug    # debug build
 ```
 
-The product suite prints the feature matrix (`src/tests/product/matrix.tsv`):
-every ZFS feature with its milestone and its status (passed, failed, pending).
-
-Build products form a ready-to-run tree in `build/userzfs/`:
+Nothing is built next to the sources. All output goes to `build/userzfs/`:
+the superproject's `build/userzfs/` when this repository is a git submodule,
+otherwise `./build/userzfs/` (`USERZFS_BUILD_DIR` overrides both).
 
 | Path | Contents |
 |---|---|
@@ -47,10 +46,14 @@ Build products form a ready-to-run tree in `build/userzfs/`:
 | `build/userzfs/lib/` | `libuserzfs` |
 | `build/userzfs/etc/` | `userzfs.yaml` (copied from `share/etc/`) |
 | `build/userzfs/UserZFS.app` | the UserZFS app (macOS) |
+| `build/userzfs/cmake/` | CMake and SwiftPM intermediates, test binaries |
 
 Without `-c`, `userzfsd` and `userzfs_cli` use the installed default
 configuration, or `../etc/userzfs.yaml` next to the executable when that is
 missing.
+
+The product suite prints the feature matrix (`src/tests/product/matrix.tsv`):
+every ZFS feature with its milestone and its status (passed, failed, pending).
 
 ## Run
 
@@ -67,9 +70,10 @@ Install rules are off by default; the build tree is self-sufficient. To
 install:
 
 ```sh
-cmake -S . -B build -DUSERZFS_ENABLE_INSTALL=ON -DCMAKE_INSTALL_PREFIX=/usr/local
-cmake --build build -j
-cmake --install build
+cmake -S . -B build/userzfs/cmake -DUSERZFS_OUTPUT_DIR="$PWD/build/userzfs" \
+      -DUSERZFS_ENABLE_INSTALL=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --build build/userzfs/cmake -j
+cmake --install build/userzfs/cmake
 ```
 
 This installs `bin/userzfsd`, `bin/userzfs_cli`, `lib/libuserzfs.*`,

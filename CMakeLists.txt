@@ -13,7 +13,8 @@ endif()
 
 # Build products form a ready-to-run tree: <build>/userzfs/{bin,etc,lib}.
 # Static helper libraries and test binaries stay outside it.
-set(USERZFS_OUTPUT_DIR ${CMAKE_BINARY_DIR}/userzfs)
+set(USERZFS_OUTPUT_DIR ${CMAKE_BINARY_DIR}/userzfs CACHE PATH
+    "Directory for build products (bin, etc, lib, UserZFS.app)")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${USERZFS_OUTPUT_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${USERZFS_OUTPUT_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/archive)

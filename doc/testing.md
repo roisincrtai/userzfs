@@ -13,7 +13,7 @@ src/tests/
     cases/*.sh          # product test cases
 ```
 
-Run everything with `ctest --test-dir <build> --output-on-failure`.
+Run everything with `./build.sh test` (or `ctest --test-dir build/userzfs/cmake --output-on-failure`).
 
 ## Feature matrix
 
