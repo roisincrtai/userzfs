@@ -13,6 +13,11 @@ add_executable(userzfs_unit_tests
     unit/test_codec_compress.cpp
     unit/test_codec_features.cpp
     unit/test_platform_device.cpp
+    unit/golden.cpp
+    unit/test_pool_read.cpp
+    unit/test_dmu_read.cpp
+    unit/test_zap.cpp
+    unit/test_golden_import.cpp
     ${PROJECT_SOURCE_DIR}/src/userzfsd/config.cpp
 )
 target_include_directories(userzfs_unit_tests PRIVATE

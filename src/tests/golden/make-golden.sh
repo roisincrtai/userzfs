@@ -8,6 +8,8 @@
 #
 #   make-golden.sh OUTDIR
 #
+# Then record-golden.sh OUTDIR records what stock ZFS reports, from the
+# exported images imported read-only (so the record matches the bytes).
 # For each pool OUTDIR/<pool>/ gets:
 #   vdevs/*.img.xz      the exported pool's file vdevs, compressed
 #   zdb-config.txt      zdb -C -e (the label/MOS configuration)

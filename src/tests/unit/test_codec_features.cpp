@@ -55,11 +55,11 @@ TEST(features_dependency_order) {
     CHECK_EQ(featureWithDependencies("hole_birth").front()->name, std::string_view("enabled_txg"));
 }
 
-// S03 §7, with the registry's support levels (nothing supported yet in M0).
+// S03 §7, with the registry's support levels (encryption is not readable yet).
 TEST(features_import_rules) {
     auto c = checkImport({}, {{"com.delphix:hole_birth", 0}}, {{"com.delphix:spacemap_v2", 0}});
     CHECK(c.mode == ImportMode::ReadWrite);  // enabled-only features never block
-    c = checkImport({"com.delphix:embedded_data"}, {{"com.delphix:embedded_data", 1}}, {});
+    c = checkImport({"com.datto:encryption"}, {{"com.datto:encryption", 1}}, {});
     CHECK(c.mode == ImportMode::Refuse);
     CHECK_EQ(c.unsupportedForRead.size(), size_t(1));
     c = checkImport({}, {}, {{"com.delphix:spacemap_v2", 1}});

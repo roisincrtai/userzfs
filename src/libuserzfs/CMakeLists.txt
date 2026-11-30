@@ -6,6 +6,12 @@
 
 find_package(ZLIB REQUIRED)
 
+# zstd decompression (upstream libzstd, BSD; doc/clean-room.md), linked
+# statically so the library and the sandboxed app depend on no external
+# zstd.  Without it, zstd blocks are refused with UZFS_ENOTSUP.
+find_path(ZSTD_INCLUDE_DIR zstd.h PATHS /opt/homebrew/include /usr/local/include)
+find_library(ZSTD_STATIC_LIBRARY NAMES libzstd.a PATHS /opt/homebrew/lib /usr/local/lib /usr/lib/aarch64-linux-gnu /usr/lib/x86_64-linux-gnu)
+
 add_library(userzfs_engine STATIC
     src/codec/nvlist.cpp
     src/codec/sha2.cpp
@@ -13,10 +19,31 @@ add_library(userzfs_engine STATIC
     src/codec/compress.cpp
     src/codec/features.cpp
     src/platform/device.cpp
+    src/format/blkptr.cpp
+    src/format/objtype.cpp
+    src/vdev/vdev.cpp
+    src/pool/pool_reader.cpp
+    src/vdev/label.cpp
+    src/vdev/raidz.cpp
+    src/pool/uberblock.cpp
+    src/dmu/block_reader.cpp
+    src/dmu/objset.cpp
+    src/zap/zap.cpp
+    src/zap/zap_core.cpp
+    src/zap/zap_hash.cpp
+    src/dsl/pool_view.cpp
 )
 target_include_directories(userzfs_engine
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(userzfs_engine PUBLIC ZLIB::ZLIB Threads::Threads)
+if(ZSTD_INCLUDE_DIR AND ZSTD_STATIC_LIBRARY)
+    target_include_directories(userzfs_engine PRIVATE ${ZSTD_INCLUDE_DIR})
+    target_link_libraries(userzfs_engine PUBLIC ${ZSTD_STATIC_LIBRARY})
+    target_compile_definitions(userzfs_engine PRIVATE USERZFS_HAVE_ZSTD=1)
+    message(STATUS "libzstd (static ${ZSTD_STATIC_LIBRARY}): zstd decompression enabled")
+else()
+    message(STATUS "static libzstd not found: zstd blocks will be refused")
+endif()
 set_target_properties(userzfs_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden

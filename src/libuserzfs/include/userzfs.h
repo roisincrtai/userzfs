@@ -35,7 +35,8 @@ enum {
     UZFS_EROFS = -10,     /* read-only */
     UZFS_EPERM = -11,     /* not permitted */
     UZFS_ESTATE = -12,    /* library not initialised, or wrong state */
-    UZFS_EFEATURE = -13   /* pool uses a feature this library does not support */
+    UZFS_EFEATURE = -13,  /* pool uses a feature this library does not support */
+    UZFS_ECORRUPT = -14   /* on-disk structure is invalid */
 };
 
 /* Log levels for the log callback. */

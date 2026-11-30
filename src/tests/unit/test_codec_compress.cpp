@@ -183,7 +183,11 @@ TEST(zstd_header_layouts) {
     CHECK(!parseZstdHeader(hdr).ok());
     std::vector<uint8_t> out(64);
     storeBE32(hdr.data(), 8);
-    CHECK_EQ(decompress(uint8_t(CompressAlgo::Zstd), hdr, out).error().code, int(UZFS_ENOTSUP));
+    // Built with libzstd: the 8 zero payload bytes are not a zstd frame.
+    // Without it: zstd is refused as unsupported.
+    auto r = decompress(uint8_t(CompressAlgo::Zstd), hdr, out);
+    CHECK(!r.ok());
+    if (!compressInfo(uint8_t(CompressAlgo::Zstd))->canDecompress) CHECK_EQ(r.error().code, int(UZFS_ENOTSUP));
 }
 
 TEST(zstd_level_codes) {

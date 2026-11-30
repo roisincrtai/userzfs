@@ -1,0 +1,87 @@
+// vdev.h — the read side of the vdev tree (specs S05, S21).
+//
+// A top-level vdev turns a DVA into the block's physical bytes.  Redundant
+// layouts can produce the same block in several ways (a mirror child, a raidz
+// reconstruction); each way is a numbered *variant*.  The block layer reads
+// variant 0, verifies the checksum, and asks for variant 1, 2, ... until one
+// verifies or the vdev answers UZFS_ENOENT (no more variants).  Vdevs know
+// nothing about checksums; the block layer knows nothing about layouts.
+#pragma once
+
+#include "../codec/nvlist.h"
+#include "../format/blkptr.h"
+#include "../platform/device.h"
+#include "../util/result.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace userzfs::vdev {
+
+enum class VdevKind { Root, Mirror, Raidz, Disk, File, Hole, Missing, Unsupported };
+
+struct VdevState {
+    bool open = false;          // the leaf device is open and its label matches
+    std::string path;           // leaves
+    std::string error;          // why it is not open
+};
+
+class Vdev {
+public:
+    virtual ~Vdev() = default;
+
+    VdevKind kind() const { return m_kind; }
+    uint64_t guid() const { return m_guid; }
+    uint64_t id() const { return m_id; }
+    uint32_t ashift() const { return m_ashift; }
+    uint64_t asize() const { return m_asize; }      // allocatable bytes (top-level)
+    const std::vector<std::unique_ptr<Vdev>>& children() const { return m_children; }
+    const VdevState& state() const { return m_state; }
+    std::string typeName() const;                    // "mirror", "raidz2", "file", ...
+    uint32_t nparity() const { return m_nparity; }   // raidz parity columns, else 0
+    bool isLog() const { return m_isLog; }           // top-level intent-log vdev (S05 §6.2)
+    // The open device of a leaf, else nullptr.
+    virtual std::shared_ptr<platform::Device> device() const { return nullptr; }
+
+    // Physical bytes of one DVA: `out.size()` is the block's psize (rounded up
+    // to whole sectors as S07/S21 define for this vdev).  Returns UZFS_ENOENT
+    // when `variant` is past the last way of producing the data, UZFS_EIO when
+    // this variant cannot be produced (a missing device): the caller tries the next.
+    virtual Result<void> readDva(const format::Dva& dva, std::span<uint8_t> out, int variant) = 0;
+
+    // Raw read at a byte offset of the allocatable space of a *leaf*
+    // (offset already includes nothing of the label area; see S05 data start).
+    // Interior mirror-like vdevs (mirror, replacing, spare) read the first
+    // child that answers.
+    virtual Result<void> readLeaf(uint64_t offset, std::span<uint8_t> out);
+
+    // Number of variants this vdev offers for a block that is not split
+    // across children (leaves 1, mirrors the sum over their children).
+    virtual int variantCount() const { return 1; }
+
+protected:
+    VdevKind m_kind = VdevKind::Unsupported;
+    uint64_t m_guid = 0, m_id = 0, m_asize = 0;
+    uint32_t m_ashift = 9;
+    uint32_t m_nparity = 0;
+    bool m_isLog = false;
+    std::string m_typeName;                          // on-disk type string ("replacing", ...)
+    std::vector<std::unique_ptr<Vdev>> m_children;
+    VdevState m_state;
+    friend class VdevTreeBuilder;
+    friend class VdevTreeBuilderImpl;           // vdev.cpp
+};
+
+// Builds the tree from a vdev_tree nvlist (S05) and opens leaves through
+// `open(path)` (usually DeviceRegistry), checking each leaf's label guid.
+class VdevTreeBuilder {
+public:
+    using Opener = std::function<Result<std::shared_ptr<platform::Device>>(const std::string& path)>;
+    static Result<std::unique_ptr<Vdev>> build(const NvList& vdevTree, const Opener& open);
+};
+
+} // namespace userzfs::vdev

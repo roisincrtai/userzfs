@@ -9,10 +9,14 @@
 
 #include "byteorder.h"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <zlib.h>
+#if USERZFS_HAVE_ZSTD
+#include <zstd.h>
+#endif
 
 namespace userzfs::codec {
 
@@ -35,7 +39,11 @@ constexpr CompressInfo kTable[kCompressAlgoCount] = {
     {"gzip-9", true, true, true},
     {"zle", true, true, true},
     {"lz4", true, true, true},
+#if USERZFS_HAVE_ZSTD
+    {"zstd", true, true, false},
+#else
     {"zstd", true, false, false},
+#endif
 };
 
 Error bad(const std::string& what) { return makeError(UZFS_ECKSUM, what); }
@@ -317,7 +325,16 @@ Result<void> decompress(uint8_t algo, std::span<const uint8_t> src, std::span<ui
     case CompressAlgo::Zstd: {
         auto h = parseZstdHeader(src);
         if (!h) return h.error();
-        return makeError(UZFS_ENOTSUP, "zstd decompression is not available yet");
+#if USERZFS_HAVE_ZSTD
+        // S04 §9: the payload after the 8-byte header is one zstd frame; the
+        // block decompresses to exactly lsize bytes (dst.size()).
+        size_t n = ZSTD_decompress(dst.data(), dst.size(), src.data() + kZstdHeaderSize, h->compressedLength);
+        if (ZSTD_isError(n)) return bad(std::string("zstd: ") + ZSTD_getErrorName(n));
+        if (n < dst.size()) std::fill(dst.begin() + n, dst.end(), 0);
+        return {};
+#else
+        return makeError(UZFS_ENOTSUP, "zstd decompression is not available (built without libzstd)");
+#endif
     }
     default: {  // gzip-1 .. gzip-9: zlib stream
         uLongf outLen = dst.size();

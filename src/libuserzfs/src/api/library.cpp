@@ -94,6 +94,7 @@ const char* uzfs_strerror(int code) {
     case UZFS_EPERM: return "not permitted";
     case UZFS_ESTATE: return "invalid state";
     case UZFS_EFEATURE: return "unsupported pool feature";
+    case UZFS_ECORRUPT: return "corrupt on-disk structure";
     default: return "unknown error";
     }
 }
