@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include <cstdint>
 #include <cstring>
 #include <string>

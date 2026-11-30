@@ -10,6 +10,7 @@
 #include "userzfs.h"
 #include "yaml.h"
 
+#include <mutex>
 #include <algorithm>
 #include <filesystem>
 #include <map>

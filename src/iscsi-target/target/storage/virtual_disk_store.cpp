@@ -1,4 +1,5 @@
 #include "virtual_disk_store.h"
+#include <mutex>
 #include <cstring>
 #include <cstdlib>
 #include <cerrno>

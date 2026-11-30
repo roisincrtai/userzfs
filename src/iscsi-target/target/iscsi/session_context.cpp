@@ -1,5 +1,6 @@
 #include "session_context.h"
 #include "iscsi/iscsi_logger.h"
+#include <mutex>
 #include <cstdio>
 #include <exception>
 

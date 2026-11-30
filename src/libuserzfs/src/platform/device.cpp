@@ -2,6 +2,7 @@
 
 #include "device.h"
 
+#include <mutex>
 #include <algorithm>
 #include <cerrno>
 #include <cstring>

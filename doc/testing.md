@@ -186,6 +186,13 @@ What has been verified this way:
 | userzfsd on the Mac (RAM and file exports) → `uzfs-client` | export sizes and block sizes as configured (512 and 4096); 256 MiB of raw guest writes read back identically in the guest and on the host over NBD; APFS made on the file export, 200 files plus 512 MiB identical after remount, volume verifies |
 | userzfsd in `uzfs-host`, run as the unprivileged user → `uzfs-client` | `rawdisk_exercise` passes on both exports; APFS on the file export, 301 files identical after remount, volume verifies |
 | `uzfs-client` raw virtio disk | `rawdisk_exercise` passes (device layer on a real `/dev/rdiskN`) |
+| Linux guest `uzfs-linux` (Ubuntu 24.04, GCC 13): full build | unit suite (101) and product suite (daemon, devices, golden, nbd; matrix 38/0) pass, as on macOS |
+| `uzfs-linux`: golden `g-raidz1` vdevs served over NBD, read-only, as `/dev/vdb`–`vdd` | userzfsd, run as the unprivileged user (group `disk`, no root), finds and imports the native-ZFS pool from raw block devices; `zfs list` matches native ZFS |
+| `uzfs-linux`: scratch disk `/dev/vde` | `rawdisk_exercise` passes on a Linux block device |
+
+Linux guests come from `macvm import` (a cloud image) and are driven on their
+console. Linux is also the platform for the clients (open-iscsi, nbd-client,
+SMB mounts) in later milestones.
 
 ## CI
 

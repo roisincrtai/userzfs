@@ -2,6 +2,7 @@
 
 #include "logger.h"
 
+#include <mutex>
 #include <cerrno>
 #include <chrono>
 #include <cstring>

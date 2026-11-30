@@ -3,7 +3,8 @@
 // disk (first and last sectors included), flush, discard, out-of-range
 // refusal, and read-back of everything written.
 //
-//   rawdisk_exercise --erase /dev/rdiskN
+//   rawdisk_exercise --erase /dev/rdiskN        (macOS)
+//   rawdisk_exercise --erase /dev/vdb           (Linux)
 //
 // It overwrites the disk. Run it only on a scratch disk inside a test VM
 // (macvm), never on a development machine. It refuses a disk that has a
@@ -11,8 +12,12 @@
 
 #include "platform/device.h"
 
+#if defined(__APPLE__)
 #include <sys/mount.h>
 #include <sys/param.h>
+#else
+#include <mntent.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -38,19 +43,43 @@ static std::string diskName(const std::string& path) {
     return n;
 }
 
-// True when a mounted file system lives on this disk (diskN or diskNsM).
+// True when a mounted file system lives on this disk or one of its
+// partitions (macOS diskN / diskNsM; Linux vdb / vdb1, nvme0n1 / nvme0n1p1).
+static bool sameDisk(const std::string& mountedDevice, const std::string& name) {
+    std::string d = mountedDevice.substr(mountedDevice.rfind('/') + 1);
+    if (d == name) return true;
+    if (d.rfind(name, 0) != 0) return false;
+    std::string rest = d.substr(name.size());
+    if (rest.empty()) return true;
+    if (rest[0] == 's' || rest[0] == 'p') rest = rest.substr(1);   // diskNsM, nvme0n1pM
+    return !rest.empty() && rest.find_first_not_of("0123456789") == std::string::npos;
+}
+
 static bool diskInUse(const std::string& name, std::string& where) {
+#if defined(__APPLE__)
     struct statfs* mounts = nullptr;
     int n = getmntinfo(&mounts, MNT_NOWAIT);
     for (int i = 0; i < n; ++i) {
-        std::string dev = mounts[i].f_mntfromname;
-        std::string d = dev.substr(dev.rfind('/') + 1);
-        if (d == name || d.rfind(name + "s", 0) == 0) {
+        if (sameDisk(mounts[i].f_mntfromname, name)) {
             where = mounts[i].f_mntonname;
             return true;
         }
     }
     return false;
+#else
+    FILE* f = setmntent("/proc/self/mounts", "r");
+    if (!f) return false;
+    bool found = false;
+    while (struct mntent* m = getmntent(f)) {
+        if (sameDisk(m->mnt_fsname, name)) {
+            where = m->mnt_dir;
+            found = true;
+            break;
+        }
+    }
+    endmntent(f);
+    return found;
+#endif
 }
 
 static void fill(std::vector<uint8_t>& b, uint64_t seed) {

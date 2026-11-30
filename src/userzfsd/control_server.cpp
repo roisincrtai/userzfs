@@ -5,6 +5,7 @@
 #include "control_protocol.h"
 #include "logger.h"
 
+#include <mutex>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>

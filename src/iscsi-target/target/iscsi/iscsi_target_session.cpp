@@ -3,6 +3,7 @@
 #include "iscsi/iscsi_logger.h"
 #include "scsi/scsi_command.h"
 #include "scsi/scsi_opcode_names.h"
+#include <mutex>
 #include <cstring>
 #include <cstdio>
 #include <algorithm>

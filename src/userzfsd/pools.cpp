@@ -5,6 +5,7 @@
 #include "control_protocol.h"
 #include "logger.h"
 
+#include <mutex>
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
