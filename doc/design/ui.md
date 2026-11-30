@@ -52,7 +52,7 @@ socket path is set in Settings (default `/var/run/userzfs/userzfsd.sock`).
 
 ## Build
 
-On macOS, `./build.sh` builds the app by default (`-DUSERZFS_BUILD_UI=OFF`
+On macOS, `scripts/macos/build.sh` builds the app by default (`-DUSERZFS_BUILD_UI=OFF`
 disables it). The output is `build/userzfs/UserZFS.app`; the SwiftPM scratch
 directory is `build/userzfs/cmake/ui`.
 

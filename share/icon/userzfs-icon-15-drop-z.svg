@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
 <title>UserZFS icon 15-drop-z</title>
 <defs><linearGradient id="g15" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#33B5F5"/><stop offset="1" stop-color="#0B5D9C"/></linearGradient></defs>
-<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g15)"/><path d="M512,190 C512,190 300,450 300,590 a212,212 0 0 0 424,0 C724,450 512,190 512,190 z" fill="#fff"/><path d="M432,500 h160 v38 L479.5,632 H592 v38 H432 v-38 L544.5,538 H432 z" fill="#0C8DD6"/>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g15)"/><g transform="translate(512,420) scale(0.66) translate(-512,-512)"><path d="M512,190 C512,190 300,450 300,590 a212,212 0 0 0 424,0 C724,450 512,190 512,190 z" fill="#fff"/><path d="M432,500 h160 v38 L479.5,632 H592 v38 H432 v-38 L544.5,538 H432 z" fill="#0C8DD6"/></g><text x="512" y="838" text-anchor="middle" font-family="Avenir Next, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="118" font-weight="700" fill="#FFFFFF">UserZFS</text>
 </svg>

@@ -2,9 +2,11 @@
 # Builds userzfs: libuserzfs, userzfsd, userzfs_cli, the UserZFS app (macOS)
 # and the tests.
 #
-#   ./build.sh            release build (RelWithDebInfo)
-#   ./build.sh debug      debug build
-#   ./build.sh test       build, then run all test suites
+#   scripts/macos/build.sh          release build (RelWithDebInfo)
+#   scripts/macos/build.sh debug    debug build
+#   scripts/macos/build.sh test     build, then run all test suites
+#
+# USERZFS_ICON=path/to/icon.svg selects the app icon (share/icon/).
 #
 # Nothing is built next to the sources. Everything goes into one directory:
 #
@@ -18,7 +20,7 @@
 #   <out>/UserZFS.app   the UserZFS app (macOS)
 #   <out>/cmake/        CMake and SwiftPM intermediates, test binaries
 set -euo pipefail
-SRC="$(cd "$(dirname "$0")" && pwd)"
+SRC="$(cd "$(dirname "$0")/../.." && pwd)"
 if [ -n "${USERZFS_BUILD_DIR:-}" ]; then
     OUT="$USERZFS_BUILD_DIR"
 else
@@ -36,6 +38,10 @@ esac
 EXTRA=()
 if [ "$(uname -s)" = Darwin ]; then
     EXTRA+=("-DUSERZFS_BUILD_UI=${USERZFS_BUILD_UI:-ON}")  # UserZFS.app (needs Swift)
+    if [ -n "${USERZFS_ICON:-}" ]; then
+        case "$USERZFS_ICON" in /*) icon="$USERZFS_ICON" ;; *) icon="$SRC/$USERZFS_ICON" ;; esac
+        EXTRA+=("-DUSERZFS_ICON=$icon")
+    fi
 fi
 
 mkdir -p "$OUT"

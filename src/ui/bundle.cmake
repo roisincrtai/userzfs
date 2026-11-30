@@ -2,6 +2,7 @@
 #   -DBIN=<swift build bin dir> -DAPP=<.app path> -DVERSION=<x.y.z>
 #   -DPLIST_IN=<Info.plist.in> -DTESTS_DIR=<dir for userzfs-ui-probe>
 #   -DDAEMONLIB=<libuserzfsd.N.dylib> -DLIB=<libuserzfs.N.dylib> -DYAML=<userzfs.yaml template>
+#   -DICON_SVG=<icon.svg> -DMAKE_ICNS=<share/icon/make-icns.sh>
 #
 # The app runs its daemon by relaunching itself and calling start_userzfs()
 # from libuserzfsd (see DaemonEntry and ManagedDaemon).
@@ -14,6 +15,12 @@ get_filename_component(DLIBNAME ${DAEMONLIB} NAME)
 execute_process(COMMAND ${CMAKE_COMMAND} -E copy ${LIB} ${APP}/Contents/Frameworks/${LIBNAME})
 execute_process(COMMAND ${CMAKE_COMMAND} -E copy ${DAEMONLIB} ${APP}/Contents/Frameworks/${DLIBNAME})
 execute_process(COMMAND ${CMAKE_COMMAND} -E copy ${YAML} ${APP}/Contents/Resources/userzfs.yaml)
+if(ICON_SVG AND EXISTS ${ICON_SVG})
+    execute_process(COMMAND ${MAKE_ICNS} ${ICON_SVG} ${APP}/Contents/Resources/AppIcon.icns RESULT_VARIABLE irc)
+    if(NOT irc EQUAL 0)
+        message(WARNING "could not render the app icon from ${ICON_SVG}")
+    endif()
+endif()
 set(USERZFS_VERSION ${VERSION})
 configure_file(${PLIST_IN} ${APP}/Contents/Info.plist @ONLY)
 file(WRITE ${APP}/Contents/PkgInfo "APPL????")

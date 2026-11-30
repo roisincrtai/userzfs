@@ -25,10 +25,11 @@ add_custom_command(
             -DTESTS_DIR=${CMAKE_BINARY_DIR}/tests
             -DDAEMONLIB=$<TARGET_SONAME_FILE:userzfsd_runtime> -DLIB=$<TARGET_SONAME_FILE:userzfs>
             -DYAML=${PROJECT_SOURCE_DIR}/share/etc/userzfs.yaml
+            -DICON_SVG=${USERZFS_ICON} -DMAKE_ICNS=${PROJECT_SOURCE_DIR}/share/icon/make-icns.sh
             -P ${CMAKE_CURRENT_SOURCE_DIR}/bundle.cmake
     DEPENDS ${UI_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/Package.swift userzfsd_runtime userzfs
             ${CMAKE_CURRENT_SOURCE_DIR}/Sources/CUserZFSD/include/CUserZFSD.h ${PROJECT_SOURCE_DIR}/src/userzfsd/include/userzfsd.h
-            ${PROJECT_SOURCE_DIR}/share/etc/userzfs.yaml
+            ${PROJECT_SOURCE_DIR}/share/etc/userzfs.yaml ${USERZFS_ICON}
             ${CMAKE_CURRENT_SOURCE_DIR}/Resources/Info.plist.in ${CMAKE_CURRENT_SOURCE_DIR}/bundle.cmake
     COMMENT "Building UserZFS.app"
     VERBATIM)

@@ -1,4 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
 <title>UserZFS icon 07-layered-z</title>
-<rect x="100" y="100" width="824" height="824" rx="185" fill="#0A4F42"/><path d="M336,266 h424 v86 L443.5,580 H760 v86 H336 v-86 L652.5,352 H336 z" fill="#0E7C66"/><path d="M318,248 h424 v86 L425.5,562 H742 v86 H318 v-86 L634.5,334 H318 z" fill="#25B892"/><path d="M300,230 h424 v86 L407.5,544 H724 v86 H300 v-86 L616.5,316 H300 z" fill="#E9FFF7"/>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="#0A4F42"/><g transform="translate(512,420) scale(0.66) translate(-512,-512)"><path d="M336,266 h424 v86 L443.5,580 H760 v86 H336 v-86 L652.5,352 H336 z" fill="#0E7C66"/><path d="M318,248 h424 v86 L425.5,562 H742 v86 H318 v-86 L634.5,334 H318 z" fill="#25B892"/><path d="M300,230 h424 v86 L407.5,544 H724 v86 H300 v-86 L616.5,316 H300 z" fill="#E9FFF7"/></g><text x="512" y="838" text-anchor="middle" font-family="Avenir Next, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="118" font-weight="700" fill="#FFFFFF">UserZFS</text>
 </svg>

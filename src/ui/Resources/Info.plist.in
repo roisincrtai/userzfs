@@ -10,6 +10,8 @@
 	<string>com.cetuslab.userzfs.ui</string>
 	<key>CFBundleExecutable</key>
 	<string>UserZFS</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

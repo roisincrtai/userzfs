@@ -178,8 +178,9 @@ extern "C" int start_userzfs(const start_userzfs_options* opts) {
         return 1;
     }
     if (checkOnly) {
-        std::printf("userzfsd: %s: configuration OK (%zu pool(s), %zu iSCSI target(s), %zu SMB share(s))\n",
-                    configPath.c_str(), config.pools.size(), config.iscsi.targets.size(),
+        std::printf("userzfsd: %s: configuration OK (%zu pool(s), %zu iSCSI target(s), %zu NBD export(s), "
+                    "%zu SMB share(s))\n",
+                    configPath.c_str(), config.pools.size(), config.iscsi.targets.size(), config.nbd.exports.size(),
                     config.smb.shares.size());
         return 0;
     }

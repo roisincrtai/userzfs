@@ -22,6 +22,8 @@ server are being written. See `doc/plan.md`.
 | `src/ui/` | UserZFS macOS app (pure Swift) |
 | `src/common/` | YAML, JSON and control protocol shared by daemon and CLI |
 | `share/etc/userzfs.yaml` | sample configuration |
+| `share/icon/` | app icon designs (SVG) and `make-icns.sh` |
+| `scripts/macos/` | `build.sh`, `deploy.sh`, `distribute.sh` |
 | `src/tests/` | unit and product-level test suites |
 | `doc/` | design documents and the on-disk format specification |
 
@@ -31,9 +33,9 @@ Requires CMake ≥ 3.20 and a C++20 compiler (Apple clang, clang, GCC); the
 UserZFS app additionally needs Swift 5.10+ (macOS only).
 
 ```sh
-./build.sh          # release build
-./build.sh test     # build and run all test suites
-./build.sh debug    # debug build
+scripts/macos/build.sh          # release build
+scripts/macos/build.sh test     # build and run all test suites
+scripts/macos/build.sh debug    # debug build
 ```
 
 Nothing is built next to the sources. All output goes to `build/userzfs/`:
@@ -62,6 +64,15 @@ build/userzfs/bin/userzfsd                 # foreground, uses build/userzfs/etc/
 build/userzfs/bin/userzfsd -d -c my.yaml   # daemon
 build/userzfs/bin/userzfs_cli daemon status
 build/userzfs/bin/userzfs_cli zpool status
+```
+
+## Package and distribute (macOS)
+
+```sh
+scripts/macos/deploy.sh               # signed (ad-hoc) app, DMG and tools archive in build/userzfs/dist
+scripts/macos/deploy.sh --install     # also copy UserZFS.app to /Applications
+scripts/macos/distribute.sh --check   # Developer ID and notary prerequisites
+scripts/macos/distribute.sh           # Developer ID signing, notarization, stapling → build/userzfs/dist/direct
 ```
 
 ## Install
