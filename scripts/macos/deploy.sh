@@ -2,6 +2,7 @@
 # deploy.sh — packages a build of UserZFS for this or another Mac.
 #
 #   scripts/macos/deploy.sh [--identity "Developer ID Application: NAME (TEAM)"] [--install]
+#   scripts/macos/deploy.sh --identity ... --dmg-only
 #
 # Takes the products of scripts/macos/build.sh (build/userzfs/) and writes
 # build/userzfs/dist/:
@@ -12,6 +13,8 @@
 #                                   bin/userzfsd, bin/userzfs_cli, lib/, include/, etc/
 #
 # --install copies the signed app to /Applications.
+# --dmg-only rebuilds only the disk image around dist/UserZFS.app as it is
+# (used by distribute.sh after the app was notarized and stapled).
 # With --identity the code is signed for distribution (hardened runtime,
 # secure timestamp); scripts/macos/distribute.sh then notarizes it.
 set -euo pipefail
@@ -25,10 +28,12 @@ fi
 
 IDENTITY="-"
 INSTALL=0
+DMG_ONLY=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --identity) IDENTITY="$2"; shift 2 ;;
         --install) INSTALL=1; shift ;;
+        --dmg-only) DMG_ONLY=1; shift ;;
         -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "deploy.sh: unknown option $1" >&2; exit 2 ;;
     esac
@@ -46,12 +51,16 @@ sign() { "${SIGN[@]}" "$@" 2> >(grep -v "replacing existing signature" >&2); }
 
 # --- the app -----------------------------------------------------------------
 APP="$DIST/UserZFS.app"
+if [ "$DMG_ONLY" = 1 ]; then
+    [ -d "$APP" ] || { echo "deploy.sh: $APP not found" >&2; exit 1; }
+else
 /bin/rm -rf "$APP"
 /usr/bin/ditto --norsrc --noextattr --noqtn "$APP_SRC" "$APP"
 for lib in "$APP"/Contents/Frameworks/*.dylib; do sign "$lib"; done
 sign --entitlements "$SRC/src/ui/Resources/UserZFS.entitlements" "$APP"
 /usr/bin/codesign --verify --deep --strict "$APP"
 echo "app:   $APP (signed: $IDENTITY)"
+fi
 
 # --- disk image --------------------------------------------------------------
 DMG="$DIST/UserZFS-$VERSION.dmg"
@@ -63,6 +72,7 @@ ln -s /Applications "$STAGE/Applications"
 /usr/bin/hdiutil create -quiet -volname "UserZFS $VERSION" -srcfolder "$STAGE" -format UDZO -ov "$DMG"
 if [ "$IDENTITY" != "-" ]; then /usr/bin/codesign --force --sign "$IDENTITY" --timestamp "$DMG"; fi
 echo "dmg:   $DMG"
+[ "$DMG_ONLY" = 1 ] && exit 0
 
 # --- command-line tools --------------------------------------------------------
 TOOLS="$STAGE/userzfs-$VERSION"

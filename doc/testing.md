@@ -158,6 +158,35 @@ an error, never a crash or a hang.
   the current backend. After each run: export, then `userzfs_cli zdb` verification and the
   stock ZFS check.
 
+## In virtual machines (macvm)
+
+RAM disks and file devices are harmless and are tested on the development
+Mac. **Raw disks are tested only inside VMs.** Use two macvm guests, linked
+clones of a clean base snapshot:
+
+```bash
+macvm clone base uzfs-host --snapshot clean      # runs userzfsd (as a normal user)
+macvm clone base uzfs-client --snapshot clean    # the tester
+```
+
+- **NBD disks in a guest:** `macvm disk NAME attach nbd://HOST:PORT/EXPORT`
+  gives a guest a disk served by userzfsd. Virtualization.framework's NBD
+  client runs on the host, so `HOST` is either `127.0.0.1` (userzfsd on the
+  Mac) or another guest's NAT address (userzfsd in `uzfs-host`).
+- **Raw device layer:** `tests/rawdisk_exercise --erase /dev/rdiskN` drives
+  libuserzfs's raw-disk device inside a guest. It covers geometry, patterns at
+  the first and last sectors and across the disk, flush, re-open and
+  read-back, sequential throughput, refusal of out-of-range and unaligned
+  requests, and discard. It refuses a disk with a mounted volume.
+
+What has been verified this way:
+
+| Setup | Checks |
+|---|---|
+| userzfsd on the Mac (RAM and file exports) → `uzfs-client` | export sizes and block sizes as configured (512 and 4096); 256 MiB of raw guest writes read back identically in the guest and on the host over NBD; APFS made on the file export, 200 files plus 512 MiB identical after remount, volume verifies |
+| userzfsd in `uzfs-host`, run as the unprivileged user → `uzfs-client` | `rawdisk_exercise` passes on both exports; APFS on the file export, 301 files identical after remount, volume verifies |
+| `uzfs-client` raw virtio disk | `rawdisk_exercise` passes (device layer on a real `/dev/rdiskN`) |
+
 ## CI
 
 - Unit, golden and fuzz smoke tests run on every push (macOS and Linux runners).

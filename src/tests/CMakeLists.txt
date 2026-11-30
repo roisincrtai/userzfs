@@ -31,6 +31,12 @@ add_executable(nbd_probe tools/nbd_probe.cpp)
 target_include_directories(nbd_probe PRIVATE ${PROJECT_SOURCE_DIR}/src/nbd-server/include)
 set_target_properties(nbd_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 
+# Raw-disk exerciser for the device layer; run only inside a test VM (macvm).
+add_executable(rawdisk_exercise tools/rawdisk_exercise.cpp)
+target_include_directories(rawdisk_exercise PRIVATE ${PROJECT_SOURCE_DIR}/src/libuserzfs/src)
+target_link_libraries(rawdisk_exercise PRIVATE userzfs_engine)
+set_target_properties(rawdisk_exercise PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+
 find_program(BASH_EXECUTABLE bash REQUIRED)
 add_test(NAME product
          COMMAND ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/product/run.sh

@@ -6,8 +6,9 @@
 #
 # Builds (unless USERZFS_SKIP_BUILD=1), signs the app, the disk image and the
 # command-line tools with the Developer ID Application certificate (hardened
-# runtime, secure timestamp), submits them to Apple's notary service, staples
-# the tickets, and writes build/userzfs/dist/direct/:
+# runtime, secure timestamp; the app with its sandbox entitlements), submits
+# them to Apple's notary service, staples the tickets, checks them with
+# Gatekeeper, and writes build/userzfs/dist/direct/:
 #
 #   UserZFS-<version>.dmg                   notarized and stapled
 #   UserZFS-<version>.zip                   the notarized app
@@ -86,14 +87,18 @@ ZIP="$DIRECT/UserZFS-$VERSION.zip"
 notarize app "$ZIP"
 xcrun stapler staple "$DIST/UserZFS.app"
 xcrun stapler validate "$DIST/UserZFS.app"
+/usr/sbin/spctl --assess --type execute --verbose=2 "$DIST/UserZFS.app"
 /bin/rm -f "$ZIP"
 /usr/bin/ditto -c -k --keepParent "$DIST/UserZFS.app" "$ZIP"
 
-# The disk image, rebuilt around the stapled app, then notarized and stapled.
-"$SRC/scripts/macos/deploy.sh" --identity "$IDENTITY" >/dev/null
+# The disk image, rebuilt around the stapled app (not re-signed), then
+# notarized and stapled.
+"$SRC/scripts/macos/deploy.sh" --identity "$IDENTITY" --dmg-only >/dev/null
 DMG="$DIST/UserZFS-$VERSION.dmg"
 notarize dmg "$DMG"
 xcrun stapler staple "$DMG"
+xcrun stapler validate "$DMG"
+/usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
 cp "$DMG" "$DIRECT/"
 
 # Command-line tools: notarized as a zip (stapling does not apply to bare binaries).
