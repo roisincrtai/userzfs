@@ -1,10 +1,28 @@
 // UserZFSApp.swift — UserZFS: administration app for userzfsd.
 
+import AppKit
 import SwiftUI
 import UserZFSKit
 
+/// Stops the app's userzfsd before the app exits.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var model: AppModel?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let daemon = model?.managedDaemon, daemon.isRunning else { return .terminateNow }
+        DispatchQueue.global().async {
+            daemon.stop()
+            DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        return .terminateLater
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
 @main
 struct UserZFSApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
 
     var body: some Scene {
@@ -12,7 +30,10 @@ struct UserZFSApp: App {
             ContentView()
                 .environment(model)
                 .frame(minWidth: 860, minHeight: 540)
-                .task { model.start() }
+                .task {
+                    delegate.model = model
+                    model.start()
+                }
         }
         .commands {
             CommandGroup(after: .toolbar) {
@@ -33,10 +54,30 @@ struct UserZFSApp: App {
 @MainActor
 @Observable
 final class AppModel {
-    var socketPath: String = UserDefaults.standard.string(forKey: "controlSocket") ?? ControlClient.defaultSocketPath {
-        didSet { UserDefaults.standard.set(socketPath, forKey: "controlSocket") }
+    /// Connect to an externally started userzfsd instead of running the
+    /// app's own (for development).
+    var useExternalDaemon: Bool = UserDefaults.standard.bool(forKey: "useExternalDaemon") {
+        didSet { UserDefaults.standard.set(useExternalDaemon, forKey: "useExternalDaemon") }
+    }
+    var externalSocketPath: String = UserDefaults.standard.string(forKey: "controlSocket") ?? ControlClient.defaultSocketPath {
+        didSet { UserDefaults.standard.set(externalSocketPath, forKey: "controlSocket") }
     }
     var refreshInterval: Double = 2
+
+    /// The app's own userzfsd (bundled in Contents/MacOS).
+    let managedDaemon: ManagedDaemon? = {
+        guard let exe = Bundle.main.url(forAuxiliaryExecutable: "userzfsd") else { return nil }
+        let template = Bundle.main.url(forResource: "userzfs", withExtension: "yaml")
+            .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        return ManagedDaemon(executable: exe, template: template)
+    }()
+    private(set) var daemonState: String = "not started"
+    private(set) var daemonLog: [String] = []
+
+    var socketPath: String {
+        if !useExternalDaemon, let d = managedDaemon { return d.paths.socket.path }
+        return externalSocketPath
+    }
 
     private(set) var connected = false
     private(set) var lastError: String?
@@ -52,6 +93,14 @@ final class AppModel {
 
     func start() {
         guard timer == nil else { return }
+        if let daemon = managedDaemon {
+            daemon.onChange = { [weak self] in
+                Task { @MainActor in self?.syncDaemon() }
+            }
+            if !useExternalDaemon { startManagedDaemon() }
+        } else if !useExternalDaemon {
+            daemonState = "no bundled userzfsd (running outside the app bundle?)"
+        }
         timer = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
@@ -100,6 +149,50 @@ final class AppModel {
         nbd = snap.nbd
         smb = snap.smb
         configuredPools = snap.pools
+    }
+
+    func startManagedDaemon() {
+        guard let daemon = managedDaemon else { return }
+        daemonState = "starting"
+        Task.detached {
+            do { try daemon.start() } catch {}
+            await MainActor.run { [weak self] in
+                self?.syncDaemon()
+            }
+            await self.refresh()
+        }
+    }
+
+    func restartManagedDaemon() {
+        guard let daemon = managedDaemon else { return }
+        daemonState = "restarting"
+        Task.detached {
+            daemon.stop()
+            do { try daemon.start() } catch {}
+            await MainActor.run { [weak self] in self?.syncDaemon() }
+            await self.refresh()
+        }
+    }
+
+    func stopManagedDaemon() {
+        guard let daemon = managedDaemon else { return }
+        Task.detached {
+            daemon.stop()
+            await MainActor.run { [weak self] in self?.syncDaemon() }
+            await self.refresh()
+        }
+    }
+
+    private func syncDaemon() {
+        guard let daemon = managedDaemon else { return }
+        switch daemon.state {
+        case .stopped: daemonState = "stopped"
+        case .starting: daemonState = "starting"
+        case .running(let pid): daemonState = "running (pid \(pid))"
+        case .exited(let status): daemonState = "exited (status \(status))"
+        case .failed(let message): daemonState = "failed: \(message)"
+        }
+        daemonLog = daemon.output
     }
 
     /// Runs a "zpool …" or "zfs …" command line and returns the daemon's reply.

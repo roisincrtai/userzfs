@@ -44,8 +44,8 @@ Value notImplemented(const std::string& what) {
 
 } // namespace
 
-Daemon::Daemon(Config config, bool foreground)
-    : m_config(std::move(config)), m_foreground(foreground),
+Daemon::Daemon(Config config, std::string mode)
+    : m_config(std::move(config)), m_mode(std::move(mode)),
       m_started(std::chrono::steady_clock::now()) {}
 
 Daemon::~Daemon() { stop(); }
@@ -178,7 +178,7 @@ Value Daemon::cmdStatus() const {
           static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(
                                      std::chrono::steady_clock::now() - m_started)
                                      .count()));
-    r.set("mode", m_foreground ? "foreground" : "daemon");
+    r.set("mode", m_mode);
     r.set("config", m_config.path);
     r.set("control_socket", m_config.daemon.controlSocket);
     r.set("log_level", Logger::levelName(Logger::instance().level()));

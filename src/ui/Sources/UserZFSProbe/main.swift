@@ -2,6 +2,8 @@
 // userzfsd (used by the product tests).
 //
 //   userzfs-ui-probe <control-socket>
+//   userzfs-ui-probe --managed <userzfsd> <support-dir>    start/stop a child daemon
+//   userzfs-ui-probe --orphan <userzfsd> <support-dir>     start one, then exit without stopping it
 
 import Foundation
 import UserZFSKit
@@ -12,8 +14,38 @@ func check(_ ok: Bool, _ what: String) {
     if !ok { failures += 1 }
 }
 
-guard CommandLine.arguments.count == 2 else {
-    FileHandle.standardError.write("usage: userzfs-ui-probe <control-socket>\n".data(using: .utf8)!)
+let args = CommandLine.arguments
+if args.count == 4, args[1] == "--managed" || args[1] == "--orphan" {
+    let daemon = ManagedDaemon(executable: URL(fileURLWithPath: args[2]),
+                               paths: .init(supportDirectory: URL(fileURLWithPath: args[3])))
+    do {
+        try daemon.start()
+    } catch {
+        check(false, "ManagedDaemon: start (\(error)); output: \(daemon.output.suffix(5).joined(separator: " | "))")
+        exit(1)
+    }
+    guard case .running(let pid) = daemon.state else { check(false, "ManagedDaemon: running"); exit(1) }
+    if args[1] == "--orphan" {
+        print("pid \(pid)")
+        exit(0)  // like a crashed app: the child must notice and stop
+    }
+    check(true, "ManagedDaemon: started userzfsd as a child (pid \(pid))")
+    check(FileManager.default.fileExists(atPath: daemon.paths.config.path), "ManagedDaemon: config written to the support directory")
+    let st = try? daemon.client.status()
+    check(st?.mode == "subprocess", "ManagedDaemon: daemon runs in subprocess mode, not detached")
+    check(st?.controlSocket == daemon.paths.socket.path, "ManagedDaemon: control socket in the support directory")
+    check(daemon.output.contains { $0.contains("subprocess mode: will exit with parent") }, "ManagedDaemon: daemon watches its parent")
+    daemon.stop()
+    check(!daemon.isRunning && kill(pid, 0) != 0, "ManagedDaemon: stop ends the daemon")
+    check(!FileManager.default.fileExists(atPath: daemon.paths.socket.path), "ManagedDaemon: socket removed after stop")
+    try? daemon.start()
+    check(daemon.isRunning, "ManagedDaemon: restarts after a stop")
+    daemon.stop()
+    exit(failures == 0 ? 0 : 1)
+}
+
+guard args.count == 2 else {
+    FileHandle.standardError.write("usage: userzfs-ui-probe <control-socket> | --managed|--orphan <userzfsd> <support-dir>\n".data(using: .utf8)!)
     exit(2)
 }
 

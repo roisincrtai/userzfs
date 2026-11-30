@@ -3,16 +3,27 @@
 ## userzfsd
 
 ```
-userzfsd [-c config] [-d] [-t] [-V] [-h]
+userzfsd [-c config] [-d | -s] [-t] [-V] [-h]
 ```
+
+### Modes
+
+| Mode | Started with | Behaviour |
+|---|---|---|
+| foreground | (default) | stays attached to the terminal; logs to stderr unless `log_file` is set; stops on SIGINT/SIGTERM |
+| daemon | `-d` | forks, `setsid`, `chdir /`, standard streams to `/dev/null`; logs to `log_file` or syslog; the parent exits once the daemon is ready |
+| subprocess | `-s` | runs as a child of another program (the UserZFS app); like foreground, but exits on its own when the parent process exits (kqueue `NOTE_EXIT` on macOS, `PR_SET_PDEATHSIG` on Linux) |
+
+`-d` and `-s` are mutually exclusive. `daemon status` reports the mode.
 
 | Option | Meaning |
 |---|---|
 | `-c config` | configuration file (default `<prefix>/etc/userzfs/userzfs.yaml`; if that is missing, `../etc/userzfs.yaml` next to the executable, as in the build tree `build/userzfs/`) |
-| `-d` | run as a daemon: fork, `setsid`, `chdir /`, standard streams to `/dev/null` |
+| `-d` | daemon mode |
+| `-s` | subprocess mode |
 | `-t` | validate the configuration and exit |
 | `-V` | print the version |
-| (none) | run in the foreground, logging to stderr |
+| (none) | foreground mode |
 
 ### Startup order
 

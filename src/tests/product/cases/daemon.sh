@@ -56,7 +56,9 @@ expect "userzfsd -V prints the version" 0 "$DAEMON" -V
 contains "version string" "userzfsd "
 expect "userzfsd -h shows usage" 0 "$DAEMON" -h
 contains "usage lists -d" "-d"
+contains "usage lists subprocess mode" "subprocess mode"
 expect "userzfsd rejects unknown options" 2 "$DAEMON" -x
+expect "userzfsd rejects -d together with -s" 2 "$DAEMON" -d -s
 expect "shipped userzfs.yaml passes -t" 0 "$DAEMON" -t -c "$SRC_DIR/share/etc/userzfs.yaml"
 contains "-t reports OK" "configuration OK"
 if [[ -f "$(dirname "$DAEMON")/../etc/userzfs.yaml" ]]; then

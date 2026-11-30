@@ -64,6 +64,25 @@ final class UserZFSKitTests: XCTestCase {
         XCTAssertThrowsError(try client.call("fail", as: Ping.self))
     }
 
+    func testManagedConfigMovesDaemonPaths() {
+        let paths = ManagedDaemon.Paths(supportDirectory: URL(fileURLWithPath: "/tmp/uz-support"))
+        let template = "daemon:\n  control_socket: /var/run/userzfs/userzfsd.sock\n  pid_file: /var/run/userzfs/userzfsd.pid\n  state_dir: /var/lib/userzfs\n"
+        let cfg = ManagedDaemon.makeConfig(template: template, paths: paths)
+        XCTAssertTrue(cfg.contains("control_socket: /tmp/uz-support/run/userzfsd.sock"))
+        XCTAssertTrue(cfg.contains("pid_file: /tmp/uz-support/run/userzfsd.pid"))
+        XCTAssertTrue(cfg.contains("state_dir: /tmp/uz-support/state"))
+        XCTAssertFalse(cfg.contains("/var/"))
+        XCTAssertTrue(ManagedDaemon.makeConfig(template: nil, paths: paths).contains("/tmp/uz-support/run/userzfsd.sock"))
+    }
+
+    func testManagedDaemonMissingExecutable() {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("uzm-\(getpid())")
+        let d = ManagedDaemon(executable: URL(fileURLWithPath: "/nonexistent/userzfsd"), paths: .init(supportDirectory: dir))
+        XCTAssertThrowsError(try d.start())
+        if case .failed = d.state {} else { XCTFail("expected failed state, got \(d.state)") }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
     func testUnreachableSocket() {
         let client = ControlClient(socketPath: "/nonexistent/userzfsd.sock")
         XCTAssertThrowsError(try client.ping()) { error in

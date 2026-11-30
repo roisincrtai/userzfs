@@ -1,6 +1,7 @@
 # UserZFS — macOS administration app (pure Swift, built with SwiftPM).
 #
 # Produces <build>/userzfs/UserZFS.app (bundle id com.cetuslab.userzfs.ui)
+# with its own userzfsd (Contents/MacOS) and libuserzfs (Contents/Frameworks),
 # and, for the product tests, <build>/tests/userzfs-ui-probe.
 
 find_program(SWIFT_EXECUTABLE swift)
@@ -21,8 +22,11 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -DBIN=${UI_BIN} -DAPP=${UI_APP} -DVERSION=${PROJECT_VERSION}
             -DPLIST_IN=${CMAKE_CURRENT_SOURCE_DIR}/Resources/Info.plist.in
             -DTESTS_DIR=${CMAKE_BINARY_DIR}/tests
+            -DDAEMON=$<TARGET_FILE:userzfsd> -DLIB=$<TARGET_SONAME_FILE:userzfs>
+            -DYAML=${PROJECT_SOURCE_DIR}/share/etc/userzfs.yaml
             -P ${CMAKE_CURRENT_SOURCE_DIR}/bundle.cmake
-    DEPENDS ${UI_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/Package.swift
+    DEPENDS ${UI_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/Package.swift userzfsd userzfs
+            ${PROJECT_SOURCE_DIR}/share/etc/userzfs.yaml
             ${CMAKE_CURRENT_SOURCE_DIR}/Resources/Info.plist.in ${CMAKE_CURRENT_SOURCE_DIR}/bundle.cmake
     COMMENT "Building UserZFS.app"
     VERBATIM)

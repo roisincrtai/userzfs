@@ -19,7 +19,8 @@ namespace userzfs::daemon {
 
 class Daemon {
 public:
-    Daemon(Config config, bool foreground);
+    // mode: "foreground", "daemon" or "subprocess"
+    Daemon(Config config, std::string mode);
     ~Daemon();
 
     // Starts the engine and services and begins serving the control socket
@@ -45,7 +46,7 @@ private:
     json::Value cmdLogLevel(const json::Value& args);
 
     Config m_config;
-    bool m_foreground;
+    std::string m_mode;
     std::chrono::steady_clock::time_point m_started;
     ControlServer m_control;
     std::unique_ptr<iscsi::IscsiService> m_iscsi;

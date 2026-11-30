@@ -40,7 +40,7 @@ set_target_properties(userzfs PROPERTIES
 if(APPLE)
     target_link_options(userzfs PRIVATE
         "-Wl,-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/exports/userzfs.exp")
-    set_target_properties(userzfs PROPERTIES INSTALL_NAME_DIR "@rpath")
+    set_target_properties(userzfs PROPERTIES INSTALL_NAME_DIR "@rpath" BUILD_WITH_INSTALL_NAME_DIR ON)
 elseif(UNIX)
     target_link_options(userzfs PRIVATE
         "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports/userzfs.map")

@@ -2,7 +2,8 @@
 //
 //   userzfsd [-c CONFIG] [-d] [-t] [-V] [-h]
 //
-// Runs in the foreground unless -d is given. Order of startup: read the
+// Modes: foreground (default), daemon (-d, detached), subprocess (-s, child
+// of another program that exits with its parent). Order of startup: read the
 // config, open the log, bind the control socket, daemonize (fork happens
 // before any thread is started), then start the engine and services.
 
@@ -18,12 +19,20 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <chrono>
 #include <filesystem>
+#include <functional>
 #include <getopt.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <sys/event.h>
+#elif defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace userzfs;
@@ -37,10 +46,13 @@ namespace {
 
 void usage(FILE* out) {
     std::fprintf(out,
-                 "usage: userzfsd [-c config] [-d] [-t] [-V] [-h]\n"
+                 "usage: userzfsd [-c config] [-d | -s] [-t] [-V] [-h]\n"
                  "  -c config  configuration file (default " USERZFS_DEFAULT_CONFIG ",\n"
                  "             or ../etc/userzfs.yaml next to the executable)\n"
-                 "  -d         run as a daemon (detach from the terminal)\n"
+                 "  (default)  foreground mode: stay attached, log to stderr\n"
+                 "  -d         daemon mode: detach from the terminal, log to file or syslog\n"
+                 "  -s         subprocess mode: run as a child of another program (an app),\n"
+                 "             exit when that parent process exits\n"
                  "  -t         check the configuration and exit\n"
                  "  -V         print the version and exit\n"
                  "  -h         show this help\n");
@@ -74,6 +86,39 @@ bool writePidFile(const std::string& path, std::string& error) {
 // Forks into the background. The parent waits until the child reports
 // readiness through `readyPipe` and exits with the child's status.
 // Returns the write end of the pipe in the child; never returns in the parent.
+// Calls `onExit` when the parent process exits (subprocess mode).
+// Returns false if watching is not possible.
+bool watchParent(std::function<void()> onExit) {
+    pid_t parent = ::getppid();
+    if (parent <= 1) return false;  // already orphaned
+#if defined(__APPLE__)
+    int kq = ::kqueue();
+    if (kq < 0) return false;
+    struct kevent ev;
+    EV_SET(&ev, parent, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+    if (::kevent(kq, &ev, 1, nullptr, 0, nullptr) != 0) {
+        ::close(kq);
+        return false;
+    }
+    std::thread([kq, onExit] {
+        struct kevent out;
+        while (::kevent(kq, nullptr, 0, &out, 1, nullptr) < 0 && errno == EINTR) {}
+        onExit();
+    }).detach();
+    return true;
+#elif defined(__linux__)
+    if (::prctl(PR_SET_PDEATHSIG, SIGTERM) != 0) return false;
+    if (::getppid() != parent) onExit();  // the parent exited before prctl
+    return true;
+#else
+    std::thread([parent, onExit] {
+        while (::getppid() == parent) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        onExit();
+    }).detach();
+    return true;
+#endif
+}
+
 int daemonize() {
     int pipefd[2];
     if (::pipe(pipefd) != 0) {
@@ -120,18 +165,20 @@ int main(int argc, char** argv) {
     std::string configPath = paths::defaultConfigPath(USERZFS_DEFAULT_CONFIG);
     bool background = false;
     bool checkOnly = false;
+    bool childMode = false;
     int opt;
-    while ((opt = ::getopt(argc, argv, "c:dtVh")) != -1) {
+    while ((opt = ::getopt(argc, argv, "c:dstVh")) != -1) {
         switch (opt) {
         case 'c': configPath = optarg; break;
         case 'd': background = true; break;
+        case 's': childMode = true; break;
         case 't': checkOnly = true; break;
         case 'V': std::printf("userzfsd %s (libuserzfs %s)\n", uzfs_version(), uzfs_version()); return 0;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
     }
-    if (optind != argc) {
+    if (optind != argc || (background && childMode)) {
         usage(stderr);
         return 2;
     }
@@ -201,7 +248,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    Daemon daemon(config, !background);
+    const char* mode = background ? "daemon" : childMode ? "subprocess" : "foreground";
+    Daemon daemon(config, mode);
     if (!daemon.start(controlFd)) {
         reportReady(readyFd, 1);
         daemon.stop();
@@ -210,6 +258,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     reportReady(readyFd, 0);
+    if (childMode) {
+        // Delivered as SIGTERM so the signal thread performs the normal orderly stop.
+        if (watchParent([] { ::kill(::getpid(), SIGTERM); }))
+            logInfo("daemon", "subprocess mode: will exit with parent pid " + std::to_string(::getppid()));
+        else
+            logWarn("daemon", "subprocess mode: cannot watch the parent process");
+    }
 
     std::thread signalThread([&] {
         for (;;) {

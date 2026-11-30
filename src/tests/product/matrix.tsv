@@ -1,5 +1,5 @@
 # id	area	feature	milestone	case
-DAEM-001	daemon	userzfsd command line (-V, -h, -t, unknown options)	M0	daemon.sh
+DAEM-001	daemon	userzfsd command line and modes: foreground (default), daemon (-d), subprocess (-s); -V, -h, -t	M0	daemon.sh
 DAEM-002	daemon	configuration validation and error locations	M0	daemon.sh
 DAEM-003	daemon	foreground lifecycle: start, signals, socket and pid cleanup	M0	daemon.sh
 DAEM-004	daemon	daemon mode (-d): readiness, pid file, shutdown, log file	M0	daemon.sh
@@ -330,3 +330,5 @@ UI-003	ui	pool management in the app (create, import, export, scrub, status)	M3	
 UI-004	ui	dataset and volume management in the app (create, snapshot, clone, properties)	M6	-
 UI-005	ui	iSCSI, NBD and SMB configuration from the app	M5	-
 UI-006	ui	app UI automation tests (launch, navigate every pane)	M3	-
+UI-007	ui	app runs its bundled userzfsd in subprocess mode (-s) and stops it on quit	M0	ui.sh
+UI-008	ui	child userzfsd stops by itself when the app dies	M0	ui.sh

@@ -11,6 +11,7 @@ enum Pane: String, CaseIterable, Identifiable {
     case nbd = "NBD"
     case smb = "SMB"
     case console = "Console"
+    case log = "Daemon Log"
 
     var id: String { rawValue }
 
@@ -23,6 +24,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .nbd: return "server.rack"
         case .smb: return "network"
         case .console: return "terminal"
+        case .log: return "doc.text"
         }
     }
 }
@@ -40,7 +42,7 @@ struct ContentView: View {
             .safeAreaInset(edge: .bottom) { ConnectionBadge().padding(10) }
         } detail: {
             Group {
-                if !model.connected, selection != .console {
+                if !model.connected, selection != .console, selection != .log {
                     DisconnectedView()
                 } else {
                     switch selection ?? .overview {
@@ -51,6 +53,7 @@ struct ContentView: View {
                     case .nbd: NbdView()
                     case .smb: SmbView()
                     case .console: ConsoleView()
+                    case .log: DaemonLogView()
                     }
                 }
             }
@@ -83,7 +86,8 @@ struct DisconnectedView: View {
         } description: {
             VStack(spacing: 8) {
                 Text(model.lastError ?? "Connecting…")
-                Text("Start the daemon with `userzfsd`, or set its control socket in Settings.")
+                Text(model.useExternalDaemon ? "Start userzfsd, or check its control socket in Settings."
+                                             : "The app's userzfsd: \(model.daemonState). See Daemon Log.")
                     .foregroundStyle(.secondary)
             }
         } actions: {
@@ -304,6 +308,33 @@ struct ConsoleView: View {
     }
 }
 
+// MARK: - Daemon log
+
+struct DaemonLogView: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("userzfsd: \(model.useExternalDaemon ? "external" : model.daemonState)").font(.headline)
+                Spacer()
+                if !model.useExternalDaemon {
+                    Button("Restart") { model.restartManagedDaemon() }
+                    Button("Stop") { model.stopManagedDaemon() }
+                }
+            }
+            ScrollView {
+                Text(model.daemonLog.isEmpty ? "No output yet." : model.daemonLog.joined(separator: "\n"))
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(8)
+            }
+            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
+        }
+        .padding()
+    }
+}
+
 // MARK: - Settings
 
 struct SettingsView: View {
@@ -311,7 +342,13 @@ struct SettingsView: View {
     var body: some View {
         @Bindable var m = model
         Form {
-            TextField("Control socket", text: $m.socketPath)
+            Toggle("Connect to an external userzfsd", isOn: $m.useExternalDaemon)
+            if model.useExternalDaemon {
+                TextField("Control socket", text: $m.externalSocketPath)
+            } else if let d = model.managedDaemon {
+                LabeledContent("Configuration", value: d.paths.config.path)
+                LabeledContent("Control socket", value: d.paths.socket.path)
+            }
             Slider(value: $m.refreshInterval, in: 1...10, step: 1) {
                 Text("Refresh every \(Int(model.refreshInterval)) s")
             }

@@ -1,9 +1,24 @@
 # UserZFS app
 
 `src/ui/` is **UserZFS** (bundle identifier `com.cetuslab.userzfs.ui`), a
-macOS administration app written in pure Swift (SwiftUI, Swift Package
-Manager). It talks to userzfsd over the same control socket and protocol as
-`userzfs_cli` ([daemon.md](daemon.md)); it does not link libuserzfs.
+standalone macOS app written in pure Swift (SwiftUI, Swift Package Manager).
+
+## The app owns its daemon
+
+- **Bundled:** `userzfsd` is in `Contents/MacOS/` and `libuserzfs` in
+  `Contents/Frameworks/`.
+- **Launch:** at launch the app starts `userzfsd -s` (subprocess mode) as a
+  child process (`ManagedDaemon` in UserZFSKit). The child's configuration,
+  control socket and state live in `~/Library/Application Support/UserZFS/`.
+  The configuration is created from the bundled template on first launch and
+  then belongs to the user.
+- **Talking to it:** the app uses the same control socket and protocol as
+  `userzfs_cli` ([daemon.md](daemon.md)).
+- **Quit:** the app sends `daemon.shutdown`, waits up to 10 s, then sends
+  SIGTERM, then SIGKILL.
+- **Crash:** if the app crashes or is killed, the child notices its parent's
+  exit and stops by itself (subprocess mode).
+- **Development:** Settings can switch to an externally started userzfsd.
 
 ## Layout
 
@@ -28,6 +43,7 @@ Manager). It talks to userzfsd over the same control socket and protocol as
 | NBD | listeners, exports, connections, traffic | (M5) configure exports |
 | SMB | listener and shares | (M8) configure shares |
 | Console | runs any `zpool …` / `zfs …` command line and shows the reply | — |
+| Daemon Log | the child userzfsd's output and state | restart, stop |
 
 The app refreshes every 2 seconds (configurable in Settings). The control
 socket path is set in Settings (default `/var/run/userzfs/userzfsd.sock`).
@@ -41,5 +57,9 @@ directory is `build/userzfs/cmake/ui`.
 ## Tests
 
 - `ui-unit` (CTest): UserZFSKit unit tests.
-- `src/tests/product/cases/ui.sh`: the Swift client against a real daemon,
-  plus the bundle's name, identifier and signature.
+- `src/tests/product/cases/ui.sh`: covers
+  - the Swift client against a real daemon;
+  - the bundle's contents (daemon, library, template), name, identifier and
+    signature;
+  - the subprocess lifecycle: start, status, stop and restart, and the child
+    stopping when its parent dies.
