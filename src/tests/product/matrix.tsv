@@ -308,3 +308,19 @@ CRAS-005	crash	power loss during scrub, resilver, removal, expansion	M9	-
 FAUL-001	fault	device errors and slow devices; degraded operation; missing device at import	M9	-
 SCAL-001	scale	1M files, 100k snapshots, many datasets; memory limit adherence	M12	-
 SCAL-002	scale	throughput and latency baselines (files, raw disks, iSCSI, SMB)	M12	-
+NBD-001	nbd	fixed newstyle handshake; LIST, INFO, GO, EXPORT_NAME, ABORT	M0	nbd.sh
+NBD-002	nbd	structured replies (OFFSET_DATA, NONE, ERROR chunks)	M0	nbd.sh
+NBD-003	nbd	extended headers (64-bit requests and replies, BLOCK_STATUS_EXT)	M0	nbd.sh
+NBD-004	nbd	meta context base:allocation and BLOCK_STATUS (REQ_ONE)	M0	nbd.sh
+NBD-005	nbd	READ, WRITE, FUA, FLUSH, TRIM, CACHE, WRITE_ZEROES (NO_HOLE, FAST_ZERO), DISC	M0	nbd.sh
+NBD-006	nbd	read-only exports, unknown export, out-of-range and unknown commands	M0	nbd.sh
+NBD-007	nbd	nbd+unix socket listener	M0	nbd.sh
+NBD-008	nbd	ram and file export backends, status through userzfs_cli	M0	nbd.sh
+NBD-009	nbd	STARTTLS refused when TLS is not configured	M0	nbd.sh
+NBD-010	nbd	interop with standard NBD clients (nbdinfo, qemu-img) when installed	M0	nbd.sh
+NBD-011	nbd	TLS (STARTTLS, X.509 and PSK)	M5	-
+NBD-012	nbd	volume export read-only	M2	-
+NBD-013	nbd	volume export read-write with zero-copy data path	M5	-
+NBD-014	nbd	multi-connection consistency (CAN_MULTI_CONN)	M5	-
+NBD-015	nbd	resize (NBD_CMD_RESIZE) of volume exports	M5	-
+NBD-016	nbd	boot a VM from an NBD export (QEMU, macOS Virtualization.framework)	M5	-

@@ -169,6 +169,51 @@ void loadIscsi(const Node& n, iscsi::IscsiServiceConfig& c, const std::string& s
     }
 }
 
+void loadNbd(const Node& n, nbd::NbdServiceConfig& c) {
+    checkKeys(n, {"enabled", "listen", "unix_socket", "exports"}, "nbd");
+    c.enabled = n.getBool("enabled", false);
+    const Node& listen = n["listen"];
+    checkKeys(listen, {"address", "port"}, "nbd.listen");
+    c.address = listen.getString("address", c.address);
+    c.port = static_cast<uint16_t>(listen.getInt("port", c.port));
+    c.unixSocket = n.getString("unix_socket", "");
+    const Node& exports = n["exports"];
+    if (exports.isNull()) return;
+    if (!exports.isSeq()) bad(exports, "nbd.exports: expected a list");
+    std::set<std::string> names;
+    for (const Node& e : exports.items()) {
+        checkKeys(e, {"name", "description", "backend", "path", "volume", "size", "block_size", "readonly"},
+                  "nbd.exports[]");
+        nbd::ExportSpec x;
+        x.name = e.getString("name");
+        if (x.name.empty()) bad(e, "nbd.exports[]: name is required");
+        if (x.name.size() > 4096) bad(e, "nbd.exports[]: name too long");
+        if (!names.insert(x.name).second) bad(e, "duplicate NBD export " + x.name);
+        x.description = e.getString("description");
+        x.path = e.getString("path");
+        x.volume = e.getString("volume");
+        x.sizeBytes = e.getSize("size", 0);
+        x.blockSize = static_cast<uint32_t>(e.getInt("block_size", 512));
+        x.readOnly = e.getBool("readonly", false);
+        if (x.blockSize != 512 && x.blockSize != 4096) bad(e, x.name + ": block_size must be 512 or 4096");
+        std::string backend = e.getString("backend", "ram");
+        if (backend == "ram") {
+            x.backend = nbd::ExportBackend::Ram;
+            if (x.sizeBytes == 0) bad(e, x.name + ": ram export needs a size");
+        } else if (backend == "file") {
+            x.backend = nbd::ExportBackend::File;
+            if (x.path.empty()) bad(e, x.name + ": file export needs a path");
+        } else if (backend == "volume") {
+            x.backend = nbd::ExportBackend::Volume;
+            if (x.volume.empty()) bad(e, x.name + ": volume export needs volume: pool/dataset");
+        } else {
+            bad(e, x.name + ": backend must be ram, file or volume");
+        }
+        if (x.sizeBytes % x.blockSize) bad(e, x.name + ": size must be a multiple of block_size");
+        c.exports.push_back(std::move(x));
+    }
+}
+
 void loadSmb(const Node& n, smb::SmbServiceConfig& c) {
     checkKeys(n, {"enabled", "listen", "server_name", "workgroup", "min_dialect", "max_dialect",
                   "require_signing", "require_encryption", "shares"},
@@ -224,11 +269,12 @@ Config loadConfig(const std::string& path) {
         c.path = path;
         if (root.isNull()) return c;
         if (!root.isMap()) bad(root, "top level must be a mapping");
-        checkKeys(root, {"daemon", "engine", "pools", "iscsi", "smb"}, "top level");
+        checkKeys(root, {"daemon", "engine", "pools", "iscsi", "nbd", "smb"}, "top level");
         loadDaemon(root["daemon"], c.daemon);
         loadEngine(root["engine"], c.engine);
         loadPools(root["pools"], c.pools);
         loadIscsi(root["iscsi"], c.iscsi, c.daemon.stateDir);
+        loadNbd(root["nbd"], c.nbd);
         loadSmb(root["smb"], c.smb);
         return c;
     } catch (const yaml::Error& e) {

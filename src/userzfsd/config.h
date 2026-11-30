@@ -2,6 +2,7 @@
 #pragma once
 
 #include "iscsi_service.h"
+#include "nbd/nbd_service.h"
 #include "smbfs/smb_service.h"
 
 #include <string>
@@ -36,6 +37,7 @@ struct Config {
     EngineSection engine;
     std::vector<PoolSection> pools;
     iscsi::IscsiServiceConfig iscsi;
+    nbd::NbdServiceConfig nbd;
     smb::SmbServiceConfig smb;
 };
 

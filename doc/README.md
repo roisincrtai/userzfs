@@ -2,8 +2,8 @@
 
 userzfs is a complete ZFS implementation in user space, written in C++. It
 reads and writes the standard ZFS on-disk format used by FreeBSD and Linux.
-Devices are regular files or raw disks. `userzfsd` serves volumes over iSCSI
-and filesystems over SMB, and `userzfs_cli` administers it with
+Devices are regular files or raw disks. `userzfsd` serves volumes over iSCSI and
+NBD and filesystems over SMB, and `userzfs_cli` administers it with
 `zpool`/`zfs` syntax.
 
 The ZFS engine and the SMB server are clean-room implementations. See
@@ -29,6 +29,7 @@ The ZFS engine and the SMB server are clean-room implementations. See
 | [design/filesystem.md](design/filesystem.md) | POSIX filesystem layer (ZPL) and the filesystem API |
 | [design/replication.md](design/replication.md) | Send and receive streams |
 | [design/volumes.md](design/volumes.md) | Volumes and the iSCSI target |
+| [design/nbd.md](design/nbd.md) | nbd-server: NBD exports for VMs |
 | [design/smb.md](design/smb.md) | smbfs: the SMB1/2/3 server |
 | [spec/README.md](spec/README.md) | On-disk format specification (facts only), index and status |
 

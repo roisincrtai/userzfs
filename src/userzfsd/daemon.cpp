@@ -5,6 +5,7 @@
 #include "control_protocol.h"
 #include "iscsi_service.h"
 #include "logger.h"
+#include "nbd/nbd_service.h"
 #include "smbfs/smb_service.h"
 #include "userzfs.h"
 
@@ -84,6 +85,9 @@ bool Daemon::start(int controlFd) {
     m_iscsi = std::make_unique<iscsi::IscsiService>(sink);
     if (!m_iscsi->start(m_config.iscsi))
         logError("iscsi", "iSCSI service did not start: " + m_iscsi->status().error);
+    m_nbd = std::make_unique<nbd::NbdService>(sink);
+    if (!m_nbd->start(m_config.nbd))
+        logError("nbd", "NBD service did not start: " + m_nbd->status().error);
     m_smb = std::make_unique<smb::SmbService>(sink);
     m_smb->start(m_config.smb);
 
@@ -115,6 +119,10 @@ void Daemon::stop() {
     if (m_smb) {
         m_smb->stop();
         m_smb.reset();
+    }
+    if (m_nbd) {
+        m_nbd->stop();
+        m_nbd.reset();
     }
     if (m_iscsi) {
         m_iscsi->stop();
@@ -148,6 +156,7 @@ Value Daemon::handle(const Value& request) {
     }
     if (cmd == "iscsi.status") return control::makeOk(cmdIscsiStatus());
     if (cmd == "smb.status") return control::makeOk(cmdSmbStatus());
+    if (cmd == "nbd.status") return control::makeOk(cmdNbdStatus());
     if (cmd.rfind("zpool.", 0) == 0) return cmdZpool(cmd.substr(6), args);
     if (cmd.rfind("zfs.", 0) == 0) return cmdZfs(cmd.substr(4), args);
     return control::makeError("unknown command '" + cmd + "'", UZFS_EINVAL);
@@ -195,6 +204,14 @@ Value Daemon::cmdStatus() const {
     if (!is.error.empty()) iv.set("error", is.error);
     iv.set("targets", static_cast<long long>(is.targets.size()));
     services.set("iscsi", iv);
+    auto ns = m_nbd ? m_nbd->status() : nbd::NbdServiceStatus{};
+    Value nv = Value::object();
+    nv.set("enabled", ns.enabled);
+    nv.set("running", ns.running);
+    if (ns.running) nv.set("portal", ns.address + ":" + std::to_string(ns.port));
+    if (!ns.error.empty()) nv.set("error", ns.error);
+    nv.set("exports", static_cast<long long>(ns.exports.size()));
+    services.set("nbd", nv);
     auto ss = m_smb ? m_smb->status() : smb::SmbServiceStatus{};
     Value sv = Value::object();
     sv.set("enabled", ss.enabled);
@@ -298,6 +315,35 @@ Value Daemon::cmdSmbStatus() const {
         shares.push(v);
     }
     r.set("shares", shares);
+    return r;
+}
+
+Value Daemon::cmdNbdStatus() const {
+    auto s = m_nbd ? m_nbd->status() : nbd::NbdServiceStatus{};
+    Value r = Value::object();
+    r.set("enabled", s.enabled);
+    r.set("running", s.running);
+    r.set("address", s.address);
+    r.set("port", static_cast<long long>(s.port));
+    r.set("unix_socket", s.unixSocket);
+    if (!s.error.empty()) r.set("error", s.error);
+    r.set("connections", static_cast<long long>(s.connections));
+    r.set("bytes_read", static_cast<long long>(s.bytesRead));
+    r.set("bytes_written", static_cast<long long>(s.bytesWritten));
+    Value exports = Value::array();
+    for (const auto& e : s.exports) {
+        Value v = Value::object();
+        v.set("name", e.name);
+        v.set("backend", e.backend);
+        v.set("source", e.source);
+        v.set("size", static_cast<long long>(e.sizeBytes));
+        v.set("block_size", static_cast<long long>(e.blockSize));
+        v.set("readonly", e.readOnly);
+        v.set("online", e.online);
+        if (!e.error.empty()) v.set("error", e.error);
+        exports.push(v);
+    }
+    r.set("exports", exports);
     return r;
 }
 

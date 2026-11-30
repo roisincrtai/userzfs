@@ -14,7 +14,8 @@
    feature. Pools with unsupported features follow the feature-flag rules
    ([features.md](features.md)).
 3. **Serve storage.** userzfsd serves:
-   - **volumes** as iSCSI LUNs (`src/iscsi-target/`);
+   - **volumes** as iSCSI LUNs (`src/iscsi-target/`) and NBD exports
+     (`src/nbd-server/`), so VMs can run on userzfs ([design/nbd.md](design/nbd.md));
    - **filesystems** over SMB (`src/smbfs/`, the full SMB1/SMB2/SMB3 protocol
      family, written in C++, see [design/smb.md](design/smb.md)).
 4. **Zero-copy data path.** Data moves from devices through the cache to
@@ -37,6 +38,8 @@
 | Daemon | `src/userzfsd/` | `userzfsd`: foreground by default, `-d` to daemonize |
 | Admin client | `src/cli/` | `userzfs_cli`: zpool/zfs syntax over the control socket |
 | iSCSI target | `src/iscsi-target/` | static library linked into userzfsd |
+| NBD server | `src/nbd-server/` | static library linked into userzfsd |
+| Admin app | `src/ui/` | UserZFS macOS app (pure Swift) |
 | SMB server | `src/smbfs/` | static library linked into userzfsd |
 | Shared code | `src/common/` | YAML subset reader, JSON, control protocol |
 | Configuration | `share/etc/userzfs.yaml` | YAML config of userzfsd |
@@ -73,12 +76,12 @@ lists the format documents needed first ([spec/README.md](spec/README.md)).
 
 | # | Milestone | Main content | Spec | Done when |
 |---|---|---|---|---|
-| M0 | Foundation | project skeleton, userzfsd, userzfs_cli, control protocol, YAML config, iSCSI target with RAM/file LUNs, test suites (**done**); then the platform layer (devices, executor, flush, buffer pool), codecs (nvlist, checksums, compression), format views | S01–S04 | unit vectors and product tests pass |
+| M0 | Foundation | project skeleton, userzfsd, userzfs_cli, control protocol, YAML config, iSCSI target and NBD server with RAM/file backends, codecs (nvlist, checksums, compression, features), test suites (**done**); then the platform layer (devices, executor, flush, buffer pool) and format views | S01–S04 | unit vectors and product tests pass |
 | M1 | Read-only import | labels, uberblocks, vdev tree (single, mirror, raidz read), block pointers, object sets, dnodes, ZAP, dataset tree, volume read, `zpool import -o readonly=on`, `zpool status`, `zfs list` | S05–S12, read parts of S18, S21 | pools made by other implementations import read-only; every block verifies |
-| M2 | Read-only LUN | `volume` LUN backend in iscsi-target | — | a foreign volume is served read-only over iSCSI |
+| M2 | Read-only LUN | `volume` backend in iscsi-target and nbd-server | — | a foreign volume is served read-only over iSCSI and NBD |
 | M3 | Write path | txgs, dirty tracking, copy-on-write sync, allocator, space maps and log space maps, deferred frees, `zpool create/export`, `zfs create -V`, writes, frees, resize, write throttle | S13–S16 | the oracle's block check and scrub pass on pools written by userzfs |
 | M4 | Crash safety and intent log | flush ordering, crash simulation, intent log write/claim/replay for volumes, log devices | S17 | thousands of simulated crashes with no damage |
-| M5 | Volume backend (beta) | read-write volume LUNs, UNMAP, WRITE SAME, FUA, SYNCHRONIZE CACHE, zero-copy LUN I/O | — | SCSI conformance and filesystem stress over iSCSI pass |
+| M5 | Volume backend (beta) | read-write volume LUNs and NBD exports, UNMAP, WRITE SAME, FUA, SYNCHRONIZE CACHE, NBD TLS, zero-copy I/O | — | SCSI conformance and filesystem stress over iSCSI pass; a VM boots and runs from an NBD export |
 | M6 | Datasets | snapshots, clones, promote, rollback, rename, bookmarks, holds, properties, quotas, reservations, deadlists, livelists, background destroy | S18–S20 | interop matrix for all dataset operations |
 | M7 | Filesystem (ZPL) | master node, znodes and system attributes, directories, files, symlinks, hard links, xattrs, NFSv4 ACLs, FUIDs, case/normalisation, user/group/project accounting and quotas, intent-log records and replay for filesystems, filesystem API | S33–S38 | trees written by userzfs mount and match on Linux/FreeBSD, and the reverse |
 | M8 | smbfs core | SMB2/3 dialects 2.0.2–3.1.1, NTLMv2, signing, encryption, file/directory operations over the filesystem API, oplocks/leases, byte-range locks, change notify, durable handles, IPC$ with srvsvc/wkssvc | public specs | Windows, macOS and Linux clients pass the SMB product suite |

@@ -13,6 +13,7 @@
 
 namespace userzfs::iscsi { class IscsiService; }
 namespace userzfs::smb { class SmbService; }
+namespace userzfs::nbd { class NbdService; }
 
 namespace userzfs::daemon {
 
@@ -40,6 +41,7 @@ private:
     json::Value cmdZfs(const std::string& sub, const json::Value& args);
     json::Value cmdIscsiStatus() const;
     json::Value cmdSmbStatus() const;
+    json::Value cmdNbdStatus() const;
     json::Value cmdLogLevel(const json::Value& args);
 
     Config m_config;
@@ -48,6 +50,7 @@ private:
     ControlServer m_control;
     std::unique_ptr<iscsi::IscsiService> m_iscsi;
     std::unique_ptr<smb::SmbService> m_smb;
+    std::unique_ptr<nbd::NbdService> m_nbd;
     bool m_engineUp = false;
 
     std::mutex m_stopMutex;

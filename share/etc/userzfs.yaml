@@ -57,6 +57,24 @@ iscsi:
 #        backend: volume   # a ZFS volume
 #        volume: tank/vols/vm1
 
+nbd:
+  enabled: false
+  listen:
+    address: 0.0.0.0
+    port: 10809
+  unix_socket: ""         # optional local nbd+unix socket, e.g. /var/run/userzfs/nbd.sock
+  exports: []
+#  - name: vm1
+#    description: VM system disk
+#    backend: volume       # ram, file or volume
+#    volume: tank/vols/vm1
+#  - name: scratch
+#    backend: file
+#    path: /var/lib/userzfs/disks/scratch.img
+#    size: 20G
+#    block_size: 512
+#    readonly: false
+
 smb:
   enabled: false
   listen:

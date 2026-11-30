@@ -53,6 +53,8 @@ Unknown keys are errors, so typos are caught.
 | `iscsi` | `enabled`, `portal {address, port}`, `negotiation {max_recv_data_segment_length, max_burst_length, first_burst_length, initial_r2t, immediate_data, header_digest, data_digest}`, `targets[]` |
 | `iscsi.targets[]` | `iqn`, `alias`, `auth {method: none, chap or mutual_chap; user, secret, mutual_user, mutual_secret}`, `luns[]` |
 | `iscsi.targets[].luns[]` | `lun`, `backend` (ram, file, volume), `path`, `volume`, `size`, `block_size` (512 or 4096), `readonly`, `alias` |
+| `nbd` | `enabled`, `listen {address, port}`, `unix_socket`, `exports[]` |
+| `nbd.exports[]` | `name`, `description`, `backend` (ram, file, volume), `path`, `volume`, `size`, `block_size` (512 or 4096), `readonly` |
 | `smb` | `enabled`, `listen {address, port}`, `server_name`, `workgroup`, `min_dialect`, `max_dialect` (1.0, 2.0.2, 2.1, 3.0, 3.0.2, 3.1.1), `require_signing`, `require_encryption`, `shares[]` |
 | `smb.shares[]` | `name`, `dataset`, `comment`, `readonly`, `browseable` |
 
@@ -85,6 +87,7 @@ served concurrently, one thread per connection.
 | `daemon.shutdown` | — | stops the daemon after replying |
 | `iscsi.status` | — | portal, targets, LUNs, sessions |
 | `smb.status` | — | listener, shares, sessions |
+| `nbd.status` | — | listeners, exports, connections, traffic |
 | `zpool.<subcommand>` | `argv` (the arguments after the subcommand) | subcommand result |
 | `zfs.<subcommand>` | `argv` | subcommand result |
 | `zdb` (planned) | `argv` | read-only inspection output |
@@ -105,6 +108,7 @@ userzfs_cli [-s socket | -c config] [--json] <group> <command> [args...]
 | `zdb` | (planned) read-only pool inspection |
 | `daemon` | `ping`, `version`, `status`, `log-level [LEVEL]`, `shutdown` |
 | `iscsi` | `status` (runtime target/LUN management comes with M5) |
+| `nbd` | `status` |
 | `smb` | `status` (share management comes with M8) |
 
 Socket lookup: `-s`, then `daemon.control_socket` from `-c config`, then

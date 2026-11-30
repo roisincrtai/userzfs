@@ -34,6 +34,7 @@ add_subdirectory(src/libuserzfs)
 add_subdirectory(src/common)
 add_subdirectory(src/iscsi-target)
 add_subdirectory(src/smbfs)
+add_subdirectory(src/nbd-server)
 add_subdirectory(src/userzfsd)
 add_subdirectory(src/cli)
 

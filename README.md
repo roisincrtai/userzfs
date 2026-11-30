@@ -2,11 +2,11 @@
 
 A complete ZFS implementation in user space, written in C++. It uses the
 standard ZFS on-disk format of FreeBSD and Linux, with files or raw disks as
-devices. `userzfsd` serves ZFS volumes over iSCSI and ZFS filesystems over
-SMB. `userzfs_cli` administers it with `zpool`/`zfs` command syntax.
+devices. `userzfsd` serves ZFS volumes over iSCSI and NBD (so VMs can run on
+them) and ZFS filesystems over SMB. `userzfs_cli` administers it with `zpool`/`zfs` command syntax.
 
-The project is under construction: the daemon, CLI, configuration and iSCSI
-target (RAM and file LUNs) work today, while the pool engine and the SMB
+The project is under construction: the daemon, CLI, configuration, the codec
+layer, the iSCSI target and the NBD server (RAM and file backends) work today, while the pool engine and the SMB
 server are being written. See `doc/plan.md`.
 
 ## Layout
@@ -18,6 +18,7 @@ server are being written. See `doc/plan.md`.
 | `src/cli/` | `userzfs_cli` |
 | `src/smbfs/` | SMB1/2/3 server |
 | `src/iscsi-target/` | iSCSI target |
+| `src/nbd-server/` | NBD server |
 | `src/common/` | YAML, JSON and control protocol shared by daemon and CLI |
 | `share/etc/userzfs.yaml` | sample configuration |
 | `src/tests/` | unit and product-level test suites |

@@ -9,8 +9,10 @@
   syntax)        │      ▼                                                            │
                  │ command layer ──► libuserzfs.so (ZFS engine, C ABI)               │
                  │                       ▲                ▲                          │
- iSCSI initiators│ iscsi-target ─────────┘ volumes        │ filesystem API           │
+ iSCSI initiators│ iscsi-target ─────────┤ volumes        │ filesystem API           │
  ───────────────►│   (LUN backends: volume, file, ram)    │                          │
+ NBD clients / VMs│ nbd-server ──────────┘                │                          │
+ ───────────────►│   (export backends: volume, file, ram) │                          │
  SMB clients     │ smbfs ─────────────────────────────────┘                          │
  ───────────────►│   (SMB1/2/3 server)                                               │
                  └───────────────────────────────────────────────────────────────────┘
@@ -85,10 +87,13 @@ userzfs/
     cli/                     # userzfs_cli
     common/                  # YAML subset reader, JSON, control protocol (daemon + CLI)
     iscsi-target/            # iSCSI target (copy of the Cetus target core + service adapter)
+    nbd-server/              # NBD server (exports for VMs)
+    ui/                      # UserZFS macOS app (pure Swift, SwiftPM)
     smbfs/                   # SMB1/2/3 server
     tests/
       unit/                  # C++ unit tests (CTest "unit")
       product/               # end-to-end tests through userzfsd + userzfs_cli (CTest "product")
+      tools/                 # test clients (nbd_probe)
 ```
 
 ## Zero-copy data path

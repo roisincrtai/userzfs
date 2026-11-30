@@ -40,6 +40,7 @@ void usage(FILE* out) {
         "  zfs <subcommand> [args]     dataset administration (zfs syntax)\n"
         "  daemon ping|version|status|log-level [LEVEL]|shutdown\n"
         "  iscsi status\n"
+        "  nbd status\n"
         "  smb status\n"
         "\n"
         "options:\n"
@@ -113,7 +114,7 @@ void printStatus(const Value& r) {
     for (const Value& p : pools)
         std::printf("  %-12s %s\n", p.get("name").asString().c_str(), p.get("state").asString().c_str());
     const Value& svc = r.get("services");
-    for (const char* name : {"iscsi", "smb"}) {
+    for (const char* name : {"iscsi", "nbd", "smb"}) {
         const Value& s = svc.get(name);
         std::string state = !s.get("enabled").asBool() ? "disabled"
                           : s.get("running").asBool()  ? "running"
@@ -165,6 +166,25 @@ void printSmb(const Value& r) {
     for (const Value& s : r.get("shares").items())
         std::printf("  share %-12s dataset %-20s %s\n", s.get("name").asString().c_str(),
                     s.get("dataset").asString().c_str(), s.get("readonly").asBool() ? "read-only" : "read-write");
+}
+
+void printNbd(const Value& r) {
+    std::string state = !r.get("enabled").asBool() ? "disabled"
+                      : r.get("running").asBool()  ? "running"
+                                                   : "not running";
+    std::printf("nbd %s:%lld%s  %s, %lld connection(s)\n", r.get("address").asString().c_str(),
+                static_cast<long long>(r.get("port").asInt()),
+                r.get("unix_socket").asString().empty() ? "" : (" + " + r.get("unix_socket").asString()).c_str(),
+                state.c_str(), static_cast<long long>(r.get("connections").asInt()));
+    if (r.has("error")) std::printf("error: %s\n", r.get("error").asString().c_str());
+    std::printf("  %-16s %-7s %-9s %-6s %-3s %-8s %s\n", "EXPORT", "BACKEND", "SIZE", "BLOCK", "RO", "STATE", "SOURCE");
+    for (const Value& e : r.get("exports").items()) {
+        std::printf("  %-16s %-7s %-9s %-6lld %-3s %-8s %s%s\n", e.get("name").asString().c_str(),
+                    e.get("backend").asString().c_str(), humanSize(e.get("size").asInt()).c_str(),
+                    static_cast<long long>(e.get("block_size").asInt()), e.get("readonly").asBool() ? "yes" : "no",
+                    e.get("online").asBool() ? "online" : "offline", e.get("source").asString().c_str(),
+                    e.has("error") ? ("  [" + e.get("error").asString() + "]").c_str() : "");
+    }
 }
 
 void printGeneric(const Value& r) {
@@ -225,7 +245,7 @@ int main(int argc, char** argv) {
         if (sub == "log-level" && args.size() > 2) a.set("level", args[2]);
         request = control::makeRequest("daemon." + (sub == "log-level" ? std::string("log_level") : sub), a);
         kind = "daemon." + sub;
-    } else if ((group == "iscsi" || group == "smb") && sub == "status") {
+    } else if ((group == "iscsi" || group == "smb" || group == "nbd") && sub == "status") {
         request = control::makeRequest(group + ".status");
         kind = group + ".status";
     } else {
@@ -267,6 +287,7 @@ int main(int argc, char** argv) {
     else if (kind == "daemon.log-level") std::printf("log level %s\n", r.get("level").asString().c_str());
     else if (kind == "iscsi.status") printIscsi(r);
     else if (kind == "smb.status") printSmb(r);
+    else if (kind == "nbd.status") printNbd(r);
     else if (kind == "zpool.list" || kind == "zpool.status" || kind == "zpool.iostat") {
         if (r.get("pools").items().empty()) std::printf("no pools available\n");
     } else if (kind == "zfs.list") {

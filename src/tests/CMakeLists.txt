@@ -19,14 +19,20 @@ target_include_directories(userzfs_unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/iscsi-target/common)
 target_compile_definitions(userzfs_unit_tests PRIVATE USERZFS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(userzfs_unit_tests PRIVATE
-    userzfs userzfs_engine userzfs_common userzfs_iscsi_target userzfs_smbfs Threads::Threads)
+    userzfs userzfs_engine userzfs_common userzfs_iscsi_target userzfs_nbd userzfs_smbfs Threads::Threads)
 
 set_target_properties(userzfs_unit_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 
 add_test(NAME unit COMMAND userzfs_unit_tests)
 
+# NBD client used by the product suite.
+add_executable(nbd_probe tools/nbd_probe.cpp)
+target_include_directories(nbd_probe PRIVATE ${PROJECT_SOURCE_DIR}/src/nbd-server/include)
+set_target_properties(nbd_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+
 find_program(BASH_EXECUTABLE bash REQUIRED)
 add_test(NAME product
          COMMAND ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/product/run.sh
                  $<TARGET_FILE:userzfsd> $<TARGET_FILE:userzfs_cli>)
-set_tests_properties(product PROPERTIES TIMEOUT 300)
+set_tests_properties(product PROPERTIES TIMEOUT 300
+    ENVIRONMENT "NBD_PROBE=$<TARGET_FILE:nbd_probe>")
