@@ -19,6 +19,7 @@ server are being written. See `doc/plan.md`.
 | `src/smbfs/` | SMB1/2/3 server |
 | `src/iscsi-target/` | iSCSI target |
 | `src/nbd-server/` | NBD server |
+| `src/ui/` | UserZFS macOS app (pure Swift) |
 | `src/common/` | YAML, JSON and control protocol shared by daemon and CLI |
 | `share/etc/userzfs.yaml` | sample configuration |
 | `src/tests/` | unit and product-level test suites |
@@ -26,7 +27,8 @@ server are being written. See `doc/plan.md`.
 
 ## Build
 
-Requires CMake ≥ 3.20 and a C++20 compiler (Apple clang, clang, GCC).
+Requires CMake ≥ 3.20 and a C++20 compiler (Apple clang, clang, GCC); the
+UserZFS app additionally needs Swift 5.10+ (macOS only).
 
 ```sh
 cmake -S . -B build
@@ -44,6 +46,7 @@ Build products form a ready-to-run tree in `build/userzfs/`:
 | `build/userzfs/bin/` | `userzfsd`, `userzfs_cli` |
 | `build/userzfs/lib/` | `libuserzfs` |
 | `build/userzfs/etc/` | `userzfs.yaml` (copied from `share/etc/`) |
+| `build/userzfs/UserZFS.app` | the UserZFS app (macOS) |
 
 Without `-c`, `userzfsd` and `userzfs_cli` use the installed default
 configuration, or `../etc/userzfs.yaml` next to the executable when that is

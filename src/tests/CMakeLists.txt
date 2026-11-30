@@ -35,4 +35,4 @@ add_test(NAME product
          COMMAND ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/product/run.sh
                  $<TARGET_FILE:userzfsd> $<TARGET_FILE:userzfs_cli>)
 set_tests_properties(product PROPERTIES TIMEOUT 300
-    ENVIRONMENT "NBD_PROBE=$<TARGET_FILE:nbd_probe>")
+    ENVIRONMENT "NBD_PROBE=$<TARGET_FILE:nbd_probe>;UI_PROBE=${CMAKE_BINARY_DIR}/tests/userzfs-ui-probe")

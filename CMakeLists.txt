@@ -23,12 +23,19 @@ set(USERZFS_DEFAULT_CONFIG "${CMAKE_INSTALL_PREFIX}/etc/userzfs/userzfs.yaml"
     CACHE STRING "Default path of userzfs.yaml")
 option(USERZFS_BUILD_TESTS "Build the test suites" ON)
 option(USERZFS_ENABLE_INSTALL "Generate install rules (off: build tree only)" OFF)
+if(APPLE)
+    option(USERZFS_BUILD_UI "Build the UserZFS macOS app (needs Swift)" ON)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_compile_options(-Wall -Wextra)
 endif()
 
 find_package(Threads REQUIRED)
+
+if(USERZFS_BUILD_TESTS)
+    enable_testing()
+endif()
 
 add_subdirectory(src/libuserzfs)
 add_subdirectory(src/common)
@@ -37,12 +44,14 @@ add_subdirectory(src/smbfs)
 add_subdirectory(src/nbd-server)
 add_subdirectory(src/userzfsd)
 add_subdirectory(src/cli)
+if(APPLE AND USERZFS_BUILD_UI)
+    add_subdirectory(src/ui)
+endif()
 
 if(USERZFS_ENABLE_INSTALL)
     install(FILES share/etc/userzfs.yaml DESTINATION etc/userzfs)
 endif()
 
 if(USERZFS_BUILD_TESTS)
-    enable_testing()
     add_subdirectory(src/tests)
 endif()

@@ -31,6 +31,7 @@ The ZFS engine and the SMB server are clean-room implementations. See
 | [design/volumes.md](design/volumes.md) | Volumes and the iSCSI target |
 | [design/nbd.md](design/nbd.md) | nbd-server: NBD exports for VMs |
 | [design/smb.md](design/smb.md) | smbfs: the SMB1/2/3 server |
+| [design/ui.md](design/ui.md) | UserZFS macOS app |
 | [spec/README.md](spec/README.md) | On-disk format specification (facts only), index and status |
 
 ## Naming
@@ -43,4 +44,5 @@ The ZFS engine and the SMB server are clean-room implementations. See
 | C++ namespace | `userzfs` |
 | Daemon | `userzfsd` |
 | Admin client | `userzfs_cli` |
+| Admin app | `UserZFS.app` (`com.cetuslab.userzfs.ui`) |
 | Configuration | `userzfs.yaml` |

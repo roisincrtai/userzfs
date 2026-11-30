@@ -324,3 +324,9 @@ NBD-013	nbd	volume export read-write with zero-copy data path	M5	-
 NBD-014	nbd	multi-connection consistency (CAN_MULTI_CONN)	M5	-
 NBD-015	nbd	resize (NBD_CMD_RESIZE) of volume exports	M5	-
 NBD-016	nbd	boot a VM from an NBD export (QEMU, macOS Virtualization.framework)	M5	-
+UI-001	ui	UserZFSKit control client talks to userzfsd (status, services, console, errors)	M0	ui.sh
+UI-002	ui	UserZFS.app bundle built and signed (bundle id com.cetuslab.userzfs.ui)	M0	ui.sh
+UI-003	ui	pool management in the app (create, import, export, scrub, status)	M3	-
+UI-004	ui	dataset and volume management in the app (create, snapshot, clone, properties)	M6	-
+UI-005	ui	iSCSI, NBD and SMB configuration from the app	M5	-
+UI-006	ui	app UI automation tests (launch, navigate every pane)	M3	-

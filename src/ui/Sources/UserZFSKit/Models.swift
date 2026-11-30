@@ -1,0 +1,163 @@
+// Models.swift — results of userzfsd control commands (see doc/design/daemon.md).
+
+import Foundation
+
+public struct Ping: Decodable, Sendable { public let pong: Bool }
+
+public struct VersionInfo: Decodable, Sendable, Equatable {
+    public let userzfsd: String
+    public let libuserzfs: String
+    public let abi: Int
+    public let poolVersion: Int
+}
+
+public struct LogLevel: Decodable, Sendable { public let level: String }
+
+public struct DaemonStatus: Decodable, Sendable, Equatable {
+    public struct Pool: Decodable, Sendable, Equatable, Identifiable {
+        public let name: String
+        public let devices: Int
+        public let state: String
+        public var id: String { name }
+    }
+
+    public struct Service: Decodable, Sendable, Equatable {
+        public let enabled: Bool
+        public let running: Bool
+        public let portal: String?
+        public let error: String?
+
+        public var stateText: String {
+            if !enabled { return "disabled" }
+            if running { return portal.map { "running on \($0)" } ?? "running" }
+            return error.map { "not running: \($0)" } ?? "not running"
+        }
+    }
+
+    public struct Services: Decodable, Sendable, Equatable {
+        public let iscsi: Service
+        public let nbd: Service?
+        public let smb: Service
+    }
+
+    public let pid: Int
+    public let uptimeSeconds: Int
+    public let mode: String
+    public let config: String
+    public let controlSocket: String
+    public let logLevel: String
+    public let engine: String
+    public let pools: [Pool]
+    public let services: Services
+}
+
+public struct IscsiStatus: Decodable, Sendable, Equatable {
+    public struct Lun: Decodable, Sendable, Equatable, Identifiable {
+        public let lun: Int
+        public let backend: String
+        public let source: String
+        public let size: Int64
+        public let blockSize: Int
+        public let readonly: Bool
+        public let online: Bool
+        public let error: String?
+        public var id: Int { lun }
+    }
+
+    public struct Session: Decodable, Sendable, Equatable, Identifiable {
+        public let initiator: String
+        public let address: String
+        public let bytesRead: Int64
+        public let bytesWritten: Int64
+        public let connectedSeconds: Double
+        public var id: String { initiator + address }
+    }
+
+    public struct Target: Decodable, Sendable, Equatable, Identifiable {
+        public let iqn: String
+        public let alias: String
+        public let luns: [Lun]
+        public let sessions: [Session]
+        public var id: String { iqn }
+    }
+
+    public let enabled: Bool
+    public let running: Bool
+    public let address: String
+    public let port: Int
+    public let error: String?
+    public let targets: [Target]
+}
+
+public struct NbdStatus: Decodable, Sendable, Equatable {
+    public struct Export: Decodable, Sendable, Equatable, Identifiable {
+        public let name: String
+        public let backend: String
+        public let source: String
+        public let size: Int64
+        public let blockSize: Int
+        public let readonly: Bool
+        public let online: Bool
+        public let error: String?
+        public var id: String { name }
+    }
+
+    public let enabled: Bool
+    public let running: Bool
+    public let address: String
+    public let port: Int
+    public let unixSocket: String
+    public let error: String?
+    public let connections: Int
+    public let bytesRead: Int64
+    public let bytesWritten: Int64
+    public let exports: [Export]
+}
+
+public struct SmbStatus: Decodable, Sendable, Equatable {
+    public struct Share: Decodable, Sendable, Equatable, Identifiable {
+        public let name: String
+        public let dataset: String
+        public let readonly: Bool
+        public let online: Bool
+        public let error: String?
+        public var id: String { name }
+    }
+
+    public let enabled: Bool
+    public let running: Bool
+    public let address: String
+    public let port: Int
+    public let error: String?
+    public let shares: [Share]
+}
+
+/// Result of `zpool list`. Pool entries are reported once the engine imports pools.
+public struct ZpoolList: Decodable, Sendable, Equatable {
+    public let configuredNotImported: [String]
+}
+
+/// Result of `zfs list`.
+public struct ZfsList: Decodable, Sendable, Equatable {}
+
+public enum Format {
+    public static func bytes(_ value: Int64) -> String {
+        let units = ["B", "K", "M", "G", "T", "P"]
+        var v = Double(value)
+        var u = 0
+        while v >= 1024, u < units.count - 1 {
+            v /= 1024
+            u += 1
+        }
+        if u == 0 { return "\(value)B" }
+        return String(format: v < 10 ? "%.2f%@" : (v < 100 ? "%.1f%@" : "%.0f%@"), v, units[u])
+    }
+
+    public static func duration(_ seconds: Int) -> String {
+        let d = seconds / 86400, h = seconds % 86400 / 3600, m = seconds % 3600 / 60, s = seconds % 60
+        if d > 0 { return "\(d)d \(h)h" }
+        if h > 0 { return "\(h)h \(m)m" }
+        if m > 0 { return "\(m)m \(s)s" }
+        return "\(s)s"
+    }
+}
