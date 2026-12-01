@@ -6,6 +6,9 @@ and frees over iSCSI and NBD. Done when native ZFS (the gold reference)
 imports the pools userzfs writes, `zdb -bcc` finds every block and no leaked
 space, scrub is clean, and volume contents match.
 
+Status: version 1 is implemented (`dsl/writable_pool`, C API, userzfsd) and
+passes the native checks in `doc/testing.md`.
+
 ## Version 1 choices
 
 - **No optional features.** Pools are created at version 5000 with every

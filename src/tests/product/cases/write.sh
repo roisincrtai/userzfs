@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# covers: ZPOO-009 ZPOO-011 ZPOO-013 ZPOO-017 ZPOO-026 ZFS-004
+#
+# write.sh — the write path through userzfsd (milestone M3): zpool create
+# (stripe, mirror, raidz), zfs create -V, export and read-write re-import,
+# a volume written over NBD and read back after a restart, a read-only
+# re-import that sees the same data.  WRITTEN_OUT=dir keeps the pool images
+# for the native-ZFS check (tests/golden/check-written.sh).
+
+source "$(dirname "$0")/../lib.sh"
+trap case_cleanup EXIT
+
+DEV="$WORK/dev"
+mkdir -p "$DEV" "$WORK/run" "$WORK/state"
+SOCK="$WORK/run/u.sock"
+c() { "$CLI" -s "$SOCK" "$@"; }
+
+start_daemon() {   # start_daemon <yaml>
+    "$DAEMON" -c "$1" > "$WORK/daemon.log" 2>&1 &
+    DAEMON_PID=$!
+    track_pid "$DAEMON_PID"
+    wait_for 15 "$CLI" -s "$SOCK" daemon ping || bad "daemon started" "$(tail -20 "$WORK/daemon.log")"
+}
+stop_daemon() {
+    expect "daemon shutdown" 0 c daemon shutdown
+    wait_for 15 bash -c "! kill -0 $DAEMON_PID 2>/dev/null" && ok "daemon stopped" || bad "daemon stopped"
+}
+base_yaml() { echo "daemon: {control_socket: $SOCK, pid_file: $WORK/run/u.pid, state_dir: $WORK/state}"; }
+
+# --- 1. Create pools and volumes -------------------------------------------
+base_yaml > "$WORK/empty.yaml"
+start_daemon "$WORK/empty.yaml"
+for p in ws wm wr; do mkdir -p "$DEV/$p"; done
+for i in 0 1; do c mkfile 128M "$DEV/ws/d$i.img" > /dev/null; c mkfile 128M "$DEV/wm/d$i.img" > /dev/null; done
+for i in 0 1 2 3; do c mkfile 128M "$DEV/wr/d$i.img" > /dev/null; done
+
+expect "zpool create (stripe of two files)" 0 c zpool create ws "$DEV/ws/d0.img" "$DEV/ws/d1.img"
+expect "zpool create mirror" 0 c zpool create wm mirror "$DEV/wm/d0.img" "$DEV/wm/d1.img"
+expect "zpool create raidz2" 0 c zpool create -o ashift=12 wr raidz2 "$DEV/wr/d0.img" "$DEV/wr/d1.img" "$DEV/wr/d2.img" "$DEV/wr/d3.img"
+expect "zpool create on used devices is refused" 1 c zpool create again "$DEV/ws/d0.img"
+expect "zpool create with an unsupported vdev class" 1 c zpool create lp "$DEV/ws/d1.img" log "$DEV/wm/d0.img"
+expect "zpool list" 0 c zpool list -H -o name,health,readonly
+contains "ws listed" "ws"
+contains "pools ONLINE" "ONLINE"
+contains "pools are writable" "off"
+expect "zpool status wr" 0 c zpool status wr
+contains "raidz2 vdev in status" "raidz2-0"
+
+expect "zfs create -V" 0 c zfs create -V 32M ws/vol
+expect "zfs create -V -b 8K" 0 c zfs create -V 16M -b 8K wm/vol
+expect "zfs create -V -o volblocksize=128K" 0 c zfs create -V 32M -o volblocksize=128K wr/vol
+expect "zfs create -V with a size that is not a multiple of the block" 1 c zfs create -V 1000 ws/odd
+expect "zfs create -V of an existing name" 1 c zfs create -V 32M ws/vol
+expect "zfs create of a filesystem (not yet)" 1 c zfs create ws/fs
+expect "zfs list volumes" 0 c zfs list -H -p -o name,type,volsize,volblocksize -t volume
+contains "ws/vol 32 MiB" $'ws/vol\tvolume\t33554432\t16384'
+contains "wm/vol 8K blocks" $'wm/vol\tvolume\t16777216\t8192'
+contains "wr/vol 128K blocks" $'wr/vol\tvolume\t33554432\t131072'
+expect "zpool sync" 0 c zpool sync
+expect "zpool export" 0 c zpool export ws wm wr
+expect "nothing imported after export" 0 c zpool list -H -o name
+if [[ "$OUT" != *ws* ]]; then ok "exported pools gone"; else bad "exported pools gone" "$OUT"; fi
+expect "zpool import -d (read-write by default)" 0 c zpool import -d "$DEV/ws" ws
+contains "imported read-write" "imported ws"
+if [[ "$OUT" != *read-only* ]]; then ok "import is read-write"; else bad "import is read-write" "$OUT"; fi
+expect "zpool import -o readonly=on" 0 c zpool import -d "$DEV/wm" -o readonly=on wm
+contains "read-only import" "read-only"
+expect "zfs create on a read-only pool is refused" 1 c zfs create -V 8M wm/x
+stop_daemon
+
+# --- 2. Read-write import from the configuration, volume over NBD -------------
+PORT=$((20000 + RANDOM % 20000))
+ISCSI_PORT=$((20000 + RANDOM % 20000))
+{
+    base_yaml
+    echo "pools:"
+    echo "  - {name: ws, devices: [$DEV/ws]}"
+    echo "  - {name: wr, devices: [$DEV/wr]}"
+    echo "nbd:"
+    echo "  enabled: true"
+    echo "  listen: {address: 127.0.0.1, port: $PORT}"
+    echo "  exports:"
+    echo "    - {name: ws-vol, backend: volume, volume: ws/vol}"
+    echo "    - {name: wr-vol, backend: volume, volume: wr/vol}"
+    echo "iscsi:"
+    echo "  enabled: true"
+    echo "  portal: {address: 127.0.0.1, port: $ISCSI_PORT}"
+    echo "  targets:"
+    echo "    - iqn: iqn.2026-12.com.cetuslab.userzfs:write"
+    echo "      luns:"
+    echo "        - {lun: 0, backend: volume, volume: wr/vol}"
+} > "$WORK/rw.yaml"
+start_daemon "$WORK/rw.yaml"
+expect "iscsi status (json)" 0 c --json iscsi status
+if [[ "$OUT" == *'"readonly": false'* ]]; then ok "volume LUN is writable"; else bad "volume LUN is writable" "$OUT"; fi
+
+if command -v qemu-img > /dev/null; then
+    head -c $((32 << 20)) /dev/urandom > "$WORK/vol.src"
+    if qemu-img convert -n -f raw -O raw "$WORK/vol.src" "nbd://127.0.0.1:$PORT/ws-vol" 2> "$WORK/qemu.err"; then
+        ok "whole volume written over NBD"
+    else
+        bad "whole volume written over NBD" "$(cat "$WORK/qemu.err")"
+    fi
+    want=$(shasum -a 256 < "$WORK/vol.src" | cut -d' ' -f1)
+    /bin/rm -f "$WORK/vol.back"
+    qemu-img convert -f raw -O raw "nbd://127.0.0.1:$PORT/ws-vol" "$WORK/vol.back" 2>/dev/null
+    got=$(shasum -a 256 < "$WORK/vol.back" | cut -d' ' -f1)
+    [[ "$got" == "$want" ]] && ok "NBD read-back matches before restart" || bad "NBD read-back matches before restart" "got $got want $want"
+    if command -v qemu-io > /dev/null; then
+        out=$(qemu-io -f raw -c "write -P 0x5a 1M 3M" -c "write -z 8M 1M" -c "flush" "nbd://127.0.0.1:$PORT/wr-vol" 2>&1)
+        [[ "$out" == *"wrote"* && "$out" != *"failed"* ]] && ok "qemu-io writes and flush on wr/vol" || bad "qemu-io writes on wr/vol" "$out"
+    fi
+    python3 - "$WORK/vol.wr" <<'EOF'
+import sys
+b = bytearray(32 << 20)
+b[1 << 20:4 << 20] = b'\x5a' * (3 << 20)
+open(sys.argv[1], 'wb').write(b)
+EOF
+    wantwr=$(shasum -a 256 < "$WORK/vol.wr" | cut -d' ' -f1)
+fi
+expect "zfs list after writes" 0 c zfs list -H -p -o name,used,refer ws/vol
+used=$(echo "$OUT" | cut -f2)
+if [[ "$used" =~ ^[0-9]+$ && "$used" -ge $((32 << 20)) ]]; then ok "ws/vol accounts its blocks ($used bytes)"; else bad "ws/vol used" "$OUT"; fi
+stop_daemon
+
+# --- 3. Read-only re-import sees the data -----------------------------------
+{
+    base_yaml
+    echo "pools:"
+    echo "  - {name: ws, devices: [$DEV/ws], readonly: true}"
+    echo "  - {name: wr, devices: [$DEV/wr], readonly: true}"
+    echo "nbd:"
+    echo "  enabled: true"
+    echo "  listen: {address: 127.0.0.1, port: $PORT}"
+    echo "  exports:"
+    echo "    - {name: ws-vol, backend: volume, volume: ws/vol}"
+    echo "    - {name: wr-vol, backend: volume, volume: wr/vol}"
+} > "$WORK/ro.yaml"
+start_daemon "$WORK/ro.yaml"
+if command -v qemu-img > /dev/null; then
+    /bin/rm -f "$WORK/vol.back"
+    qemu-img convert -f raw -O raw "nbd://127.0.0.1:$PORT/ws-vol" "$WORK/vol.back" 2>/dev/null
+    got=$(shasum -a 256 < "$WORK/vol.back" | cut -d' ' -f1)
+    [[ "$got" == "$want" ]] && ok "ws/vol survives export and re-import" || bad "ws/vol survives export and re-import" "got $got want $want"
+    if [[ -n "${wantwr:-}" ]] && command -v qemu-io > /dev/null; then
+        /bin/rm -f "$WORK/vol.back"
+        qemu-img convert -f raw -O raw "nbd://127.0.0.1:$PORT/wr-vol" "$WORK/vol.back" 2>/dev/null
+        got=$(shasum -a 256 < "$WORK/vol.back" | cut -d' ' -f1)
+        [[ "$got" == "$wantwr" ]] && ok "wr/vol (raidz2, ashift 12) has the qemu-io pattern" || bad "wr/vol pattern" "got $got want $wantwr"
+    fi
+fi
+stop_daemon
+
+if [[ -n "${WRITTEN_OUT:-}" ]]; then
+    for p in ws wm wr; do
+        mkdir -p "$WRITTEN_OUT/$p"
+        /bin/cp -f "$DEV/$p"/*.img "$WRITTEN_OUT/$p/"
+    done
+    [[ -n "${want:-}" ]] && echo "$want  ws/vol" > "$WRITTEN_OUT/ws.sha"
+    [[ -n "${wantwr:-}" ]] && echo "$wantwr  wr/vol" > "$WRITTEN_OUT/wr.sha"
+fi
+
+case_finish

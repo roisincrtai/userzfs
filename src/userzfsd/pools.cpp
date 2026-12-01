@@ -39,6 +39,26 @@ std::vector<std::string> splitCommas(const std::string& s) {
     return out;
 }
 
+// zfs-style sizes: 1073741824, 512K, 1.5G, 10T.
+bool parseSize(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || v < 0) return false;
+    std::string unit(end);
+    for (auto& ch : unit) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+    if (!unit.empty() && unit.back() == 'B') unit.pop_back();
+    double mul = 1;
+    if (unit == "K") mul = 1024.0;
+    else if (unit == "M") mul = 1024.0 * 1024;
+    else if (unit == "G") mul = 1024.0 * 1024 * 1024;
+    else if (unit == "T") mul = 1024.0 * 1024 * 1024 * 1024;
+    else if (unit == "P") mul = 1024.0 * 1024 * 1024 * 1024 * 1024;
+    else if (!unit.empty()) return false;
+    out = static_cast<uint64_t>(v * mul);
+    return true;
+}
+
 std::string ratio(uint64_t compressed, uint64_t uncompressed) {
     // S18 §3.2: 100 when nothing is compressed, else floor(u * 100 / c); shown as "1.23x".
     uint64_t r = compressed == 0 ? 100 : uncompressed * 100 / compressed;
@@ -49,12 +69,42 @@ std::string ratio(uint64_t compressed, uint64_t uncompressed) {
 
 } // namespace
 
-PoolManager::~PoolManager() { exportAll(); }
+PoolManager::PoolManager(const Config& config) : m_config(config) {
+    m_syncThread = std::thread([this] { syncLoop(); });
+}
+
+PoolManager::~PoolManager() {
+    {
+        std::lock_guard<std::mutex> l(m_syncMutex);
+        m_stopSync = true;
+    }
+    m_syncCv.notify_all();
+    if (m_syncThread.joinable()) m_syncThread.join();
+    exportAll();
+}
+
+void PoolManager::syncLoop() {
+    std::unique_lock<std::mutex> l(m_syncMutex);
+    while (!m_stopSync) {
+        m_syncCv.wait_for(l, std::chrono::seconds(5));
+        if (m_stopSync) break;
+        l.unlock();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& [name, p] : m_pools)
+                if (m_writable[name] && uzfs_pool_sync(p) != UZFS_OK)
+                    logWarn("pool", name + ": sync failed: " + uzfs_last_error());
+        }
+        l.lock();
+    }
+}
 
 void PoolManager::exportAll() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& [name, p] : m_pools) uzfs_pool_export(p);
+    for (auto& [name, p] : m_pools)
+        if (uzfs_pool_export(p) != UZFS_OK) logWarn("pool", name + ": export failed: " + uzfs_last_error());
     m_pools.clear();
+    m_writable.clear();
 }
 
 std::vector<std::string> PoolManager::imported() const {
@@ -102,14 +152,21 @@ void PoolManager::importConfigured() {
         std::vector<const char*> c;
         for (const auto& s : specs) c.push_back(s.c_str());
         uzfs_pool_t* pool = nullptr;
-        int rc = uzfs_pool_import_paths(p.name.c_str(), c.data(), c.size(), 1, &pool);
+        bool writable = !p.readOnly;
+        int rc = uzfs_pool_import_paths(p.name.c_str(), c.data(), c.size(), writable ? 0 : 1, &pool);
+        if (rc != UZFS_OK && writable && (rc == UZFS_EFEATURE || rc == UZFS_ENOTSUP)) {
+            logWarn("pool", p.name + ": cannot import read-write (" + uzfs_last_error() + "); importing read-only");
+            writable = false;
+            rc = uzfs_pool_import_paths(p.name.c_str(), c.data(), c.size(), 1, &pool);
+        }
         if (rc != UZFS_OK) {
             logWarn("pool", p.name + ": not imported: " + uzfs_last_error());
             continue;
         }
-        if (!p.readOnly) logInfo("pool", p.name + ": imported read-only (writing is not implemented yet)");
+        logInfo("pool", p.name + (writable ? ": imported read-write" : ": imported read-only"));
         std::lock_guard<std::mutex> lock(m_mutex);
         m_pools[p.name] = pool;
+        m_writable[p.name] = writable;
     }
 }
 
@@ -124,12 +181,19 @@ bool PoolManager::openVolume(const std::string& name, bool readOnly, VolumeIo& o
     uzfs_volume_t* vol = nullptr;
     uint64_t size = 0;
     uint32_t blockSize = 0;
-    int rc = uzfs_volume_open(it->second, name.c_str(), &vol, &size, &blockSize);
+    bool writable = !readOnly && m_writable[pool] && name.find('@') == std::string::npos;
+    int rc = writable ? uzfs_volume_open_rw(it->second, name.c_str(), &vol, &size, &blockSize)
+                      : uzfs_volume_open(it->second, name.c_str(), &vol, &size, &blockSize);
+    if (rc != UZFS_OK && writable) {
+        logWarn("pool", name + ": cannot serve writable (" + uzfs_last_error() + "); serving read-only");
+        writable = false;
+        rc = uzfs_volume_open(it->second, name.c_str(), &vol, &size, &blockSize);
+    }
     if (rc != UZFS_OK) {
         error = uzfs_last_error();
         return false;
     }
-    if (!readOnly) logInfo("pool", name + ": served read-only (writing is not implemented yet)");
+    if (!readOnly && !writable) logInfo("pool", name + ": served read-only (pool imported read-only)");
     ++m_servedVolumes[pool];
     // The handle closes the volume when the service lets go of it.
     std::shared_ptr<uzfs_volume_t> handle(vol, [this, pool](uzfs_volume_t* v) {
@@ -139,12 +203,17 @@ bool PoolManager::openVolume(const std::string& name, bool readOnly, VolumeIo& o
     });
     out.size = size;
     out.blockSize = 512;
-    out.readOnly = true;
+    out.readOnly = !writable;
     out.read = [vol](uint64_t offset, void* buf, size_t len) { return uzfs_volume_read(vol, offset, buf, len) == UZFS_OK; };
-    out.write = nullptr;
-    out.flush = [] { return true; };
+    if (writable) {
+        out.write = [vol](uint64_t offset, const void* buf, size_t len) { return uzfs_volume_write(vol, offset, buf, len) == UZFS_OK; };
+        out.flush = [vol] { return uzfs_volume_flush(vol) == UZFS_OK; };
+    } else {
+        out.write = nullptr;
+        out.flush = [] { return true; };
+    }
     out.owner = handle;
-    logInfo("pool", name + ": volume opened for serving (" + std::to_string(size) + " bytes)");
+    logInfo("pool", name + ": volume opened for serving (" + std::to_string(size) + " bytes" + (writable ? ", writable)" : ", read-only)"));
     return true;
 }
 
@@ -174,14 +243,15 @@ Value PoolManager::datasets(const std::string& name) const {
 Value PoolManager::import(const std::vector<std::string>& argv) {
     std::vector<std::string> dirs, positional;
     bool all = false;
+    int readonlyOpt = -1;   // -1 not given, 0 off, 1 on
     for (size_t i = 0; i < argv.size(); ++i) {
         const std::string& a = argv[i];
         if ((a == "-d" || a == "-o" || a == "-R" || a == "-c" || a == "-O") && i + 1 < argv.size()) {
             if (a == "-d") dirs.push_back(argv[i + 1]);
             else if (a == "-o") {
                 const std::string& kv = argv[i + 1];
-                if (kv.rfind("readonly=", 0) == 0 && kv != "readonly=on")
-                    return control::makeError("only read-only imports are supported yet (-o readonly=on)", UZFS_EROFS);
+                if (kv == "readonly=on") readonlyOpt = 1;
+                else if (kv == "readonly=off") readonlyOpt = 0;
             }
             ++i;
         } else if (a == "-a") {
@@ -228,7 +298,14 @@ Value PoolManager::import(const std::vector<std::string>& argv) {
             if (m_pools.count(want)) return control::makeError("a pool named " + want + " is already imported", UZFS_EEXIST);
         }
         uzfs_pool_t* pool = nullptr;
-        rc = uzfs_pool_import_paths(want.c_str(), c.data(), c.size(), 1, &pool);
+        bool writable = readonlyOpt != 1;
+        rc = uzfs_pool_import_paths(want.c_str(), c.data(), c.size(), writable ? 0 : 1, &pool);
+        if (rc != UZFS_OK && writable && readonlyOpt == -1 && (rc == UZFS_EFEATURE || rc == UZFS_ENOTSUP)) {
+            // Like a pool with read-only-compatible features: fall back to read-only.
+            logWarn("pool", want + ": cannot import read-write (" + uzfs_last_error() + "); importing read-only");
+            writable = false;
+            rc = uzfs_pool_import_paths(want.c_str(), c.data(), c.size(), 1, &pool);
+        }
         if (rc != UZFS_OK) return libError(rc);
         char* infoText = nullptr;
         uzfs_pool_info(pool, &infoText);
@@ -239,12 +316,109 @@ Value PoolManager::import(const std::vector<std::string>& argv) {
             return control::makeError("a pool named " + name + " is already imported", UZFS_EEXIST);
         }
         m_pools[name] = pool;
-        done.push(name);
-        logInfo("pool", name + ": imported read-only");
+        m_writable[name] = writable;
+        Value e = Value::object();
+        e.set("name", name);
+        e.set("readonly", !writable);
+        done.push(e);
+        logInfo("pool", name + (writable ? ": imported read-write" : ": imported read-only"));
     }
     Value r = Value::object();
     r.set("imported", done);
-    r.set("readonly", true);
+    return control::makeOk(r);
+}
+
+// zpool create [-f] [-n] [-o prop=value]... [-O prop=value]... [-m mountpoint] [-d] pool vdev...
+Value PoolManager::create(const std::vector<std::string>& argv) {
+    bool force = false;
+    uint32_t ashift = 0;
+    std::vector<std::string> positional;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        const std::string& a = argv[i];
+        if ((a == "-o" || a == "-O" || a == "-m" || a == "-R" || a == "-t") && i + 1 < argv.size()) {
+            const std::string& v = argv[++i];
+            if (a == "-o" && v.rfind("ashift=", 0) == 0) {
+                ashift = uint32_t(std::atoi(v.c_str() + 7));
+                if (ashift && (ashift < 9 || ashift > 16)) return control::makeError("ashift must be 9 - 16", UZFS_EINVAL);
+            } else if (a == "-o" && v.rfind("feature@", 0) == 0 && v.size() > 8 && v.substr(v.size() - 8) != "disabled") {
+                return control::makeError("pool features are not supported yet; create with -d", UZFS_ENOTSUP);
+            } else if (a == "-o" && v.rfind("compatibility=", 0) == 0) {
+                // all features stay disabled, which every compatibility set allows
+            } else if (a == "-t") {
+                return control::makeError("zpool create: -t is not supported yet", UZFS_ENOTSUP);
+            }
+            // other -o/-O/-m values are accepted and not stored yet
+        } else if (a == "-f") {
+            force = true;
+        } else if (a == "-d") {
+            // all features disabled: the only kind of pool created so far
+        } else if (a == "-n") {
+            return control::makeError("zpool create: -n is not supported yet", UZFS_ENOTSUP);
+        } else if (!a.empty() && a[0] == '-') {
+            return control::makeError("zpool create: unsupported option " + a, UZFS_EINVAL);
+        } else {
+            positional.push_back(a);
+        }
+    }
+    if (positional.size() < 2) return control::makeError("usage: zpool create [-f] [-o ashift=N] pool vdev...", UZFS_EINVAL);
+    const std::string name = positional[0];
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_pools.count(name)) return control::makeError("pool " + name + " already exists", UZFS_EEXIST);
+    }
+    std::vector<const char*> c;
+    for (size_t i = 1; i < positional.size(); ++i) c.push_back(positional[i].c_str());
+    uzfs_pool_t* pool = nullptr;
+    int rc = uzfs_pool_create(name.c_str(), c.data(), c.size(), ashift, force ? 1 : 0, &pool);
+    if (rc != UZFS_OK) return libError(rc);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_pools[name] = pool;
+    m_writable[name] = true;
+    logInfo("pool", name + ": created");
+    Value r = Value::object();
+    r.set("created", name);
+    return control::makeOk(r);
+}
+
+// zfs create -V size [-b blocksize] [-s] [-o volblocksize=N] [-o prop=value]... pool/vol
+Value PoolManager::zfsCreate(const std::vector<std::string>& argv) {
+    uint64_t volsize = 0, block = 0;
+    bool volume = false;
+    std::vector<std::string> positional;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        const std::string& a = argv[i];
+        if ((a == "-V" || a == "-b" || a == "-o") && i + 1 < argv.size()) {
+            const std::string& v = argv[++i];
+            if (a == "-V") {
+                volume = true;
+                if (!parseSize(v, volsize)) return control::makeError("bad volume size '" + v + "'", UZFS_EINVAL);
+            } else if (a == "-b") {
+                if (!parseSize(v, block)) return control::makeError("bad block size '" + v + "'", UZFS_EINVAL);
+            } else if (v.rfind("volblocksize=", 0) == 0) {
+                if (!parseSize(v.substr(13), block)) return control::makeError("bad volblocksize '" + v + "'", UZFS_EINVAL);
+            }
+            // other properties are accepted and not stored yet
+        } else if (a == "-s" || a == "-p" || a == "-u") {
+            // sparse is how volumes are created so far (no refreservation)
+        } else if (!a.empty() && a[0] == '-') {
+            return control::makeError("zfs create: unsupported option " + a, UZFS_EINVAL);
+        } else {
+            positional.push_back(a);
+        }
+    }
+    if (positional.size() != 1) return control::makeError("usage: zfs create -V size [-b blocksize] pool/volume", UZFS_EINVAL);
+    if (!volume) return control::makeError("creating filesystems is not supported yet (zfs create -V for volumes)", UZFS_ENOTSUP);
+    const std::string& name = positional[0];
+    const std::string pool = name.substr(0, name.find('/'));
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_pools.find(pool);
+    if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+    if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
+    int rc = uzfs_volume_create(it->second, name.c_str(), volsize, uint32_t(block));
+    if (rc != UZFS_OK) return libError(rc);
+    logInfo("pool", name + ": volume created");
+    Value r = Value::object();
+    r.set("created", name);
     return control::makeOk(r);
 }
 
@@ -259,6 +433,18 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
     }
 
     if (sub == "import") return import(argv);
+    if (sub == "create") return create(argv);
+
+    if (sub == "sync") {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& [n, p] : m_pools) {
+            if (!names.empty() && std::find(names.begin(), names.end(), n) == names.end()) continue;
+            if (uzfs_pool_sync(p) != UZFS_OK) return libError(UZFS_EIO);
+        }
+        for (const auto& n : names)
+            if (!m_pools.count(n)) return control::makeError("no such pool: " + n, UZFS_ENOENT);
+        return control::makeOk();
+    }
 
     if (sub == "export") {
         if (names.empty()) return control::makeError("zpool export: pool name missing", UZFS_EINVAL);
@@ -268,8 +454,10 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
             if (it == m_pools.end()) return control::makeError("no such pool: " + n, UZFS_ENOENT);
             if (m_servedVolumes.count(n))
                 return control::makeError("pool " + n + " is busy: its volumes are served over iSCSI or NBD", UZFS_EBUSY);
-            uzfs_pool_export(it->second);
+            int rc = uzfs_pool_export(it->second);
             m_pools.erase(it);
+            m_writable.erase(n);
+            if (rc != UZFS_OK) return libError(rc);
             logInfo("pool", n + ": exported");
         }
         return control::makeOk();
@@ -292,7 +480,11 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
                 row.set("size", static_cast<long long>(size));
                 row.set("health", i.get("state"));
                 row.set("txg", i.get("txg"));
-                row.set("readonly", true);
+                row.set("readonly", i.get("readonly"));
+                if (i.has("space")) {
+                    row.set("allocated", i.get("space").get("allocated"));
+                    row.set("free", static_cast<long long>(i.get("space").get("size").asInt() - i.get("space").get("allocated").asInt()));
+                }
                 list.push(row);
             } else {
                 list.push(i);
@@ -315,6 +507,7 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
 // zfs list [-H] [-p] [-r|-d depth] [-t type[,type]] [-o props] [name...]
 // zfs get [-H] [-p] [-r] [-t type] all|prop[,prop] [name...]
 std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<std::string>& argv) {
+    if (sub == "create") return zfsCreate(argv);
     if (sub != "list" && sub != "get") return std::nullopt;
     std::set<std::string> types;
     std::vector<std::string> names;
@@ -349,6 +542,11 @@ std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<
     auto depthOf = [](const std::string& n) { return long(std::count(n.begin(), n.end(), '/')); };
     Value out = Value::array();
     for (const auto& pool : imported()) {
+        bool poolWritable;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            poolWritable = m_writable[pool];
+        }
         const Value list = datasets(pool);   // keep it alive for the loop
         for (const Value& d : list.items()) {
             const std::string& n = d.get("name").asString();
@@ -365,7 +563,7 @@ std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<
             Value row = d;
             row.set("compressratio", ratio(uint64_t(d.get("compressed").asInt()), uint64_t(d.get("uncompressed").asInt())));
             row.set("logicalreferenced", d.get("uncompressed"));
-            row.set("readonly", "on");
+            row.set("readonly", poolWritable && d.get("type").asString() != "snapshot" ? "off" : "on");
             out.push(row);
         }
     }

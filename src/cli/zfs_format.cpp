@@ -101,7 +101,7 @@ std::string datasetProperty(const Value& d, const std::string& prop, bool parsab
         return buf;
     }
     if (prop == "compressratio" || prop == "refcompressratio") return d.get("compressratio").asString();
-    if (prop == "readonly") return "on";
+    if (prop == "readonly") return d.has("readonly") ? d.get("readonly").asString() : "on";
     if (prop == "avail" || prop == "available" || prop == "mountpoint" || prop == "mounted") return "-";
     return "-";
 }
@@ -142,7 +142,7 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
             for (const Value& p : r.get("importable").items()) {
                 std::printf("   pool: %s\n     id: %s\n  state: %s\n", p.get("name").asString().c_str(),
                             p.get("guid").asString().c_str(), p.get("problems").items().empty() ? "ONLINE" : "DEGRADED");
-                std::printf(" action: The pool can be imported read-only using its name or numeric identifier.\n");
+                std::printf(" action: The pool can be imported using its name or numeric identifier.\n");
                 if (!p.get("problems").items().empty())
                     for (const Value& pr : p.get("problems").items()) std::printf("   note: %s\n", pr.asString().c_str());
                 std::printf(" config:\n\n");
@@ -151,11 +151,11 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
             }
         } else {
             for (const Value& n : r.get("imported").items())
-                std::printf("imported %s (read-only)\n", n.asString().c_str());
+                std::printf("imported %s%s\n", n.get("name").asString().c_str(), n.get("readonly").asBool() ? " (read-only)" : "");
         }
         return;
     }
-    if (sub == "export") return;
+    if (sub == "export" || sub == "create" || sub == "sync") return;
     if (sub == "list" || sub == "iostat") {
         if (r.get("pools").items().empty()) { std::printf("no pools available\n"); return; }
         std::string cols = optionValue(args, "-o");
@@ -173,8 +173,14 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
                 else if (prop == "size") row.push_back(parsable ? std::to_string(size) : niceNumber(size));
                 else if (prop == "health") row.push_back(p.get("health").asString());
                 else if (prop == "guid") row.push_back(p.get("guid").asString());
-                else if (prop == "readonly") row.push_back("on");
-                else row.push_back("-");
+                else if (prop == "readonly") row.push_back(p.get("readonly").isBool() && !p.get("readonly").asBool() ? "off" : "on");
+                else if (prop == "alloc" || prop == "allocated") {
+                    if (p.has("allocated")) row.push_back(parsable ? std::to_string(u64(p.get("allocated"))) : niceNumber(u64(p.get("allocated"))));
+                    else row.push_back("-");
+                } else if (prop == "free") {
+                    if (p.has("free")) row.push_back(parsable ? std::to_string(u64(p.get("free"))) : niceNumber(u64(p.get("free"))));
+                    else row.push_back("-");
+                } else row.push_back("-");
             }
             rows.push_back(row);
         }
@@ -215,7 +221,7 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
                 else if (prop == "health") v = p.get("state").asString();
                 else if (prop == "guid") v = p.get("guid").asString();
                 else if (prop == "version") v = u64(p.get("version")) == 5000 ? "-" : std::to_string(u64(p.get("version")));
-                else if (prop == "readonly") v = "on";
+                else if (prop == "readonly") v = p.get("readonly").isBool() && !p.get("readonly").asBool() ? "off" : "on";
                 else if (prop == "txg") v = std::to_string(u64(p.get("txg")));
                 else if (prop == "size") {
                     unsigned long long s = 0;
@@ -232,6 +238,7 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
 }
 
 void printZfs(const std::string& sub, const std::vector<std::string>& args, const Value& r) {
+    if (sub == "create") return;
     bool scripted = hasFlag(args, 'H'), parsable = hasFlag(args, 'p');
     const auto& list = r.get("datasets").items();
     if (sub == "list") {

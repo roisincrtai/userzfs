@@ -31,15 +31,15 @@ ZPOO-005	zpool	status (-v, -x, -P, -D, -t, -s, -e, -i, -g, -L)	M1	golden.sh
 ZPOO-006	zpool	get (all pool properties, -H, -p, -o)	M1	golden.sh
 ZPOO-007	zpool	history (-i, -l)	M1	-
 ZPOO-008	zpool	version	M1	-
-ZPOO-009	zpool	create: single-device pools (files, raw disks)	M3	-
+ZPOO-009	zpool	create: single-device pools (files, raw disks)	M3	write.sh
 ZPOO-010	zpool	create -o/-O properties, -m, -R, -t, -n	M3	-
-ZPOO-011	zpool	create mirror (2-way, 3-way)	M3	-
+ZPOO-011	zpool	create mirror (2-way, 3-way)	M3	write.sh
 ZPOO-012	zpool	destroy (-f)	M3	-
-ZPOO-013	zpool	export (-f) and re-import	M3	-
+ZPOO-013	zpool	export (-f) and re-import	M3	write.sh
 ZPOO-014	zpool	set (writable pool properties)	M3	-
 ZPOO-015	zpool	add (data vdevs, -n, -f)	M3	-
 ZPOO-016	zpool	attach/detach (mirror growth and shrink)	M3	-
-ZPOO-017	zpool	sync	M3	-
+ZPOO-017	zpool	sync	M3	write.sh
 ZPOO-018	zpool	iostat (-v, -l, -q, -r, -w, intervals)	M3	-
 ZPOO-019	zpool	events (-v, -f, -c)	M3	-
 ZPOO-020	zpool	labelclear	M3	-
@@ -48,7 +48,7 @@ ZPOO-022	zpool	wait	M3	-
 ZPOO-023	zpool	add log devices (single, mirror); remove log device	M4	-
 ZPOO-024	zpool	import -m (missing log device)	M4	-
 ZPOO-025	zpool	import -F / -X (rewind)	M4	-
-ZPOO-026	zpool	create raidz1, raidz2, raidz3	M9	-
+ZPOO-026	zpool	create raidz1, raidz2, raidz3	M9	write.sh
 ZPOO-027	zpool	replace (same device, new device)	M9	-
 ZPOO-028	zpool	online/offline (-t, -f), online -e (expand)	M9	-
 ZPOO-029	zpool	clear (errors, -F)	M9	-
@@ -75,7 +75,7 @@ ZPOO-049	zpool	create anyraid	M14	-
 ZFS-001	zfs	list (-r, -d, -t, -o, -s, -S, -H, -p)	M1	golden.sh
 ZFS-002	zfs	get (-r, -d, -H, -p, -o, -s, all properties)	M1	golden.sh
 ZFS-003	zfs	version	M1	-
-ZFS-004	zfs	create -V (thick), -s (sparse), -b volblocksize, -o properties, -p	M3	-
+ZFS-004	zfs	create -V (thick), -s (sparse), -b volblocksize, -o properties, -p	M3	write.sh
 ZFS-005	zfs	destroy (-f, -n, -v, -p)	M3	-
 ZFS-006	zfs	set/inherit (volume properties)	M3	-
 ZFS-007	zfs	snapshot (-r, -o, multiple names atomically)	M6	-

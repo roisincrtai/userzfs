@@ -3,8 +3,9 @@
 #
 #   check-written.sh DIR
 #
-# DIR holds one folder per pool (made by the mkpool tool): <pool>/d*.img and
-# <pool>.sha (SHA-256 of each volume as userzfs wrote it).  For each pool, on
+# DIR holds one folder per pool, named after the pool (made by the mkpool
+# tool or the write.sh product case): <pool>/*.img and <pool>.sha (SHA-256 of
+# each volume as userzfs wrote it).  For each pool, on
 # a scratch copy of the images: zdb block traversal with checksum
 # verification and leak check, import (no mounts), scrub, volume SHA-256,
 # export, and a second zdb pass after native ZFS wrote to the pool.
@@ -12,15 +13,19 @@
 set -uo pipefail
 DIR=${1:?usage: check-written.sh DIR}
 SCRATCH=$(mktemp -d /var/tmp/uzw.XXXXXX)
+CHECKED=()
 cleanup() {
-    for p in $(zpool list -H -o name 2>/dev/null | grep '^w-'); do zpool export -f "$p" 2>/dev/null; done
+    for p in "${CHECKED[@]}"; do zpool list "$p" > /dev/null 2>&1 && zpool export -f "$p" 2>/dev/null; done
     rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
 
 overall=0
-for d in "$DIR"/w-*/; do
+for d in "$DIR"/*/; do
     p=$(basename "$d")
+    [[ "$p" == native ]] && continue
+    if zpool list "$p" > /dev/null 2>&1; then echo "SKIP $p: a pool of that name is imported"; continue; fi
+    CHECKED+=("$p")
     log="$DIR/$p.log"
     img="$SCRATCH/$p"
     mkdir -p "$img"

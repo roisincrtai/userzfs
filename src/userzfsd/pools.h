@@ -1,5 +1,5 @@
 // pools.h — imported pools of userzfsd and the zpool/zfs commands that act
-// on them (milestone M1: read-only).
+// on them.
 #pragma once
 
 #include "config.h"
@@ -7,8 +7,11 @@
 #include "userzfs.h"
 #include "volume_io.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,7 +20,7 @@ namespace userzfs::daemon {
 
 class PoolManager {
 public:
-    explicit PoolManager(const Config& config) : m_config(config) {}
+    explicit PoolManager(const Config& config);
     ~PoolManager();
 
     // Imports the pools the configuration names (pools: import: true).
@@ -30,7 +33,7 @@ public:
     std::optional<json::Value> zfs(const std::string& sub, const std::vector<std::string>& argv);
 
     // Opens a volume for the iSCSI and NBD services (VolumeOpener).  Volumes
-    // are served read-only until the write path exists.
+    // of pools imported read-write are served writable unless readOnly.
     bool openVolume(const std::string& name, bool readOnly, VolumeIo& out, std::string& error);
 
     // Names of the imported pools (daemon.status).
@@ -45,11 +48,20 @@ private:
     std::vector<std::string> deviceSpecs(const std::vector<std::string>& dirs) const;
     json::Value import(const std::vector<std::string>& argv);
     json::Value datasets(const std::string& pool) const;   // array of dataset objects
+    json::Value create(const std::vector<std::string>& argv);
+    json::Value zfsCreate(const std::vector<std::string>& argv);
+    void syncLoop();
 
     const Config& m_config;
     mutable std::mutex m_mutex;
     std::map<std::string, uzfs_pool_t*> m_pools;
     std::map<std::string, int> m_servedVolumes;   // pool -> volumes open in services
+    std::map<std::string, bool> m_writable;       // pool -> imported read-write
+    // Periodic txg sync of writable pools (every 5 s).
+    std::thread m_syncThread;
+    std::mutex m_syncMutex;
+    std::condition_variable m_syncCv;
+    bool m_stopSync = false;
 };
 
 } // namespace userzfs::daemon

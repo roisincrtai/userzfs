@@ -114,6 +114,25 @@ every stream option.
 
 A test passes only if both sides agree and every checker is clean.
 
+**Pools written by libuserzfs (M3).** `src/tests/tools/mkpool` creates pools
+on file devices, makes volumes and writes them twice (the second time after
+a read-write re-import); the `write.sh` product case does the same through
+userzfsd (`zpool create`, `zfs create -V`, NBD writes) and keeps its images
+when `WRITTEN_OUT` is set. `src/tests/golden/check-written.sh` runs in the
+`zfs-ref` guest (stock OpenZFS 2.2.2) on each pool: `zdb -bcc` (every block
+read and verified, "No leaks"), import without mounts, scrub (nothing
+repaired, healthy), volume SHA-256 against what userzfs wrote, a native
+write into a volume, export, `zdb -bcc` again. `mkpool --reopen` then
+imports the natively written pools read-write with libuserzfs (processing
+the frees native ZFS left in `sync_bplist`), writes more, and the check runs
+a second time.
+
+| Pools | Layouts | Result |
+|---|---|---|
+| mkpool | stripe of 2, mirror, raidz1, raidz2, raidz3; volblocksize 4K–128K | pass |
+| natively modified, re-written by libuserzfs | the same five | pass |
+| `write.sh` through userzfsd | stripe, mirror, raidz2 at ashift 12; NBD-written data | pass |
+
 ## Crash consistency (`userzfs_stress`)
 
 - Runs against pools on `FaultDevice`s. The fault device tracks which

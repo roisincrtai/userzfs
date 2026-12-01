@@ -106,7 +106,7 @@ UZFS_API int uzfs_device_create_file(const char *path, uint64_t bytes);
 UZFS_API int uzfs_device_probe(const char *spec, uzfs_device_info_t *out);
 
 /*
- * Pools (milestone M1: read-only).  Results that describe pools and datasets
+ * Pools.  Results that describe pools and datasets
  * are JSON documents returned in *out_json; free them with uzfs_free().
  * GUIDs are 64-bit values and are given as decimal strings.
  */
@@ -119,12 +119,26 @@ typedef struct uzfs_volume uzfs_volume_t;
 UZFS_API int uzfs_pool_scan(const char *const *specs, size_t nspecs, char **out_json);
 
 /* Imports the pool `name` (a name, or a decimal GUID; NULL = the only pool on
- * the devices) found on `device_paths`.  Only read-only imports exist yet:
- * readonly = 0 fails with UZFS_EROFS. */
+ * the devices) found on `device_paths`.  readonly = 0 imports for writing
+ * (pools at version 5000 without enabled features). */
 UZFS_API int uzfs_pool_import_paths(const char *name, const char *const *device_paths,
                                     size_t ndevices, int readonly, uzfs_pool_t **out);
-/* Closes an imported pool (read-only: nothing is written). */
+/* Closes an imported pool.  A writable pool is synced and its labels are
+ * marked exported.  The handle is freed even when an error is returned. */
 UZFS_API int uzfs_pool_export(uzfs_pool_t *pool);
+
+/* zpool create: `vdevs` in zpool syntax (devices, "mirror a b", "raidz2 a b c
+ * d", ...; device specs are files, /dev paths or ram:NAME).  ashift 0 = from
+ * the devices.  force != 0 overwrites devices that belong to another pool.
+ * The pool is created at version 5000 with no features enabled and returned
+ * imported for writing. */
+UZFS_API int uzfs_pool_create(const char *name, const char *const *vdevs, size_t nvdevs,
+                              uint32_t ashift, int force, uzfs_pool_t **out);
+/* Writes and commits everything changed so far (one txg). */
+UZFS_API int uzfs_pool_sync(uzfs_pool_t *pool);
+/* zfs create -V: a volume `name` (pool/.../vol) of `volsize` bytes with
+ * `volblocksize`-byte blocks (power of two, 512 - 131072; 0 = 16384). */
+UZFS_API int uzfs_volume_create(uzfs_pool_t *pool, const char *name, uint64_t volsize, uint32_t volblocksize);
 
 /* The pool's status: {name, guid, state, txg, version, readonly, timestamp,
  * features:{name:refcount}, vdevs:{type, guid, path, state, error, children:[...]},
@@ -139,6 +153,13 @@ UZFS_API int uzfs_pool_datasets(uzfs_pool_t *pool, char **out_json);
 /* Opens a volume (or a volume snapshot) for reading. */
 UZFS_API int uzfs_volume_open(uzfs_pool_t *pool, const char *name, uzfs_volume_t **out,
                               uint64_t *size, uint32_t *block_size);
+/* Opens a volume of a writable pool for reading and writing. */
+UZFS_API int uzfs_volume_open_rw(uzfs_pool_t *pool, const char *name, uzfs_volume_t **out,
+                                 uint64_t *size, uint32_t *block_size);
+/* Writes `len` bytes at `offset` (within the volume size).  Data is durable
+ * after uzfs_volume_flush (or a pool sync). */
+UZFS_API int uzfs_volume_write(uzfs_volume_t *vol, uint64_t offset, const void *buf, size_t len);
+UZFS_API int uzfs_volume_flush(uzfs_volume_t *vol);
 /* Reads `len` bytes at `offset` (within the volume size). Thread-safe per volume. */
 UZFS_API int uzfs_volume_read(uzfs_volume_t *vol, uint64_t offset, void *buf, size_t len);
 UZFS_API void uzfs_volume_close(uzfs_volume_t *vol);

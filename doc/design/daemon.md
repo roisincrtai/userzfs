@@ -131,22 +131,28 @@ served concurrently, one thread per connection.
 `zpool.*` and `zfs.*` accept every subcommand name of the official tools.
 Those the engine cannot serve yet answer `ENOTSUP` with an explanation.
 
-Served today (milestone M1, read-only; `userzfsd/pools.cpp`):
+Served today (milestones M1–M3; `userzfsd/pools.cpp`):
 
 | Command | Options | Notes |
 |---|---|---|
-| `zpool import` | `-d dir`…, `-o readonly=on`, `-a`, `pool` or GUID | no name: lists importable pools; without `-d` it looks at the `scan` list and the configured pools' devices (never a sweep of `/dev`); `-o readonly=off` is refused |
-| `zpool export` | `pool`… | read-only: nothing is written |
-| `zpool list` | `-H`, `-p`, `-o` | SIZE and HEALTH; allocation columns show `-` until M3 |
+| `zpool create` | `-f`, `-d`, `-o ashift=N`, `pool` `vdev`… | devices, `mirror`, `raidz1`–`raidz3`; version 5000 with no features enabled (`-o feature@…=enabled` is refused); log, cache, spare, special and dedup vdevs are refused |
+| `zpool import` | `-d dir`…, `-o readonly=on\|off`, `-a`, `pool` or GUID | read-write by default; a pool the writer cannot handle (enabled features) is imported read-only unless `readonly=off` was asked. No name: lists importable pools; without `-d` it looks at the `scan` list and the configured pools' devices (never a sweep of `/dev`) |
+| `zpool export` | `pool`… | writable pools are synced and their labels marked exported; refused while volumes are served |
+| `zpool sync` | `pool`… | commits a txg now (writable pools also sync every 5 s) |
+| `zpool list` | `-H`, `-p`, `-o` | SIZE, ALLOC, FREE (writable pools), HEALTH, READONLY |
 | `zpool status` | `pool`… | vdev tree with health (ONLINE / DEGRADED / UNAVAIL from the open devices and the redundancy) |
 | `zpool get` | `prop,…\|all` | size, health, guid, version, readonly, txg |
 | `zfs list` | `-H`, `-p`, `-r`, `-d`, `-t`, `-o` | name, type, used, refer, volsize, volblocksize, origin, guid, creation, … |
 | `zfs get` | `prop,…\|all`, `-H`, `-p`, `-r` | the properties M1 can report; source `-` |
+| `zfs create -V` | `size`, `-b size`, `-o volblocksize=size`, `-s` | volumes (sparse: no refreservation yet); filesystems are refused until the ZPL exists |
 
-Pools named in `pools:` with `import: true` are imported read-only at
-startup. Results come from the library's pool API (`uzfs_pool_scan`,
-`uzfs_pool_import_paths`, `uzfs_pool_info`, `uzfs_pool_datasets`,
-`uzfs_volume_*`), which returns JSON with GUIDs as decimal strings.
+Pools named in `pools:` with `import: true` are imported at startup,
+read-write unless `readonly: true` (or the pool has enabled features).
+Volumes of writable pools are served writable over iSCSI and NBD unless the
+LUN or export says `readonly: true`; NBD FLUSH and SCSI SYNCHRONIZE CACHE
+commit a txg. Results come from the library's pool API (`uzfs_pool_scan`,
+`uzfs_pool_import_paths`, `uzfs_pool_create`, `uzfs_pool_sync`,
+`uzfs_pool_info`, `uzfs_pool_datasets`, `uzfs_volume_create`, `uzfs_volume_*`), which returns JSON with GUIDs as decimal strings.
 
 ## userzfs_cli
 

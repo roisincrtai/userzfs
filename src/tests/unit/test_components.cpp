@@ -213,8 +213,8 @@ TEST(library_abi_lifecycle) {
     CHECK_EQ(uzfs_pool_import_paths("tank", &dev, 1, 1, &pool), int(UZFS_ENOENT));
     CHECK(std::string(uzfs_last_error()).find("tank") != std::string::npos);
     CHECK_EQ(uzfs_pool_import_paths(nullptr, &dev, 1, 1, &pool), int(UZFS_ENOENT));
-    // Only read-only imports exist yet (M1).
-    CHECK_EQ(uzfs_pool_import_paths("tank", &dev, 1, 0, &pool), int(UZFS_EROFS));
+    // Read-write imports look for the pool the same way.
+    CHECK_EQ(uzfs_pool_import_paths("tank", &dev, 1, 0, &pool), int(UZFS_ENOENT));
     CHECK_EQ(uzfs_pool_version(), 5000ULL);
     CHECK_EQ(std::string(uzfs_strerror(UZFS_ECKSUM)), std::string("checksum mismatch"));
     uzfs_fini();

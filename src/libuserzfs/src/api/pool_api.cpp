@@ -1,8 +1,10 @@
-// pool_api.cpp — the pool part of the C ABI (read-only import, M1).
+// pool_api.cpp — the pool part of the C ABI: read-only and read-write
+// imports, pool and volume creation, volume I/O.
 
 #include "userzfs.h"
 
 #include "../dsl/pool_view.h"
+#include "../dsl/writable_pool.h"
 #include "../pool/pool_reader.h"
 
 #include <cstdlib>
@@ -18,13 +20,15 @@ using namespace userzfs;
 
 struct uzfs_pool {
     std::mutex mu;   // the engine's readers are not shared across threads
-    std::unique_ptr<dsl::PoolView> view;
+    std::unique_ptr<dsl::PoolView> view;        // read-only imports
+    std::unique_ptr<dsl::WritablePool> writer;  // writable pools (own locking)
 };
 
 struct uzfs_volume {
     uzfs_pool* pool = nullptr;
     std::mutex mu;
     std::unique_ptr<dsl::VolumeReader> reader;
+    std::unique_ptr<dsl::WritableVolume> rw;
 };
 
 namespace {
@@ -185,7 +189,6 @@ int uzfs_pool_import_paths(const char* name, const char* const* device_paths, si
     if (out) *out = nullptr;
     if (!uzfsInitialized()) return uzfsFail(UZFS_ESTATE, "library not initialised");
     if (!out) return uzfsFail(UZFS_EINVAL, "out missing");
-    if (!readonly) return uzfsFail(UZFS_EROFS, "only read-only imports are supported yet");
     auto pools = pool::findPools(pool::readLabels(specList(device_paths, ndevices)));
     const pool::PoolCandidate* chosen = nullptr;
     std::string want = name ? name : "";
@@ -195,6 +198,15 @@ int uzfs_pool_import_paths(const char* name, const char* const* device_paths, si
             chosen = &p;
         }
     if (!chosen) return uzfsFail(UZFS_ENOENT, want.empty() ? "no pool found on the devices" : "no pool '" + want + "' on the devices");
+    if (!readonly) {
+        auto w = dsl::WritablePool::open(*chosen);
+        if (!w) return uzfsFail(w.error().code, chosen->name + ": " + w.error().message);
+        auto* p = new uzfs_pool();
+        p->writer = std::move(*w);
+        uzfsLog(UZFS_LOG_INFO, "pool", "imported " + p->writer->name() + " read-write (txg " + std::to_string(p->writer->lastTxg()) + ")");
+        *out = p;
+        return UZFS_OK;
+    }
     auto reader = pool::PoolReader::open(*chosen);
     if (!reader) return uzfsFail(reader.error().code, chosen->name + ": " + reader.error().message);
     auto view = dsl::PoolView::open(std::move(*reader));
@@ -208,13 +220,95 @@ int uzfs_pool_import_paths(const char* name, const char* const* device_paths, si
 
 int uzfs_pool_export(uzfs_pool_t* pool) {
     if (!pool) return uzfsFail(UZFS_EINVAL, "pool handle missing");
+    if (pool->writer) {
+        std::string name = pool->writer->name();
+        auto r = pool->writer->exportPool();
+        delete pool;
+        if (!r) return uzfsFail(r.error().code, name + ": " + r.error().message);
+        uzfsLog(UZFS_LOG_INFO, "pool", "exported " + name);
+        return UZFS_OK;
+    }
     uzfsLog(UZFS_LOG_INFO, "pool", "exported " + pool->view->name());
     delete pool;   // read-only: nothing to write back
     return UZFS_OK;
 }
 
+int uzfs_pool_create(const char* name, const char* const* vdevs, size_t nvdevs, uint32_t ashift, int force,
+                     uzfs_pool_t** out) {
+    if (out) *out = nullptr;
+    if (!uzfsInitialized()) return uzfsFail(UZFS_ESTATE, "library not initialised");
+    if (!name || !out) return uzfsFail(UZFS_EINVAL, "name and out are required");
+    dsl::CreateOptions o;
+    o.name = name;
+    o.ashift = ashift;
+    o.force = force != 0;
+    auto args = specList(vdevs, nvdevs);
+    for (size_t i = 0; i < args.size();) {
+        const std::string& a = args[i];
+        std::string type = a == "raidz" ? "raidz1" : a;
+        if (type == "mirror" || type == "raidz1" || type == "raidz2" || type == "raidz3") {
+            pool::TopLevelSpec t{type, {}};
+            for (++i; i < args.size(); ++i) {
+                const std::string& d = args[i];
+                if (d == "mirror" || d == "raidz" || d == "raidz1" || d == "raidz2" || d == "raidz3") break;
+                if (d == "log" || d == "cache" || d == "spare" || d == "special" || d == "dedup")
+                    return uzfsFail(UZFS_ENOTSUP, "'" + d + "' vdevs are not supported yet");
+                t.devices.push_back(d);
+            }
+            if (t.devices.empty()) return uzfsFail(UZFS_EINVAL, a + " needs devices");
+            o.tops.push_back(std::move(t));
+        } else if (a == "log" || a == "cache" || a == "spare" || a == "special" || a == "dedup" || a.rfind("draid", 0) == 0) {
+            return uzfsFail(UZFS_ENOTSUP, "'" + a + "' vdevs are not supported yet");
+        } else {
+            o.tops.push_back({"disk", {a}});
+            ++i;
+        }
+    }
+    auto w = dsl::WritablePool::create(o);
+    if (!w) return uzfsFail(w.error().code, w.error().message);
+    auto* p = new uzfs_pool();
+    p->writer = std::move(*w);
+    uzfsLog(UZFS_LOG_INFO, "pool", "created " + p->writer->name());
+    *out = p;
+    return UZFS_OK;
+}
+
+int uzfs_pool_sync(uzfs_pool_t* pool) {
+    if (!pool) return uzfsFail(UZFS_EINVAL, "pool handle missing");
+    if (!pool->writer) return UZFS_OK;
+    auto r = pool->writer->sync();
+    if (!r) return uzfsFail(r.error().code, r.error().message);
+    return UZFS_OK;
+}
+
+int uzfs_volume_create(uzfs_pool_t* pool, const char* name, uint64_t volsize, uint32_t volblocksize) {
+    if (!pool || !name) return uzfsFail(UZFS_EINVAL, "pool and name are required");
+    if (!pool->writer) return uzfsFail(UZFS_EROFS, "pool is imported read-only");
+    auto r = pool->writer->createVolume(name, volsize, volblocksize ? volblocksize : 16384);
+    if (!r) return uzfsFail(r.error().code, r.error().message);
+    uzfsLog(UZFS_LOG_INFO, "pool", std::string("created volume ") + name);
+    return UZFS_OK;
+}
+
 int uzfs_pool_info(uzfs_pool_t* pool, char** out_json) {
     if (!pool) return uzfsFail(UZFS_EINVAL, "pool handle missing");
+    if (pool->writer) {
+        auto& w = *pool->writer;
+        auto st = w.spaceStats();
+        Json j;
+        j.beginObject();
+        j.field("name", w.name()).field("guid", std::to_string(w.guid())).field("txg", w.lastTxg()).field("version", uint64_t(5000));
+        j.field("state", health(w.root())).field("readonly", false);
+        j.key("features").beginObject().endObject();
+        j.key("vdevs");
+        writeVdev(j, w.root());
+        j.key("warnings").beginArray().endArray();
+        j.key("space").beginObject();
+        j.field("size", st.size).field("allocated", st.allocated).field("deferred", st.deferred);
+        j.endObject();
+        j.endObject();
+        return give(j, out_json);
+    }
     std::lock_guard<std::mutex> lock(pool->mu);
     auto& v = *pool->view;
     const auto& ub = v.reader().uberblock();
@@ -242,7 +336,7 @@ int uzfs_pool_info(uzfs_pool_t* pool, char** out_json) {
 int uzfs_pool_datasets(uzfs_pool_t* pool, char** out_json) {
     if (!pool) return uzfsFail(UZFS_EINVAL, "pool handle missing");
     std::lock_guard<std::mutex> lock(pool->mu);
-    auto list = pool->view->datasets();
+    auto list = pool->writer ? pool->writer->datasets() : pool->view->datasets();
     if (!list) return uzfsFail(list.error().code, list.error().message);
     Json j;
     j.beginObject().key("datasets").beginArray();
@@ -267,6 +361,17 @@ int uzfs_pool_datasets(uzfs_pool_t* pool, char** out_json) {
 int uzfs_volume_open(uzfs_pool_t* pool, const char* name, uzfs_volume_t** out, uint64_t* size, uint32_t* blockSize) {
     if (out) *out = nullptr;
     if (!pool || !name || !out) return uzfsFail(UZFS_EINVAL, "pool, name and out are required");
+    if (pool->writer) {
+        auto r = pool->writer->openVolume(name, true);
+        if (!r) return uzfsFail(r.error().code, r.error().message);
+        auto* v = new uzfs_volume();
+        v->pool = pool;
+        v->rw = std::move(*r);
+        if (size) *size = v->rw->size();
+        if (blockSize) *blockSize = v->rw->blockSize();
+        *out = v;
+        return UZFS_OK;
+    }
     std::lock_guard<std::mutex> lock(pool->mu);
     auto r = pool->view->openVolume(name);
     if (!r) return uzfsFail(r.error().code, r.error().message);
@@ -279,8 +384,44 @@ int uzfs_volume_open(uzfs_pool_t* pool, const char* name, uzfs_volume_t** out, u
     return UZFS_OK;
 }
 
+int uzfs_volume_open_rw(uzfs_pool_t* pool, const char* name, uzfs_volume_t** out, uint64_t* size, uint32_t* blockSize) {
+    if (out) *out = nullptr;
+    if (!pool || !name || !out) return uzfsFail(UZFS_EINVAL, "pool, name and out are required");
+    if (!pool->writer) return uzfsFail(UZFS_EROFS, "pool is imported read-only");
+    auto r = pool->writer->openVolume(name, false);
+    if (!r) return uzfsFail(r.error().code, r.error().message);
+    auto* v = new uzfs_volume();
+    v->pool = pool;
+    v->rw = std::move(*r);
+    if (size) *size = v->rw->size();
+    if (blockSize) *blockSize = v->rw->blockSize();
+    *out = v;
+    return UZFS_OK;
+}
+
+int uzfs_volume_write(uzfs_volume_t* vol, uint64_t offset, const void* buf, size_t len) {
+    if (!vol || (!buf && len)) return uzfsFail(UZFS_EINVAL, "volume and buffer are required");
+    if (!vol->rw || vol->rw->readOnly()) return uzfsFail(UZFS_EROFS, "volume is open read-only");
+    auto r = vol->rw->write(offset, std::span<const uint8_t>(static_cast<const uint8_t*>(buf), len));
+    if (!r) return uzfsFail(r.error().code, r.error().message);
+    return UZFS_OK;
+}
+
+int uzfs_volume_flush(uzfs_volume_t* vol) {
+    if (!vol) return uzfsFail(UZFS_EINVAL, "volume handle missing");
+    if (!vol->rw) return UZFS_OK;
+    auto r = vol->rw->flush();
+    if (!r) return uzfsFail(r.error().code, r.error().message);
+    return UZFS_OK;
+}
+
 int uzfs_volume_read(uzfs_volume_t* vol, uint64_t offset, void* buf, size_t len) {
     if (!vol || (!buf && len)) return uzfsFail(UZFS_EINVAL, "volume and buffer are required");
+    if (vol->rw) {
+        auto r = vol->rw->read(offset, std::span<uint8_t>(static_cast<uint8_t*>(buf), len));
+        if (!r) return uzfsFail(r.error().code, r.error().message);
+        return UZFS_OK;
+    }
     // The volume shares the pool's block reader; serialise on the pool.
     std::lock_guard<std::mutex> lock(vol->pool->mu);
     auto r = vol->reader->read(offset, std::span<uint8_t>(static_cast<uint8_t*>(buf), len));
