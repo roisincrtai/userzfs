@@ -49,7 +49,7 @@ Status values: **planned**, **draft**, **reviewed**.
 | S16 | [Txg and durability rules](S16-txg-durability.md) | txg numbering, deferred-free window, sync-to-convergence constraints visible on disk, write/flush ordering, bpobj (sync frees, deferred frees, empty bpobj) | M3 | draft |
 | S17 | Intent log | log header in dataset, log block header/trailer, chain links and sequence, claim txg, record types and layouts (volume records in M4; filesystem records — create, remove, link, rename, write, truncate, setattr, ACL, xattr, clone — in M7), end-of-chain rules | M4, M7 | planned |
 | S18 | [DSL directories and datasets](S18-dsl.md) | dsl_dir and dsl_dataset layouts, flags, child/snapshot ZAPs, origin/free/MOS directories created at pool creation, initial txg, extensible-dataset fields | M6 (read in M1) | draft |
-| S19 | Deadlists, livelists, destroy | deadlist structure and bucketing, merge rules on snapshot destroy, livelist layout, background destroy tree | M6 | planned |
+| S19 | [Deadlists, livelists, destroy](S19-deadlists.md) | deadlist structure and bucketing, merge rules on snapshot destroy, livelist layout, background destroy tree | M6 | draft |
 | S20 | Properties | property names, types, encodings, defaults, inheritance storage (local/received), user properties, bonus attribute layout needed for O1 | M6 | planned |
 | S21 | [raidz](S21-raidz.md) | column layout, parity equations (P, Q, R) over GF(2^8), skip sectors, allocation size rounding, reconstruction combinations | M9 (read in M1) | draft |
 | S22 | Scan and dirty-time logs | scan state object, error scrub state, dirty-time log storage, resilver deferral | M9 | planned |

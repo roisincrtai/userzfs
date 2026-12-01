@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 2 |
+| Revision | 3 |
 | Status | draft |
 | Needed by | M1 (reading); M6 (writing) |
 
@@ -34,6 +34,9 @@ extended and per-dataset features become active (§6.8), and how the records
 change when blocks are born and freed (§6.9, with the equations in S16
 §5.9). Snapshot and clone creation, rename, promotion, rollback and destroy
 remain for a later revision.
+
+Revision 3 corrects the deadlist contents written by pool creation and by
+dataset creation from `$ORIGIN@$ORIGIN` (§6.5, §6.6; rules in S19 §5.3).
 
 Not covered here:
 
@@ -569,8 +572,10 @@ plain filesystems and volumes, O = `$ORIGIN@$ORIGIN` in pools of version
 - if pool version ≥ 26: H's object number is added (hex key) to the clones
   ZAP of O's directory, which is created (type 52) if that field is 0;
 - H.deadlist = a new deadlist holding, for every key of the deadlist of O's
-  head dataset that is below O.creation txg, an empty entry (S19). For
-  O = `$ORIGIN@$ORIGIN` this deadlist has no entries.
+  head dataset that is below O.creation txg, an empty entry (S19 §5.2,
+  §5.3). For O = `$ORIGIN@$ORIGIN` (creation txg 1) the head of `$ORIGIN`
+  has the single key 0, so H's deadlist holds exactly one empty entry, with
+  key 0.
 
 **Order and contents.** The reference writer creates, in this order:
 
@@ -593,7 +598,8 @@ plain filesystems and volumes, O = `$ORIGIN@$ORIGIN` in pools of version
       uncompressed = D0's (0); unique 0; flags = D0's flags; root block
       pointer = D0's (hole); snapshot map 0; new fsid GUID and GUID.
    4. D0 is updated: deadlist = a new deadlist holding one empty entry with
-      key 1 (S19); previous snapshot = S0; previous snapshot txg = 1;
+      key 0 (D0's previous snapshot txg before the snapshot, S19 §5.5);
+      previous snapshot = S0; previous snapshot txg = 1;
       unique = 0. D0's snapshot map gets the entry `$ORIGIN` → S0.
 6. Pool version 5000: the feature objects (S03 §4).
 7. The **root dataset** R: a dataset (common form) in the root directory with
@@ -615,9 +621,10 @@ Notes:
 
 - The reference writer enables the requested features only after the DSL
   objects above exist. So at the end of txg 4 no DSL object is extended
-  (`$ORIGIN` has no `com.ixsystems:snapshots_changed` entry) and D0's key-1
-  deadlist entry has its own empty bpobj, not the shared empty bpobj
-  (S16 3.5). A writer that enables features first may produce the extended
+  (`$ORIGIN` has no `com.ixsystems:snapshots_changed` entry), and the key-0
+  deadlist entries of D0 and of the root dataset R each have their own empty
+  bpobj, not the shared empty bpobj (S16 3.5, S19 §5.3). S0's deadlist has
+  no entries. A writer that enables features first may produce the extended
   forms; readers accept both.
 - Filesystem properties given at pool creation for the root filesystem are
   stored in the root directory's properties ZAP by the property rules (S20);
@@ -648,6 +655,9 @@ only by receive).
 3. **Dataset** H (common form) in E, creation txg `t`, with origin
    `$ORIGIN@$ORIGIN` (§6.5 "Using an origin"; no origin below version 11).
    Flags: 0x4, plus 0x10000 for a filesystem created case-insensitive (S33).
+   Its deadlist holds one empty entry with key 0 (§6.5 "Using an origin");
+   when `empty_bpobj` is enabled that entry references the shared empty
+   bpobj (S16 3.5, S19 §5.3). Below version 11 the deadlist has no entries.
 4. **Delegations.** If create-time permissions are set on P or its ancestors
    (S20), E gets a delegation ZAP with them; otherwise E.delegations = 0.
 5. **Object set** of H, written in `t`:
@@ -814,7 +824,7 @@ To be filled from golden reference pools.
 | Q2 | `fsid GUID`: confirm that the stored value always fits in 56 bits on golden pools (writers generate it so; readers do not depend on it). | open |
 | Q3 | Write rules (space accounting deltas, snapshot and clone creation order, promote, destroy) are deferred to revision 2 for M6. | partly answered in revision 2 (pool creation, filesystem and volume creation, feature activation, block accounting: §6.5–§6.9, S16 §5.9); snapshot and clone creation, rename, promote, rollback, destroy still open (M6) |
 | Q4 | Delegated-permission "who" key format and permission names: to be specified in S20. | open (S20) |
-| Q5 | §6.5: confirm on a golden pool the full DSL contents after pool creation: the children count of `$ORIGIN@$ORIGIN` (2), its next-clones and the `$ORIGIN` clones ZAP holding the root dataset, the `$ORIGIN` head's single deadlist key 1, and an empty root-dataset deadlist. | open |
+| Q5 | §6.5: confirm on a golden pool the full DSL contents after pool creation: the children count of `$ORIGIN@$ORIGIN` (2), its next-clones and the `$ORIGIN` clones ZAP holding the root dataset, the `$ORIGIN` head's single deadlist key 0, and the root dataset's single key-0 deadlist entry (revision 3 corrected key 1 and the empty root-dataset deadlist stated in revision 2; S19 Q1). | open |
 | Q6 | §6.5 notes: whether pools created by current tools have any extended DSL object, or `userobj_accounting`/`project_quota` entries on the root dataset, right after creation depends on when the creating software enables features and when it runs the accounting upgrade. Record what golden pools show; readers accept every combination. | open |
 | Q7 | The root dataset never has flag bit 16 set by the reference writer, even for a case-insensitive root filesystem; snapshot lookups in it are then case-sensitive. Confirm on a golden pool created with `casesensitivity=insensitive`. | open |
 | Q8 | §6.6 step 7: properties given at creation are set in a later txg by the reference writer. A writer may set them in the creation txg; confirm that no reader depends on either. | open |
@@ -825,3 +835,4 @@ To be filled from golden reference pools.
 |---:|---|---|
 | 1 | — | initial draft (record layouts and reading rules) |
 | 2 | 2026-12-01 | scope note on write rules; new 6.5: pool creation; new 6.6: creating a filesystem or volume; new 6.7: volume object set at creation; new 6.8: extending DSL objects and activating per-dataset features; new 6.9: accounting when blocks are born and freed (equations in S16); write invariants added to 7; Q1 note, Q3 partly answered, Q5–Q8 added |
+| 3 | 2026-12-01 | §6.5: `$ORIGIN` head deadlist entry key is 0, not 1; a dataset created from `$ORIGIN@$ORIGIN` gets one empty entry with key 0, not an empty deadlist (S19 §5.3); notes on own vs shared empty bpobj; §6.6 step 3 states the new dataset's deadlist; Q5 updated |
