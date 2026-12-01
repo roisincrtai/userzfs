@@ -96,13 +96,11 @@ if [[ ! -x "${NBD_PROBE:-}" ]]; then
     case_finish
     exit
 fi
-python3 - "$WORK/vol.src" <<'EOF'
-import os, sys
-out = bytearray()
-while len(out) < 48 << 20:
-    out += os.urandom(4096) + bytes([len(out) // 65536 % 256]) * 12288   # compressible in part
-open(sys.argv[1], 'wb').write(out[:48 << 20])
-EOF
+# 48 MiB, part random and part compressible (perl ships with macOS; python
+# may not be installed on a clean system).
+perl -e 'open(R,"<","/dev/urandom"); binmode R; binmode STDOUT;
+         for (my $o = 0; $o < (48 << 20); $o += 16384) {
+             read(R, my $r, 4096); print $r, chr(int($o / 65536) % 256) x 12288 }' > "$WORK/vol.src"
 want=$(shasum -a 256 < "$WORK/vol.src" | cut -d' ' -f1)
 nbd() { "$NBD_PROBE" -t "127.0.0.1:$PORT" "$@"; }
 readback() {   # readback <description>
