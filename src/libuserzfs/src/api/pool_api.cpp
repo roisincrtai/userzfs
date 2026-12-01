@@ -313,6 +313,14 @@ int uzfs_snapshot_create(uzfs_pool_t* pool, const char* name) {
     return writerOp(pool, "snapshot", [&](dsl::WritablePool& w) { return w.createSnapshot(name); }, name);
 }
 
+int uzfs_snapshots_create(uzfs_pool_t* pool, const char* const* names, size_t count) {
+    if (!names && count) return uzfsFail(UZFS_EINVAL, "names missing");
+    std::vector<std::string> list = specList(names, count);
+    std::string joined;
+    for (const auto& n : list) joined += (joined.empty() ? "" : ", ") + n;
+    return writerOp(pool, "snapshots", [&](dsl::WritablePool& w) { return w.createSnapshots(list); }, joined);
+}
+
 int uzfs_snapshot_destroy(uzfs_pool_t* pool, const char* name) {
     if (!name) return uzfsFail(UZFS_EINVAL, "name missing");
     return writerOp(pool, "destroyed snapshot", [&](dsl::WritablePool& w) { return w.destroySnapshot(name); }, name);

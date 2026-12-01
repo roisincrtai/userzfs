@@ -12,6 +12,7 @@
 #include <cstring>
 #include <ctime>
 #include <random>
+#include <set>
 #include <unistd.h>
 
 namespace userzfs::dsl {
@@ -950,9 +951,9 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
 // ---------------------------------------------------------------------------
 // Snapshots, rollback, clones (S18 §6.10–6.15, S19 §5.5–5.6)
 
-Result<void> WritablePool::createSnapshot(const std::string& name) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+Result<void> WritablePool::createSnapshot(const std::string& name) { return createSnapshots({name}); }
+
+Result<void> WritablePool::snapshotCheck(const std::string& name) {
     auto at = name.find('@');
     if (at == std::string::npos) return makeError(UZFS_EINVAL, "snapshot names have the form dataset@name");
     const std::string head = name.substr(0, at), snap = name.substr(at + 1);
@@ -963,14 +964,39 @@ Result<void> WritablePool::createSnapshot(const std::string& name) {
     Dataset* d = findDataset(head);
     if (!d || d->snapshot) return makeError(UZFS_ENOENT, "dataset does not exist: " + head);
     if (findDataset(name)) return makeError(UZFS_EEXIST, "snapshot already exists: " + name);
-    // The head's writes are committed first (§6.10.2): the snapshot txg then
-    // follows every block of the head, and the head was not created in it.
-    if (auto r = syncLocked(); !r) return r;
-    const uint64_t t = m_openTxg;
     auto h = ds(d->dsObj);
     if (!h) return h.error();
     if (h->flags & kDsFlagInconsistent) return makeError(UZFS_EBUSY, head + " is inconsistent");
-    if (h->prevSnapTxg >= t || h->creationTxg >= t) return makeError(UZFS_EBUSY, "try again in the next txg");
+    if (h->prevSnapTxg >= m_openTxg || h->creationTxg >= m_openTxg) return makeError(UZFS_EBUSY, "try again in the next txg");
+    return {};
+}
+
+Result<void> WritablePool::createSnapshots(const std::vector<std::string>& names) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    if (names.empty()) return {};
+    // The heads' writes are committed first (§6.10.2): the snapshot txg then
+    // follows every block of the heads, and no head was created in it.
+    if (auto r = syncLocked(); !r) return r;
+    std::set<std::string> heads;
+    for (const auto& n : names) {
+        if (auto r = snapshotCheck(n); !r) return r;
+        if (!heads.insert(n.substr(0, n.find('@'))).second)
+            return makeError(UZFS_EINVAL, "two snapshots of " + n.substr(0, n.find('@')) + " in one request");
+    }
+    const uint64_t when = now();
+    for (const auto& n : names)
+        if (auto r = snapshotApply(n, when); !r) return r;
+    m_adminDirty = true;
+    return syncLocked();
+}
+
+Result<void> WritablePool::snapshotApply(const std::string& name, uint64_t creationTime) {
+    const std::string head = name.substr(0, name.find('@')), snap = name.substr(name.find('@') + 1);
+    Dataset* d = findDataset(head);
+    const uint64_t t = m_openTxg;
+    auto h = ds(d->dsObj);
+    if (!h) return h.error();
     const uint64_t P = h->prevSnap, p = h->prevSnapTxg;
     auto sObj = m_mos->createObject(kTypeDslDataset, kMetaBlock, kTypeDslDataset, kDatasetRecordSize);
     if (!sObj) return sObj.error();
@@ -980,7 +1006,7 @@ Result<void> WritablePool::createSnapshot(const std::string& name) {
     s.prevSnapTxg = p;
     s.nextSnap = d->dsObj;
     s.children = 1;
-    s.creationTime = now();
+    s.creationTime = creationTime;
     s.creationTxg = t;
     s.deadlist = h->deadlist;   // moves to S (S19 §5.5 step 1)
     s.referenced = h->referenced;
@@ -1023,8 +1049,7 @@ Result<void> WritablePool::createSnapshot(const std::string& name) {
     e->snapshot = true;
     e->objsetType = d->objsetType;
     m_datasets[name] = std::move(e);
-    m_adminDirty = true;
-    return syncLocked();
+    return {};
 }
 
 Result<void> WritablePool::removeKeyFromClones(uint64_t dirObj, uint64_t key, uint64_t afterTxg) {

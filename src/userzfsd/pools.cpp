@@ -604,6 +604,7 @@ std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<
     if (sub == "create") return zfsCreate(argv);
     if (sub == "destroy") return zfsDestroy(argv);
     if (sub == "snapshot" || sub == "snap") {
+        bool recursive = false;
         std::vector<std::string> names;
         for (size_t i = 0; i < argv.size(); ++i) {
             const std::string& a = argv[i];
@@ -611,19 +612,37 @@ std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<
                 ++i;   // snapshot properties are not stored yet
                 continue;
             }
-            if (a == "-r") return control::makeError("zfs snapshot -r is not supported yet", UZFS_ENOTSUP);
+            if (a == "-r") { recursive = true; continue; }
             if (!a.empty() && a[0] == '-') return control::makeError("zfs snapshot: unsupported option " + a, UZFS_EINVAL);
             names.push_back(a);
         }
-        if (names.empty()) return control::makeError("usage: zfs snapshot dataset@name...", UZFS_EINVAL);
+        if (names.empty()) return control::makeError("usage: zfs snapshot [-r] dataset@name...", UZFS_EINVAL);
         std::lock_guard<std::mutex> lock(m_mutex);
+        std::map<std::string, std::vector<std::string>> perPool;
         for (const auto& n : names) {
             const std::string pool = n.substr(0, n.find_first_of("/@"));
             auto it = m_pools.find(pool);
             if (it == m_pools.end()) return control::makeError("zfs snapshot: no such pool: " + pool, UZFS_ENOENT);
             if (!m_writable[pool]) return control::makeError("zfs snapshot: pool " + pool + " is imported read-only", UZFS_EROFS);
-            if (int rc = uzfs_snapshot_create(it->second, n.c_str()); rc != UZFS_OK) return libError(rc);
-            logInfo("pool", n + ": snapshot created");
+            auto at = n.find('@');
+            if (at == std::string::npos) return control::makeError("zfs snapshot: '" + n + "' has no @name", UZFS_EINVAL);
+            if (!recursive) { perPool[pool].push_back(n); continue; }
+            const std::string base = n.substr(0, at), snap = n.substr(at + 1);
+            char* text = nullptr;
+            if (uzfs_pool_datasets(it->second, &text) != UZFS_OK) return libError(UZFS_EIO);
+            Value list = fromLibJson(text).get("datasets");
+            for (const Value& d : list.items()) {
+                const std::string& dn = d.get("name").asString();
+                if (d.get("type").asString() == "snapshot") continue;
+                if (dn == base || dn.rfind(base + "/", 0) == 0) perPool[pool].push_back(dn + "@" + snap);
+            }
+        }
+        // One atomic request per pool (S18 §6.10.7).
+        for (auto& [pool, list] : perPool) {
+            std::vector<const char*> c;
+            for (const auto& n : list) c.push_back(n.c_str());
+            if (int rc = uzfs_snapshots_create(m_pools[pool], c.data(), c.size()); rc != UZFS_OK) return libError(rc);
+            for (const auto& n : list) logInfo("pool", n + ": snapshot created");
         }
         return control::makeOk();
     }

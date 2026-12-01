@@ -87,6 +87,9 @@ public:
     Result<void> destroyVolume(const std::string& name);
     // zfs snapshot ds@s (S18 §6.10, S19 §5.5).
     Result<void> createSnapshot(const std::string& name);
+    // Several snapshots in one txg (§6.10.7): all are checked first, then
+    // created together, or none is.
+    Result<void> createSnapshots(const std::vector<std::string>& names);
     // zfs destroy ds@s (S18 §6.12, S19 §5.6).
     Result<void> destroySnapshot(const std::string& name);
     // zfs rollback ds@s to the newest snapshot (S18 §6.14).
@@ -157,6 +160,8 @@ private:
     Result<void> processSyncBplist(uint64_t txg);
     // Blocks of the tree under `bp` with allocation birth > minBirth.
     Result<void> collectTree(const format::BlockPointer& bp, std::vector<format::BlockPointer>& out, uint64_t minBirth = 0);
+    Result<void> snapshotCheck(const std::string& name);
+    Result<void> snapshotApply(const std::string& name, uint64_t creationTime);
     Result<void> removeKeyFromClones(uint64_t dirObj, uint64_t key, uint64_t afterTxg);
     Result<void> commit(uint64_t txg, const format::BlockPointer& rootBp, bool configChanged);
 

@@ -158,6 +158,8 @@ UZFS_API int uzfs_volume_open(uzfs_pool_t *pool, const char *name, uzfs_volume_t
                               uint64_t *size, uint32_t *block_size);
 /* zfs snapshot dataset@name (S18 §6.10). */
 UZFS_API int uzfs_snapshot_create(uzfs_pool_t *pool, const char *name);
+/* Several snapshots (of different datasets) created atomically in one txg. */
+UZFS_API int uzfs_snapshots_create(uzfs_pool_t *pool, const char *const *names, size_t count);
 /* zfs destroy dataset@name: a snapshot without clones or holds. */
 UZFS_API int uzfs_snapshot_destroy(uzfs_pool_t *pool, const char *name);
 /* zfs rollback to the newest snapshot of its dataset. */

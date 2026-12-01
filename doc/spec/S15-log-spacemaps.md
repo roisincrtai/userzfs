@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M3 |
 
@@ -53,8 +53,9 @@ Left to other documents:
 - The index can be empty.
 - The index and the directory entry are created in the first txg in which the
   pool writes a log space map; in that txg the refcount of `log_spacemap`
-  goes from 0 to 1 (the feature becomes active). It is never decremented, and
-  the directory entry is never removed.
+  goes from 0 to 1 (the feature becomes active). Current writers never
+  decrement it and never remove the directory entry; a writer may leave the
+  scheme and deactivate the feature as 4.6 describes.
 
 ### 2.2 Log space map of txg t
 
@@ -124,8 +125,10 @@ log space maps.
 
 ### 4.1 Recording changes (writer)
 
-While `log_spacemap` is enabled, for every txg t in which at least one
-metaslab has allocations or frees, or in which metaslabs are flushed:
+A writer that uses the scheme (current writers do so whenever
+`log_spacemap` is enabled; it is not an obligation while the feature is not
+active, S03 10.4.5), for every txg t in which at least one metaslab has
+allocations or frees, or in which metaslabs are flushed:
 
 1. The log space map of txg t is created in txg t when it is first needed
    (a flush in sync pass 1, or the first metaslab change of the txg) and added
@@ -144,8 +147,10 @@ The order of groups between different metaslabs in one log space map is not
 defined. The entries for one metaslab appear in the order the changes were
 made (sync pass order).
 
-If `log_spacemap` is not enabled, every change goes directly to the
-metaslab's own space map (S14) and nothing of this document applies.
+If `log_spacemap` is not enabled, or a writer does not use the scheme
+(feature enabled but not active, or after 4.6), every change goes directly to
+the metaslab's own space map (S14) and nothing of this document applies to
+the writes.
 
 ### 4.2 Flushing a metaslab (writer)
 
@@ -282,10 +287,32 @@ obsolete: object 300 is freed and the entry `3e6` removed, all in txg 1002.
 (Note: the one-word entry `0x0000000000000000` is a valid allocation of the
 first unit of the metaslab; an all-zero word is not "empty".)
 
+### 4.6 Leaving the scheme (writer)
+
+A writer that does not want to keep recording changes in log space maps may
+leave the scheme in one txg F, sync pass 1, before recording any other space
+map change of F and no later than the first txg in which it records any
+allocation or free after opening the pool (it must have replayed the logs,
+4.3, before allocating):
+
+1. every metaslab with U_m ≠ 0 is flushed (4.2);
+2. every U_m becomes 0 (records rewritten as 0, or the unflushed-txg object
+   freed and its vdev ZAP entry removed);
+3. every log space map is freed and its index entry removed;
+4. optionally, the index is freed, `com.delphix:log_spacemap_zap` removed
+   and the refcount of `log_spacemap` set to 0.
+
+From F on, every change goes directly to the metaslab space maps (S14). The
+result is valid: with an empty index and every U_m = 0, replay (4.3) gives
+each metaslab's own space map. After step 4 the pool is identical to one in
+which the feature was enabled and never used. The procedure and its reasons
+are stated in S03 10.4.5.
+
 ## 5. Invariants and ordering rules
 
 - `com.delphix:log_spacemap_zap` exists in the object directory exactly when
-  feature `log_spacemap` is active; once created it stays.
+  feature `log_spacemap` is active; current writers never remove it (a
+  writer may, by 4.6 step 4).
 - Each index entry names a distinct log space map object, created in the txg
   of its key; all debug entries in it carry that txg.
 - Log space maps contain only two-word range entries (plus debug and padding
@@ -293,8 +320,9 @@ first unit of the metaslab; an all-zero word is not "empty".)
   the named top-level vdev.
 - For every metaslab with U_m ≠ 0, the index contains an entry for txg U_m
   (importing software requires it).
-- U_m is non-decreasing over time for a metaslab while its vdev exists, and
-  U_m ≤ the txg of the latest synced uberblock.
+- U_m is non-decreasing over time for a metaslab while its vdev exists,
+  except that 4.6 sets every U_m to 0 in the txg that frees every log space
+  map; and U_m ≤ the txg of the latest synced uberblock.
 - A metaslab's own space map contains every change of metaslab m made before
   txg U_m and no change made in a txg ≥ U_m. The log space maps of txgs ≥ U_m
   contain every change of m made in those txgs.
@@ -326,3 +354,10 @@ space map, each with the pool image and offset.
 | Q2 | After a clean export by current software, does the index always still contain the log of the newest U_m (required on import), possibly with no applicable entries? Confirm on a golden pool. | open |
 | Q3 | Behaviour when a log entry names a top-level vdev index that does not exist, or a metaslab index ≥ N: treat as corruption (proposal). | open |
 | Q4 | Whether any writer appends to a log space map in sync passes after pass 1 for flushes (current writers flush in pass 1 only). Readers do not depend on it. | open |
+
+## 8. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 2.1: refcount and directory entry may be removed by a writer; 4.1: using the scheme is optional while the feature is not active; new 4.6: leaving the scheme; invariants adjusted |

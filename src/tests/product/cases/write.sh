@@ -76,7 +76,14 @@ expect "rollback -r destroyed the newer snapshot" 0 c zfs list -H -o name -t sna
 if [[ "$OUT" != *"ws/sv@two"* ]]; then ok "ws/sv@two gone"; else bad "ws/sv@two gone" "$OUT"; fi
 expect "zfs snapshot again" 0 c zfs snapshot ws/sv@three
 expect "zfs destroy of a volume with snapshots needs -r" 1 c zfs destroy ws/sv
+expect "zfs snapshot -r (atomic, every dataset below)" 0 c zfs snapshot -r ws@all
+expect "recursive snapshots listed" 0 c zfs list -H -o name,createtxg -t snapshot
+contains "root snapshot" "ws@all"
+contains "volume snapshot" "ws/sv@all"
+txgs=$(echo "$OUT" | grep '@all' | cut -f2 | sort -u | wc -l | tr -d ' ')
+[[ "$txgs" == 1 ]] && ok "recursive snapshots share one txg" || bad "recursive snapshots share one txg" "$OUT"
 expect "zfs destroy -r" 0 c zfs destroy -r ws/sv
+expect "zfs destroy the root snapshot" 0 c zfs destroy ws@all
 expect "zfs create -V scratch" 0 c zfs create -V 8M ws/scratch
 expect "zfs destroy of a volume" 0 c zfs destroy ws/scratch
 expect "zfs destroy of a missing volume" 1 c zfs destroy ws/scratch
