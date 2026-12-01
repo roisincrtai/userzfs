@@ -194,7 +194,10 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
             if (!first) std::printf("\n");
             first = false;
             std::printf("  pool: %s\n state: %s\n", p.get("name").asString().c_str(), p.get("state").asString().c_str());
-            std::printf("status: The pool is imported read-only (txg %llu).\nconfig:\n\n", u64(p.get("txg")));
+            if (p.get("readonly").isBool() && !p.get("readonly").asBool())
+                std::printf("status: The pool is imported read-write (last txg %llu).\nconfig:\n\n", u64(p.get("txg")));
+            else
+                std::printf("status: The pool is imported read-only (txg %llu).\nconfig:\n\n", u64(p.get("txg")));
             std::vector<std::vector<std::string>> rows;
             printVdev(p.get("vdevs"), 0, p.get("name").asString(), rows);
             std::vector<size_t> w{4, 5};

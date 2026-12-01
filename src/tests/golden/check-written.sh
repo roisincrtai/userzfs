@@ -14,9 +14,29 @@ set -uo pipefail
 DIR=${1:?usage: check-written.sh DIR}
 SCRATCH=$(mktemp -d /var/tmp/uzw.XXXXXX)
 CHECKED=()
+LOOPS=()
 cleanup() {
     for p in "${CHECKED[@]}"; do zpool list "$p" > /dev/null 2>&1 && zpool export -f "$p" 2>/dev/null; done
+    for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null; done
     rm -rf "$SCRATCH"
+}
+# Pools made on block devices have "disk" leaves, which ZFS on Linux opens
+# only as block devices: such images are attached as loop devices and the
+# import looks in a folder of links to them.
+loop_dir() {   # loop_dir <image folder> -> prints the folder of links
+    local dir="$1.loops"
+    mkdir -p "$dir"
+    for f in "$1"/*.img; do
+        local l
+        l=$(losetup -f --show "$f") || return 1
+        LOOPS+=("$l")
+        ln -sf "$l" "$dir/$(basename "$f" .img)"
+    done
+    echo "$dir"
+}
+drop_loops() {
+    for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null; done
+    LOOPS=()
 }
 trap cleanup EXIT
 
@@ -39,7 +59,12 @@ for d in "$DIR"/*/; do
     [[ $rc -eq 0 ]] || fail+=("zdb exit $rc")
     grep -q "No leaks (block sum matches space maps exactly)" "$log" || fail+=("zdb leak check")
 
-    if zpool import -N -d "$img" "$p" >> "$log" 2>&1; then
+    src="$img"
+    if grep -q "type: 'disk'" <(zdb -e -p "$img" -C "$p" 2>/dev/null); then
+        src=$(loop_dir "$img") || fail+=("loop devices")
+        echo "== disk leaves: importing from loop devices" >> "$log"
+    fi
+    if zpool import -N -d "$src" "$p" >> "$log" 2>&1; then
         {
             echo "== zpool status"; zpool status -v "$p"
             echo "== zpool scrub"; zpool scrub -w "$p"; zpool status -v "$p"
@@ -65,6 +90,7 @@ for d in "$DIR"/*/; do
             fi
         fi
         zpool export "$p" >> "$log" 2>&1 || fail+=("export failed")
+        drop_loops
         {
             echo "== zdb -bcc (after native writes)"
             zdb -e -p "$img" -bcc "$p" 2>&1
