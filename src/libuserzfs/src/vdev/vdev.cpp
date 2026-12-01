@@ -435,4 +435,17 @@ Result<std::unique_ptr<Vdev>> VdevTreeBuilder::build(const NvList& vdevTree, con
     return VdevTreeBuilderImpl::node(vdevTree, ctx, 0, !isRoot, 9);
 }
 
+// ---- write side: defaults until W1 implements them (milestone M3) ----
+Result<void> Vdev::writeDva(const format::Dva&, std::span<const uint8_t>) {
+    return makeError(UZFS_ENOTSUP, typeName() + ": writes not implemented yet");
+}
+Result<void> Vdev::writeLeaf(uint64_t, std::span<const uint8_t>) {
+    return makeError(UZFS_ENOTSUP, typeName() + ": writes not implemented yet");
+}
+Result<void> Vdev::flush() { return makeError(UZFS_ENOTSUP, typeName() + ": flush not implemented yet"); }
+uint64_t Vdev::allocatedSize(uint64_t psize) const {
+    uint64_t sector = uint64_t(1) << m_ashift;
+    return (psize + sector - 1) / sector * sector;
+}
+
 } // namespace userzfs::vdev
