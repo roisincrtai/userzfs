@@ -317,12 +317,13 @@ Status of the histogram:
 - It is maintained only for metaslab space maps. In all other space maps
   (log, checkpoint, obsolete, dirty-time log) it stays 0.
 - It is **advisory**: no reader needs it to reconstruct allocations, and it
-  may be stale. It must not **under-count**: for every bucket, the stored
-  count is at least the number of free segments of that size class.
-  Importing software does not try to allocate in a metaslab it has not read
-  when the histogram shows no free segment large enough, so an under-counting
-  histogram (for example all zeros on a metaslab with free space) can hide
-  free space from it (S03 10.4.3). Over-counting is allowed. Current writers recompute it exactly when they sync a
+  may be stale. It must not **hide free space**: importing software does
+  not try to allocate in a metaslab it has not read when the histogram shows
+  no free segment large enough. A writer therefore recomputes it exactly
+  whenever it writes a full-header metaslab map after allocating in that
+  metaslab; when it has only freed since the last exact value, adding one
+  count per freed range is enough. An all-zero histogram is correct only for
+  a metaslab without free space (S03 10.4.3). Over-counting is harmless. Current writers recompute it exactly when they sync a
   metaslab whose free set they hold in full (then it also counts free space
   that is still in the deferred-free window, S16, and, with log space maps,
   unflushed frees that are not yet entries of this map). Otherwise they only
@@ -526,7 +527,7 @@ a padding entry at a block boundary, each with the pool image and offset.
 |---|---|---|
 | Q1 | Debug action value 2 is displayed as `CONDENSE` by zdb. Did any released writer emit it? Readers ignore debug actions, so only golden-pool comparison depends on it. | open |
 | Q2 | Confirm that bits 60–61 of the first word of a two-word entry are always 0 in pools written by every known implementation. | open |
-| Q3 | Exact histogram values written by the reference writer (4.6) cannot be predicted without its in-memory state. Confirm that importing software never rejects a pool whose histograms are zero or inexact (they are advisory). | partly answered (rev. 2): not rejected, but under-counting hides free space from the importing software's allocator (4.6); confirmation by test is S03 Q5 |
+| Q3 | Exact histogram values written by the reference writer (4.6) cannot be predicted without its in-memory state. Confirm that importing software never rejects a pool whose histograms are zero or inexact (they are advisory). | partly answered (rev. 2): not rejected, but a histogram that hides free space makes the importing software's allocator skip it (4.6); confirmation by test is S03 Q5 |
 | Q4 | Dirty-time logs (shift 0, txg ranges) and obsolete space maps (shift 0, bytes) use this format with different semantics; the details belong to S22 and S30. | open (M9, M14) |
 | Q5 | Debug entries keep only the low 50 bits of the txg. Irrelevant for practical pools; recorded for completeness. | closed |
 
@@ -535,4 +536,4 @@ a padding entry at a block boundary, each with the pool image and offset.
 | Revision | Date | Change |
 |---:|---|---|
 | 1 | — | initial draft |
-| 2 | 2026-12-01 | 2.2: a short header may be created while `spacemap_histogram` is enabled; 4.6: histograms must not under-count; 4.8: wanted header form; 4.9: refcount counts full headers only; Q3 partly answered |
+| 2 | 2026-12-01 | 2.2: a short header may be created while `spacemap_histogram` is enabled; 4.6: histograms must not hide free space; 4.8: wanted header form; 4.9: refcount counts full headers only; Q3 partly answered |

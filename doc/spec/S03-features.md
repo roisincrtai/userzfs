@@ -427,7 +427,7 @@ the normal case: `lz4_compress`, `spacemap_histogram`, `enabled_txg`,
 | empty_bpobj | —. New deadlist entries may get their own empty bpobjs (10.4.7). | Keep references to the shared empty bpobj consistent whenever a deadlist entry is changed (10.4.7). Volume writes on a head whose previous snapshot is `$ORIGIN` change no deadlist. | When the last reference goes: shared object freed and `empty_bpobj` directory entry removed in the same txg (S16 3.5). |
 | lz4_compress | (cannot occur: activate on enable) | — (readers decompress lz4 blocks, S04; a writer may compress new blocks with any algorithm it implements, and the `compression=on` property value does not oblige it to use lz4). | Never. |
 | multi_vdev_crash_dump | — | — (not activated by OpenZFS on Linux or FreeBSD; it marks dump volumes on multi-vdev pools in other systems). Leave such a volume unmodified (Q8). | — |
-| spacemap_histogram | —. New space maps may have the short header (10.4.3). | Full-header maps the writer appends to keep a histogram that never under-counts; creating a full-header map +1, freeing one −1 (10.4.3). | When the last full-header space map is freed (a writer may do it by replacing every full-header map with a short-header one, 10.4.3). |
+| spacemap_histogram | —. New space maps may have the short header (10.4.3). | Full-header metaslab maps the writer writes get a histogram by the rule of 10.4.3 (exact after allocations); creating a full-header map +1, freeing one −1. | When the last full-header space map is freed (a writer may do it by replacing every full-header map with a short-header one, 10.4.3). |
 | enabled_txg | — | — unless the writer enables a feature (5.1). | Never. |
 | hole_birth | (cannot occur: activate on enable) | Every hole that replaces a block with non-zero logical birth carries the birth txg; holes created by reading through a hole indirect block inherit its birth (10.4.1). | Never. |
 | zpool_checkpoint | — | Frees of blocks born at or before the checkpoint txg go to the checkpoint space map and their space is never reused; the checkpointed uberblock is kept (S14 5, S32). A writer without S32 must not open the pool read-write. | 1 → 0 when the checkpoint is discarded (S32). |
@@ -519,16 +519,21 @@ the normal case: `lz4_compress`, `spacemap_histogram`, `enabled_txg`,
 - **Refcount.** Equals the number of space map objects with a full header,
   of every use (S14 2.4). Creating one +1; freeing one (bonus length 320) −1;
   creating or freeing a short-header object changes nothing.
-- **Histogram of a full-header metaslab map.** A writer that appends to such
-  a map must leave a histogram that does not under-count, for every bucket,
-  the free segments of the metaslab (S14 4.6). Recomputing it exactly from
-  the metaslab's free set in the txg the map is written satisfies this; so
-  does adding the segments freed in that txg to a histogram that was already
-  not under-counting. Over-counting is allowed. Reason: importing software
-  ranks metaslabs that it has not read by their histograms and does not try
-  to allocate in a metaslab whose histogram shows no free segment large
-  enough; an all-zero histogram on a metaslab with free space can make that
-  space unusable to it until the metaslab is read for another reason.
+- **Histogram of a full-header metaslab map.** A writer that writes such a
+  map in txg t leaves its histogram in one of two states (S14 4.6):
+  - exact: recomputed from the metaslab's free segments at the end of t;
+  - or, only if the writer has made no allocation in the metaslab since the
+    txg in which it last made the histogram exact (or since import, if the
+    histogram was written by the reference software): the earlier histogram
+    plus one count for each range freed since, each range counted in its own
+    bucket without merging adjacent ranges.
+
+  An all-zero histogram is correct only for a metaslab without free space.
+  Reason: importing software ranks metaslabs that it has not read by their
+  histograms and does not try to allocate in a metaslab whose histogram shows
+  no free segment large enough; a histogram that hides free space (all zeros,
+  or left unchanged after frees) can make that space unusable to it until the
+  metaslab is read for another reason. Over-counting is harmless.
 - With a short header the importing software falls back to the `alloc`
   field; short-header metaslab maps in a pool with the feature enabled are
   valid.
@@ -555,8 +560,10 @@ needs to be created. (Importing software that writes the pool later
 activates the feature in its first txg with a metaslab change.)
 
 **Active, on import.** The index (`com.delphix:log_spacemap_zap`) exists
-and, after a crash or a non-flushing export, metaslabs have non-zero
-unflushed txgs. The writer:
+and metaslabs have non-zero unflushed txgs. A clean export by the reference
+software flushes as many metaslabs as it can first, so few log entries then
+still apply, but the unflushed txgs and at least the newest log normally
+remain (S15 Q2); after a crash any number of entries apply. The writer:
 
 1. reads every log space map and replays it (S15 4.3) before it allocates
    anything; without this it would hand out space that is allocated;
@@ -641,7 +648,9 @@ entry and +1 (5.1 step 5).
   - process it (S19 5.10.2) and deactivate the feature when it is empty; or
   - leave the bptree, its header and the `$FREE` amounts exactly as they
     are. Its blocks are referenced by nothing else (they were unique to the
-    destroyed datasets), so the writer's own allocations and frees do not
+    destroyed datasets; dedup and cloned blocks are shared only through the
+    dedup and block-reference tables, whose counts already include the
+    bptree's references), so the writer's own allocations and frees do not
     interact with them. Importing software resumes the processing.
   It must not do anything in between (for example free some blocks without
   updating the entry's resume bookmark and the header).
@@ -892,7 +901,7 @@ Additionally:
 | Q2 | States in 10.2 marked "normally active" (`extensible_dataset`, `userobj_accounting`, `project_quota` through the root dataset) and the `spacemap_histogram` refcount depend on what happens after creation (mount, object accounting upgrade). Confirm with `zpool get all` and `zdb` on a golden pool created with default options, mounted, and exported; also confirm that `zilsaxattr` and `empty_bpobj` are not active there. | open |
 | Q3 | Order in which the reference tool enables features at creation, and hence which features lack a `feature_enabled_txg` entry and the `enabled_txg` refcount (34 expected for the 39 features of 10.2). Confirm on the same golden pool. Readers do not depend on it. | open |
 | Q4 | 10.4.5 step 4 (full deactivation of `log_spacemap`: index freed, directory entry removed, refcount 0) is never done by the reference writer. The resulting state is the same as "enabled, never used", which the reference handles; confirm by importing such a pool with the reference software (including a later export and re-import). Likewise confirm the drained state without step 4 (active, empty index, every U_m = 0). | open (test) |
-| Q5 | 10.4.3: confirm on the reference software that a metaslab with an all-zero histogram and free space is skipped for allocation until it is read (so under-counting must be avoided), and that over-counting histograms are corrected without error. | open (test) |
+| Q5 | 10.4.3: confirm on the reference software that a metaslab with an all-zero histogram and free space is skipped for allocation until it is read (so histograms must not hide free space), and that over-counting histograms are corrected without error. | open (test) |
 | Q6 | 10.4.10: the `bookmark_v2` refcount is not decremented when a head dataset is destroyed with version-2 bookmarks. Confirm on a golden pool; readers and checkers must not assume that the refcount equals the number of version-2 records. | open |
 | Q7 | 10.4.13: confirm that the reference software accepts a V2-sized object-set root for a volume in a pool where `project_quota` is enabled (it extends smaller roots with zeros when reading). | open (test) |
 | Q8 | `multi_vdev_crash_dump` is used by other operating systems to mark dump volumes. What, if anything, a writer must avoid on such a volume (it is preallocated and written outside the transaction model) is not specified. | open |
