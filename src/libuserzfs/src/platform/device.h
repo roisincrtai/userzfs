@@ -83,6 +83,8 @@ public:
 
     Result<std::shared_ptr<Device>> createRamDisk(const std::string& name, uint64_t size, uint32_t sectorSize = 512);
     Result<void> destroyRamDisk(const std::string& name);
+    // Registers an existing device under ram:NAME (tests: fault-injecting devices).
+    Result<void> addRamDisk(const std::string& name, std::shared_ptr<Device> device);
     std::vector<DeviceInfo> ramDisks() const;
     std::shared_ptr<Device> findRamDisk(const std::string& name) const;
     void clear();  // destroys all RAM disks (library shutdown)

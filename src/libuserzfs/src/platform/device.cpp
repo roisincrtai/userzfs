@@ -360,6 +360,16 @@ Result<std::shared_ptr<Device>> DeviceRegistry::createRamDisk(const std::string&
     return d;
 }
 
+Result<void> DeviceRegistry::addRamDisk(const std::string& name, std::shared_ptr<Device> device) {
+    if (name.empty() || name.find_first_of(" /:") != std::string::npos)
+        return makeError(UZFS_EINVAL, "RAM disk names must be non-empty without spaces, '/' or ':'");
+    if (!device) return makeError(UZFS_EINVAL, "device missing");
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_ram.count(name)) return makeError(UZFS_EEXIST, "RAM disk '" + name + "' already exists");
+    m_ram[name] = std::move(device);
+    return {};
+}
+
 Result<void> DeviceRegistry::destroyRamDisk(const std::string& name) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_ram.find(name);

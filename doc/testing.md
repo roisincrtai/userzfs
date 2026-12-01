@@ -138,6 +138,14 @@ a second time.
 
 ## Crash consistency (`userzfs_stress`)
 
+Implemented so far: the `crash_*` unit tests (`src/tests/unit/test_crash.cpp`).
+Devices with a volatile write cache lose power at a chosen write: a random
+subset of the unflushed writes reaches the medium, every later I/O fails.
+For 25 cut points per layout (stripe, mirror, raidz1), spread over a
+workload of volume writes and syncs, the pool must import from the media at
+the last committed txg or the one being committed, with exactly the volume
+contents of that txg, then accept writes and export cleanly.
+
 - Runs against pools on `FaultDevice`s. The fault device tracks which
   writes have been flushed.
 - A random operation mix: volume writes/unmaps/flushes, snapshots, clones,

@@ -1,0 +1,235 @@
+// test_crash.cpp — power loss during volume writes (S16 §5.7): devices with
+// a volatile write cache lose their unflushed writes (a random subset reaches
+// the medium) at a chosen write; the pool must then import at the last
+// committed txg or the one being committed, with exactly that txg's data,
+// and accept writes again.  All test names start with "crash_".
+
+#include "test.h"
+
+#include "codec/sha2.h"
+#include "dsl/pool_view.h"
+#include "dsl/writable_pool.h"
+#include "platform/device.h"
+#include "pool/pool_reader.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <random>
+
+using namespace userzfs;
+
+namespace {
+
+platform::DeviceRegistry& registry() { return platform::DeviceRegistry::instance(); }
+
+// A shared power switch for all devices of a pool.
+struct Power {
+    std::atomic<uint64_t> writes{0};
+    uint64_t cutAt = UINT64_MAX;   // the write that does not happen
+    std::atomic<bool> off{false};
+    std::mt19937_64 rng{1};
+    std::mutex mu;
+};
+
+class CachedDevice final : public platform::Device {
+public:
+    CachedDevice(std::shared_ptr<platform::Device> medium, Power& power) : m_medium(std::move(medium)), m_power(power) {}
+    const platform::DeviceInfo& info() const override { return m_medium->info(); }
+
+    Result<void> read(uint64_t offset, std::span<uint8_t> out) override {
+        std::lock_guard<std::mutex> l(m_mu);
+        if (m_power.off) return makeError(UZFS_EIO, "power is off");
+        if (auto r = m_medium->read(offset, out); !r) return r;
+        for (const auto& w : m_cache) {   // the device returns its cached data
+            uint64_t a = std::max(offset, w.offset), b = std::min(offset + out.size(), w.offset + w.data.size());
+            if (a < b) std::memcpy(out.data() + (a - offset), w.data.data() + (a - w.offset), b - a);
+        }
+        return {};
+    }
+    Result<void> write(uint64_t offset, std::span<const uint8_t> in) override {
+        std::lock_guard<std::mutex> l(m_mu);
+        if (m_power.off) return makeError(UZFS_EIO, "power is off");
+        if (++m_power.writes == m_power.cutAt) {
+            cutLocked();
+            return makeError(UZFS_EIO, "power is off");
+        }
+        m_cache.push_back({offset, std::vector<uint8_t>(in.begin(), in.end())});
+        return {};
+    }
+    Result<void> flush() override {
+        std::lock_guard<std::mutex> l(m_mu);
+        if (m_power.off) return makeError(UZFS_EIO, "power is off");
+        for (const auto& w : m_cache)
+            if (auto r = m_medium->write(w.offset, w.data); !r) return r;
+        m_cache.clear();
+        return m_medium->flush();
+    }
+    Result<void> discard(uint64_t, uint64_t) override { return {}; }
+    // Power fails: some cached writes reach the medium, in any order; the rest are lost.
+    void cut() {
+        std::lock_guard<std::mutex> l(m_mu);
+        cutLocked();
+    }
+
+private:
+    void cutLocked() {
+        m_power.off = true;
+        std::lock_guard<std::mutex> pl(m_power.mu);
+        std::shuffle(m_cache.begin(), m_cache.end(), m_power.rng);
+        for (const auto& w : m_cache)
+            if (m_power.rng() % 2) (void)m_medium->write(w.offset, w.data);
+        m_cache.clear();
+    }
+    struct W { uint64_t offset; std::vector<uint8_t> data; };
+    std::shared_ptr<platform::Device> m_medium;
+    Power& m_power;
+    std::mutex m_mu;
+    std::vector<W> m_cache;
+};
+
+std::string sha(const std::vector<uint8_t>& v) {
+    codec::Sha256 h;
+    h.update(v.data(), v.size());
+    uint8_t d[32];
+    h.finish(d);
+    static const char* hex = "0123456789abcdef";
+    std::string s;
+    for (uint8_t b : d) { s += hex[b >> 4]; s += hex[b & 15]; }
+    return s;
+}
+
+// One run: create, write and sync with power cut at write `cutAt` (counted
+// from the start of the workload); then check the medium.
+void run(const std::string& kind, size_t ndev, uint64_t cutAt, uint32_t seed) {
+    const std::string tag = "cr-" + kind + "-" + std::to_string(cutAt);
+    Power power;
+    power.rng.seed(seed);
+    std::vector<std::shared_ptr<platform::Device>> media;
+    std::vector<std::shared_ptr<CachedDevice>> cached;
+    std::vector<std::string> specs, mediaSpecs;
+    for (size_t i = 0; i < ndev; ++i) {
+        auto m = platform::makeMemoryDevice(tag + "-m" + std::to_string(i), 96ull << 20, 512);
+        auto c = std::make_shared<CachedDevice>(m, power);
+        const std::string cn = tag + "-c" + std::to_string(i), mn = tag + "-m" + std::to_string(i);
+        (void)registry().destroyRamDisk(cn);
+        (void)registry().destroyRamDisk(mn);
+        CHECK(registry().addRamDisk(cn, c).ok());
+        CHECK(registry().addRamDisk(mn, m).ok());
+        media.push_back(m);
+        cached.push_back(c);
+        specs.push_back("ram:" + cn);
+        mediaSpecs.push_back("ram:" + mn);
+    }
+    auto cleanup = [&] {
+        for (const auto& s : specs) (void)registry().destroyRamDisk(s.substr(4));
+        for (const auto& s : mediaSpecs) (void)registry().destroyRamDisk(s.substr(4));
+    };
+    const uint64_t volsize = 4ull << 20;
+    std::map<uint64_t, std::string> imageAt;   // txg -> volume SHA-256 committed in it
+    std::vector<uint8_t> image(volsize, 0);
+    {
+        dsl::CreateOptions o;
+        o.name = "cr";
+        if (kind == "stripe") for (auto& s : specs) o.tops.push_back({"disk", {s}});
+        else o.tops.push_back({kind, specs});
+        auto p = dsl::WritablePool::create(o);
+        if (!p) { uzt::fail(__FILE__, __LINE__, "create: " + p.error().message); cleanup(); return; }
+        CHECK((*p)->createVolume("cr/vol", volsize, 4096).ok());
+        imageAt[(*p)->lastTxg()] = sha(image);
+        auto vol = (*p)->openVolume("cr/vol", false);
+        if (!vol) { cleanup(); return; }
+        power.writes = 0;
+        power.cutAt = cutAt;   // the cut may hit any write from here on
+        std::mt19937_64 rng(seed);
+        for (int round = 0; round < 12 && !power.off; ++round) {
+            for (int w = 0; w < 6; ++w) {
+                uint64_t len = 512 * (1 + rng() % 64), off = (rng() % ((volsize - len) / 512)) * 512;
+                std::vector<uint8_t> d(len);
+                for (auto& b : d) b = uint8_t(rng());
+                auto wr = (*vol)->write(off, d);
+                if (!wr && !power.off) uzt::fail(__FILE__, __LINE__, tag + ": write: " + wr.error().message);
+                std::memcpy(image.data() + off, d.data(), len);
+            }
+            const uint64_t before = (*p)->lastTxg();
+            const std::string pending = sha(image);
+            imageAt[before + 1] = pending;   // whatever the next txg commits
+            auto fr = (*vol)->flush();
+            if (!fr && !power.off) uzt::fail(__FILE__, __LINE__, tag + ": flush: " + fr.error().message);
+            if (!fr) break;
+        }
+        if (!power.off) for (auto& c : cached) c->cut();
+        vol->reset();
+        // The pool object is abandoned without export (the process "died").
+    }
+    // After the power returns: import from the media alone.
+    auto pools = pool::findPools(pool::readLabels(mediaSpecs));
+    const pool::PoolCandidate* cand = nullptr;
+    for (const auto& c : pools)
+        if (c.name == "cr") cand = &c;
+    if (!cand) { uzt::fail(__FILE__, __LINE__, tag + ": pool not found after power loss"); cleanup(); return; }
+    {
+        auto r = pool::PoolReader::open(*cand);
+        if (!r) { uzt::fail(__FILE__, __LINE__, tag + ": open: " + r.error().message); cleanup(); return; }
+        uint64_t txg = (*r)->uberblock().txg;
+        auto v = dsl::PoolView::open(std::move(*r));
+        if (!v) { uzt::fail(__FILE__, __LINE__, tag + ": view: " + v.error().message); cleanup(); return; }
+        auto vol = (*v)->openVolume("cr/vol");
+        if (!vol) { uzt::fail(__FILE__, __LINE__, tag + ": volume: " + vol.error().message); cleanup(); return; }
+        std::vector<uint8_t> got(volsize);
+        CHECK((*vol)->read(0, got).ok());
+        if (std::getenv("UZT_VERBOSE"))
+            std::fprintf(stderr, "  %s: %llu writes before the cut, imported txg %llu (last recorded %llu)\n", tag.c_str(),
+                         (unsigned long long)power.writes.load(), (unsigned long long)txg,
+                         (unsigned long long)imageAt.rbegin()->first);
+        auto it = imageAt.find(txg);
+        if (it == imageAt.end()) uzt::fail(__FILE__, __LINE__, tag + ": imported at unexpected txg " + std::to_string(txg));
+        else if (it->second != sha(got)) uzt::fail(__FILE__, __LINE__, tag + ": data of txg " + std::to_string(txg) + " differs");
+    }
+    // Writable again: the next writer continues and its pool re-imports.
+    {
+        auto w = dsl::WritablePool::open(*cand);
+        if (!w) { uzt::fail(__FILE__, __LINE__, tag + ": open rw: " + w.error().message); cleanup(); return; }
+        auto vol = (*w)->openVolume("cr/vol", false);
+        CHECK(vol.ok());
+        if (vol) {
+            std::vector<uint8_t> d(65536, 0x77);
+            CHECK((*vol)->write(0, d).ok());
+            CHECK((*vol)->flush().ok());
+            vol->reset();
+        }
+        CHECK((*w)->exportPool().ok());
+    }
+    auto again = pool::findPools(pool::readLabels(mediaSpecs));
+    bool found = false;
+    for (const auto& c : again)
+        if (c.name == "cr") {
+            auto r = pool::PoolReader::open(c);
+            CHECK(r.ok());
+            if (r) {
+                auto v = dsl::PoolView::open(std::move(*r));
+                CHECK(v.ok());
+                found = v.ok();
+            }
+        }
+    CHECK(found);
+    cleanup();
+}
+
+void sweep(const std::string& kind, size_t ndev) {
+    // Cut points spread over the workload, from the first write on.
+    std::mt19937 rng(7);
+    for (int i = 0; i < 25; ++i) {
+        uint64_t cut = 1 + (i < 5 ? uint64_t(i) : rng() % 1500);
+        run(kind, ndev, cut, 100 + i);
+    }
+}
+
+} // namespace
+
+TEST(crash_power_loss_stripe) { sweep("stripe", 2); }
+TEST(crash_power_loss_mirror) { sweep("mirror", 2); }
+TEST(crash_power_loss_raidz1) { sweep("raidz1", 3); }
