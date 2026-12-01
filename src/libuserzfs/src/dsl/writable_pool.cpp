@@ -102,6 +102,15 @@ Result<zap::Zap> zapOn(write::ObjectWriter& os, uint64_t obj, bool mos) {
     return zap::Zap::open(std::move(fetch), bs, opts);
 }
 
+// Writer policy for version 1 (no features): metadata compressed with lzjb,
+// which needs no feature (S04); data uncompressed; fletcher4.
+constexpr uint8_t kCompressLzjb = 3;
+void applyPolicy(write::WritableObjectSet& os) {
+    auto p = os.policy();
+    p.metadataCompression = kCompressLzjb;
+    os.setPolicy(p);
+}
+
 bool validComponent(const std::string& n) {
     if (n.empty() || n.size() > 255) return false;
     for (char c : n)
@@ -344,6 +353,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     auto mos = write::WritableObjectSet::create(dmu::kObjsetTypeMeta, *p->m_blocks);
     if (!mos) return mos.error();
     p->m_mos = std::move(*mos);
+    applyPolicy(*p->m_mos);
     write::ObjectWriter& m = *p->m_mos;
 
     // 1. Object directory.
@@ -415,6 +425,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     // 8. Its object set: an empty filesystem object set (no ZPL contents yet).
     auto ros = write::WritableObjectSet::create(dmu::kObjsetTypeZfs, *p->m_blocks);
     if (!ros) return ros.error();
+    applyPolicy(**ros);
     auto rootEntry = std::make_unique<Dataset>();
     rootEntry->name = p->m_name;
     rootEntry->dirObj = *root;
@@ -461,6 +472,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandida
     auto mos = write::WritableObjectSet::open(ub.rootBp, *p->m_blocks);
     if (!mos) return mos.error();
     p->m_mos = std::move(*mos);
+    applyPolicy(*p->m_mos);
 
     auto cfgObj = p->zapLookup(kObjectDirectory, "config");
     if (!cfgObj) return makeError(UZFS_ECORRUPT, "object directory has no config entry");
@@ -752,6 +764,7 @@ Result<write::WritableObjectSet*> WritablePool::objsetFor(Dataset& d) {
     if (!rec) return rec.error();
     auto os = write::WritableObjectSet::open(rec->rootBp, *m_blocks);
     if (!os) return os.error();
+    applyPolicy(**os);
     d.os = std::move(*os);
     return d.os.get();
 }
@@ -778,6 +791,7 @@ Result<void> WritablePool::createVolume(const std::string& name, uint64_t volsiz
     // S18 §6.7: the volume object set.
     auto os = write::WritableObjectSet::create(dmu::kObjsetTypeZvol, *m_blocks);
     if (!os) return os.error();
+    applyPolicy(**os);
     if (auto r = (*os)->createObjectAt(1, kTypeZvol, vbs, 0, 0, 17); !r) return r;
     if (auto r = (*os)->createObjectAt(2, kTypeZvolProp, kMetaBlock, 0, 0, 17); !r) return r;
     if (auto r = zap::ZapWriter::createAt(**os, 2, kTypeZvolProp); !r) return r;
