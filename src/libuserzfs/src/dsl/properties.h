@@ -132,6 +132,9 @@ struct PoolContext {
     bool readOnlyImport = false;
     bool haveSpace = false;
     uint64_t adjustedPoolSize = 0;              // P of S20 §6.10
+    // Values kept in a filesystem's master node (S33 §3.2): version,
+    // normalization, utf8only, casesensitivity; nullopt when not a filesystem.
+    std::function<std::optional<uint64_t>(uint64_t dsObj, const std::string& prop)> zplValue;
 };
 
 struct PropValue {

@@ -15,6 +15,7 @@
 #include "userzfs.h"
 #include "userzfsd.h"
 
+#include <cstdlib>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>

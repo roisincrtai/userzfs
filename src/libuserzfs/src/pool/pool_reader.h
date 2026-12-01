@@ -84,6 +84,9 @@ struct PoolCandidate {
     std::vector<std::string> paths;   // devices that belong to it
     NvList config;               // assembled from the newest labels
     std::vector<std::string> problems;   // missing devices, guid-sum mismatch, ...
+    // Every readable device the import looked at, for finding the pool's
+    // auxiliary devices (cache) when they moved (S27 §5.3).
+    std::vector<std::string> searched;
 };
 
 // Reads the labels of each device spec (paths, files, ram:NAME).

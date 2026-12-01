@@ -12,6 +12,7 @@
 #include "platform/device.h"
 #include "pool/pool_reader.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>

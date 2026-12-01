@@ -52,6 +52,23 @@ void loadEngine(const Node& n, EngineSection& e) {
     e.cpuThreads = static_cast<unsigned>(n.getInt("cpu_threads", e.cpuThreads));
 }
 
+void loadTunables(const Node& n, std::vector<TunableSetting>& out) {
+    if (n.isNull()) return;
+    if (!n.isMap()) bad(n, "tunables: expected a mapping of tunable names to values");
+    for (const auto& [k, v] : n.entries()) {
+        if (!v.isScalar()) bad(v, "tunables." + k + ": expected a number or size");
+        TunableSetting t;
+        t.name = k;
+        t.line = v.line();
+        try {
+            t.value = v.asSize();   // plain numbers and sizes (4G)
+        } catch (const yaml::Error&) {
+            bad(v, "tunables." + k + ": expected a number or size");
+        }
+        out.push_back(t);
+    }
+}
+
 void loadRamDisks(const Node& n, std::vector<RamDiskSection>& out) {
     if (n.isNull()) return;
     if (!n.isSeq()) bad(n, "ramdisks: expected a list");
@@ -321,9 +338,10 @@ Config loadConfig(const std::string& path) {
         c.path = path;
         if (root.isNull()) return c;
         if (!root.isMap()) bad(root, "top level must be a mapping");
-        checkKeys(root, {"daemon", "engine", "ramdisks", "scan", "pools", "iscsi", "nbd", "smb"}, "top level");
+        checkKeys(root, {"daemon", "engine", "tunables", "ramdisks", "scan", "pools", "iscsi", "nbd", "smb"}, "top level");
         loadDaemon(root["daemon"], c.daemon);
         loadEngine(root["engine"], c.engine);
+        loadTunables(root["tunables"], c.tunables);
         loadRamDisks(root["ramdisks"], c.ramdisks);
         c.scan = stringList(root["scan"], "scan");
         loadPools(root["pools"], c.pools);

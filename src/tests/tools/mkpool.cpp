@@ -20,6 +20,9 @@
 //     prints the SHA-256 of every remaining volume, clone and snapshot
 //     under its final name.
 //
+//   mkpool --fs NAME DIR SIZE / --fs-manifest NAME DIR / --fs-reopen NAME DIR
+//     filesystems (mkpool_fs.cpp).
+//
 //   mkpool --reopen NAME DIR
 //     imports the pool in DIR (e.g. written by native ZFS since) read-write,
 //     writes into every volume, exports, prints the SHA-256 of each volume.
@@ -29,6 +32,8 @@
 #include "platform/device.h"
 #include "pool/pool_reader.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <map>
 #include <cstring>
@@ -291,7 +296,16 @@ int promoteScenario(const std::string& name, const std::string& layout, const st
     return 0;
 }
 
+int fsScenario(const std::string& name, const std::string& dir, uint64_t size);   // mkpool_fs.cpp
+int fsManifest(const std::string& name, const std::string& dir);
+int fsReopen(const std::string& name, const std::string& dir);
+int fsReplay(const std::string& name, const std::string& dir);
+
 int main(int argc, char** argv) {
+    if (argc == 5 && std::string(argv[1]) == "--fs") return fsScenario(argv[2], argv[3], parseSize(argv[4]));
+    if (argc == 4 && std::string(argv[1]) == "--fs-manifest") return fsManifest(argv[2], argv[3]);
+    if (argc == 4 && std::string(argv[1]) == "--fs-reopen") return fsReopen(argv[2], argv[3]);
+    if (argc == 4 && std::string(argv[1]) == "--fs-replay") return fsReplay(argv[2], argv[3]);
     if (argc == 4 && std::string(argv[1]) == "--reopen") return reopen(argv[2], argv[3]);
     if (argc == 4 && std::string(argv[1]) == "--reopen-snap") return reopen(argv[2], argv[3], true);
     if (argc == 7 && std::string(argv[1]) == "--promote")

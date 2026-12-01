@@ -293,6 +293,7 @@ Value PoolManager::info(const std::string& name) const {
     if (uzfs_pool_info(it->second, &text) != UZFS_OK) return Value();
     Value doc = fromLibJson(text);
     mergeScanStatus(doc, it->second);   // scan line, error counters, trim state
+    doc.set("l2cache", cacheDevicesOf(it->second));   // cache devices (zpool status)
     return doc;
 }
 
@@ -504,9 +505,25 @@ Value PoolManager::zfsCreate(const std::vector<std::string>& argv) {
             positional.push_back(a);
         }
     }
-    if (positional.size() != 1) return control::makeError("usage: zfs create -V size [-b blocksize] pool/volume", UZFS_EINVAL);
-    if (!volume) return control::makeError("creating filesystems is not supported yet (zfs create -V for volumes)", UZFS_ENOTSUP);
+    if (positional.size() != 1)
+        return control::makeError("usage: zfs create [-p] [-o prop=value]... pool/fs | zfs create -V size [-b blocksize] pool/volume", UZFS_EINVAL);
     const std::string& name = positional[0];
+    if (!volume) {   // a filesystem (S18 §6.6, S33 §5.2)
+        const std::string pool = name.substr(0, name.find('/'));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pools.find(pool);
+        if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+        if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
+        bool parents = std::find(argv.begin(), argv.end(), "-p") != argv.end();
+        std::vector<const char*> pv;
+        for (const auto& p : props) pv.push_back(p.c_str());
+        int rc = uzfs_fs_create(it->second, name.c_str(), pv.data(), pv.size(), parents ? 1 : 0);
+        if (rc != UZFS_OK) return libError(rc);
+        logInfo("pool", name + ": filesystem created");
+        Value r = Value::object();
+        r.set("created", name);
+        return control::makeOk(r);
+    }
     const std::string pool = name.substr(0, name.find('/'));
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_pools.find(pool);
@@ -536,6 +553,7 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
     if (sub == "create") return create(argv);
     if (auto r = zpoolScan(sub, argv)) return r;   // scrub, trim, clear, wait, history, events
     if (auto r = zpoolProps(sub, argv)) return r;  // get, set, upgrade
+    if (auto r = zpoolCache(sub, argv)) return r;  // add / remove cache devices
 
     if (sub == "destroy") {
         if (names.size() != 1) return control::makeError("usage: zpool destroy [-f] pool", UZFS_EINVAL);

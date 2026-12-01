@@ -2,6 +2,8 @@
 
 #include "pool_view.h"
 
+#include "properties.h"
+
 #include <algorithm>
 
 namespace userzfs::dsl {
@@ -98,6 +100,7 @@ Result<std::unique_ptr<PoolView>> PoolView::open(std::unique_ptr<pool::PoolReade
     v->m_name = v->m_reader->name();
     v->m_guid = v->m_reader->guid();
     v->m_blocks = std::make_unique<dmu::BlockReader>(*v->m_reader);
+    v->m_blocks->enableCache(v->m_guid, v->m_name);   // the ARC (cache/arc.h)
 
     // S08 §6.3 steps 2–3: the MOS and its object directory.
     auto mos = dmu::ObjectSet::open(*v->m_blocks, v->m_reader->uberblock().rootBp);
@@ -308,6 +311,7 @@ Result<std::unique_ptr<VolumeReader>> PoolView::openVolume(const std::string& na
     auto os = dmu::ObjectSet::open(*m_blocks, ds->rootBp);
     if (!os) return os.error();
     if ((*os)->type() != kObjsetTypeVolume) return makeError(UZFS_ECORRUPT, name + ": object set is not a volume");
+    (*os)->setCacheHints(cacheHints(*info));
     auto data = (*os)->dnode(kVolumeDataObject);   // S12 §5.1
     if (!data) return data.error();
     if (data->info().type != kVolumeDataType) return makeError(UZFS_ECORRUPT, name + ": object 1 is not volume data");
@@ -315,6 +319,29 @@ Result<std::unique_ptr<VolumeReader>> PoolView::openVolume(const std::string& na
     if (size == 0 || bs == 0 || size % bs != 0) return makeError(UZFS_ECORRUPT, name + ": invalid size or block size");
     auto vr = std::unique_ptr<VolumeReader>(new VolumeReader(std::move(*os), std::move(*data), size, bs));
     return vr;
+}
+
+// primarycache, secondarycache and prefetch of a dataset (S20); the
+// defaults (all) when a value cannot be read.
+cache::CacheHints PoolView::cacheHints(const DatasetInfo& info) {
+    cache::CacheHints h;
+    auto mos = props::readerFor(*this);
+    auto pc = props::contextFor(*this, *mos);
+    if (!pc) return h;
+    props::DatasetRef ref;
+    ref.name = info.name;
+    ref.dirObj = info.directory;
+    ref.dsObj = info.object;
+    ref.snapshot = info.kind == DatasetKind::Snapshot;
+    ref.volume = info.kind == DatasetKind::Volume || info.volumeSnapshot;
+    auto get = [&](const char* n, cache::Policy& out) {
+        auto L = props::lookupProperty(*mos, *pc, ref, n, true);
+        if (L && L->found && !L->value.isString) out = cache::policyFromValue(L->value.num);
+    };
+    get("primarycache", h.primary);
+    get("secondarycache", h.secondary);
+    get("prefetch", h.prefetch);
+    return h;
 }
 
 Result<void> VolumeReader::read(uint64_t offset, std::span<uint8_t> out) {

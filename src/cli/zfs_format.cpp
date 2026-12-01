@@ -2,6 +2,7 @@
 
 #include "zfs_format.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
@@ -381,6 +382,13 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
             std::printf("config:\n\n");
             std::vector<std::vector<std::string>> rows;
             printVdev(p.get("vdevs"), 0, p.get("name").asString(), rows, statusFlag(args, 't'));
+            if (!p.get("l2cache").items().empty()) {   // cache devices (L2ARC)
+                rows.push_back({"cache", "", "", "", "", ""});
+                for (const Value& c : p.get("l2cache").items())
+                    rows.push_back({"  " + c.get("path").asString(), c.get("state").asString(),
+                                    std::to_string(c.get("io_errors").asInt()), "0",
+                                    std::to_string(c.get("checksum_errors").asInt()), ""});
+            }
             std::vector<size_t> w{4, 5};
             for (const auto& row : rows) { w[0] = std::max(w[0], row[0].size()); w[1] = std::max(w[1], row[1].size()); }
             std::printf("\t%-*s  %-*s  %5s %5s %5s\n", int(w[0]), "NAME", int(w[1]), "STATE", "READ", "WRITE", "CKSUM");

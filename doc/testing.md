@@ -81,7 +81,10 @@ ZFS:
 - compressed, deduplicated, and encrypted datasets with known keys.
 
 The pool images and their expected content (checksums per volume, a `zdb`-style
-JSON dump of the structure) are stored compressed under `src/tests/golden/`. They
+JSON dump of the structure) are stored compressed under `testdata/golden/`
+(`pools/` from make-golden.sh, `fs-pools/` from make-native-fs.sh; binary
+fixtures never live under `src/`; the scripts that make them are in
+`src/tests/golden/`). They
 are produced by running the tools only, as black-box observation. Each image
 records the implementation version that made it.
 
@@ -182,21 +185,99 @@ committed txg with that txg's head contents and every DSL identity holds.
     and space accounting matches.
 - Failing seeds are saved and replayed as regression tests.
 
+## Disk corruption and faults
+
+Ordinary reads heal what they meet (S22 §5.6, last rule): when a copy fails
+its checksum or cannot be read and another copy or a raidz reconstruction is
+good, the block reader returns the good data and calls the pool's self-heal
+(`scan/selfheal.cpp`), which verifies the block as a scrub does
+(`scan/verify.cpp`), rewrites the bad copies in place, counts READ/CKSUM per
+vdev and posts the checksum/io events. A block with no good copy fails with
+`UZFS_ECKSUM` (EIO over NBD and iSCSI) and is filed in the error log: the
+scrub log while a scrub runs, else `errlog_last` in the next txg.
+
+`src/tests/unit/test_corruption.cpp` (`corruption_*`, RAM and file devices;
+seeded, `UZT_SEED` to vary, `UZT_LONG=1` for many more iterations):
+
+| Test | What |
+|---|---|
+| `selfheal_read_*` | mirror, raidz1, raidz3: data copies damaged on the read path are correct when read, rewritten on disk before any scrub, counted; the scrub then finds nothing |
+| `unrecoverable_read_is_logged` | a single-copy block lost: reads fail (never wrong data), counted, in the error log, persisted across export/import |
+| `targeted_*` | stripe, mirror, 3-way mirror, raidz1/2/3: one block of each class (data, indirect, dnode, objset, ZAP, space map, deadlist/bpobj, other MOS objects) with bit flips, sector garbage or zeros, within redundancy (vdev redundancy or ditto copies) or beyond it |
+| `random_*` | random damage anywhere (labels, rings, metadata, data, free space) on up to `p` devices; one mirror run on files |
+| `labels_*` | 1–4 labels of a device damaged (nvlist area only, or with the ring): import uses the good ones and rewrites them; all four lost = missing device (stripe: refused) |
+| `uberblocks_*` | newest 0–2 uberblocks damaged on every device (plus device 0 only): import falls back to the older txg with exactly its contents, writes, scrubs clean |
+| `device_*` | data areas of `p` devices zeroed (scrub rewrites them), whole devices zeroed or missing (degraded import, reads correct, writable, re-import) |
+| `torn_writes_*` | power cut with every unflushed write lost, applied or torn at a sector boundary; the pool imports at a committed txg with its contents, scrubs clean |
+
+After every damage within redundancy: all reads correct, the first scrub
+finds no unrecoverable block, a second scrub repairs nothing, the DSL
+invariants hold. Beyond redundancy: no crash, no wrong data, the loss is
+reported (or the import refused). Results (macOS, RAM disks): default run
+31 tests in about 75 s; `UZT_LONG=1` (920 targeted runs, 380 random-damage
+runs, 240 power cuts with 4635 torn writes) all pass.
+
+The product case `corruption.sh` does the same through `userzfsd`: file vdevs
+of a mirror and a raidz1 pool are overwritten while the volumes are served
+over NBD; reads stay correct, `zpool status` shows the CKSUM counts,
+`zpool scrub` repairs, `zpool clear` resets, a second scrub is clean, and a
+raidz1 device missing at import gives a DEGRADED pool that still serves the
+right data.
+
 ## Fuzzing
 
-libFuzzer targets for:
+libFuzzer targets (`src/tests/fuzz`, build option `USERZFS_FUZZ=ON` with
+clang, normally with `USERZFS_SANITIZE=address,undefined`):
 
-- nvlist decoding;
-- label parsing;
-- uberblock selection;
-- block-pointer decoding;
-- ZAP leaf parsing;
-- space map decoding;
-- send-stream parsing;
-- decompressors.
+| Target | Input |
+|---|---|
+| `fuzz_nvlist` | packed nvlists, both encodings; what decodes must round-trip |
+| `fuzz_label` | a label nvlist area (checksum made valid), read from a RAM device, grouped by `findPools`, vdev tree built |
+| `fuzz_uberblock` | ring slots (checksums made valid), decoded and ordered |
+| `fuzz_blkptr` | a block pointer plus the bytes its DVAs read: decode, encode, the verified read path (gangs, embedded, decompression) |
+| `fuzz_zap` | micro and fat ZAP blocks |
+| `fuzz_spacemap` | space map entries |
+| `fuzz_decompress` | lzjb, gzip, zle, lz4, zstd at any size, with a guard band |
+| `fuzz_dnode` | dnode blocks and DSL records in bonus buffers |
 
-Corpora start from the golden pools. The rule is that corrupted input yields
-an error, never a crash or a hang.
+`src/tests/fuzz/run-fuzz.sh BUILD SECONDS` seeds the corpora from the golden
+pools (`fuzz_corpus` walks each pool image) and runs every target. The rule
+is that corrupted input yields an error, never a crash or a hang. Send-stream
+parsing gets its target with the stream code (M10).
+
+First campaign (macOS, ASan+UBSan, about 5.5 minutes per target): nvlist
+11.0 M executions, label 50 k, uberblock 845 k, block pointer 76 k, ZAP
+2.3 M, space map 9.9 M, decompress 659 k, dnode 4.8 M. It found two bugs,
+both fixed: XDR-encoded 8- and 16-bit nvlist values kept the whole 32-bit
+word (S01 §4: the low-order bits), so they changed when packed again; and a
+label whose `vdev_children` or top-level `id` was huge made configuration
+assembly build placeholders without end (now bounded at 65 536).
+
+## Memory: leaks, sanitizers, soak
+
+- **macOS:** `src/tests/tools/leaks-check.sh BUILD` runs the unit tests and
+  two `userzfsd` scenarios (pool and dataset administration; NBD writes,
+  snapshots, damage, scrub, rollback) under `leaks --atExit` with
+  `MallocStackLogging`; any leak fails it.
+- **Sanitizers:** `-DUSERZFS_SANITIZE=address,undefined` builds the whole
+  tree with AddressSanitizer (LeakSanitizer at exit) and UBSan, errors fatal.
+  Run with `ASAN_OPTIONS=detect_leaks=1:log_path=DIR/asan` so reports from
+  daemons started by the product cases are kept;
+  `LSAN_OPTIONS=suppressions=src/tests/fuzz/lsan.supp` hides only
+  libFuzzer's own allocations.
+- **Soak:** `src/tests/tools/soak.sh BUILD MINUTES` serves a mirror and a
+  raidz1 volume over NBD with continuous writes (one NBD connection per
+  write), snapshots taken and destroyed, and scrubs, sampling the daemon's
+  RSS every 10 s with `zfs_arc_max` held at 32 MiB; it fails when the RSS of
+  the last quarter exceeds the post-warm-up sample by more than 64 MiB.
+
+Results on macOS: `leaks` finds no leak in the unit tests or the daemon
+scenarios; the ASan/UBSan/LSan build passes the unit suite and the product
+cases with no report. The first 30-minute soak grew from 91 MB to 464 MB:
+the NBD and control servers kept every finished connection thread unjoined,
+and each kept its stack (invisible to `leaks`). With finished threads joined
+by the accept loops the RSS stays at 47–54 MB for 30 minutes (28 000 NBD
+writes, 1 400 snapshots, 140 scrubs; growth −1.8 MB).
 
 ## End to end with the target
 

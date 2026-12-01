@@ -1,4 +1,4 @@
-// golden_unpack — writes a golden pool's vdevs (src/tests/golden/pools/<pool>/
+// golden_unpack — writes a golden pool's vdevs (testdata/golden/pools/<pool>/
 // vdevs/*.uzs, see golden/pack-golden.py) as sparse image files.
 //
 //   golden_unpack POOLDIR OUTDIR      -> OUTDIR/d0.img, d1.img, ...

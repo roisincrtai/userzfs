@@ -25,6 +25,12 @@
 #include <vector>
 
 namespace userzfs::scan { class ScanEngine; class TrimEngine; }   // scan/scrub.h, scan/trim.h
+namespace userzfs::zpl {   // zpl/zpl.h, zpl/zil.h
+class Filesystem;
+struct FsParams;
+struct ZilHeader;
+enum class SetattrConvention;
+}
 
 namespace userzfs::dsl {
 
@@ -66,6 +72,41 @@ private:
     uint64_t m_serial;             // the catalog entry this handle was opened on
 };
 
+// A filesystem (or a filesystem snapshot, read-only) open for the file
+// layer (zpl/zpl.h; writable_fs.cpp).  Calls may come from several threads;
+// they serialise on the pool, and each modifying call is done in the open
+// txg (one operation, one txg).
+class WritableFilesystem {
+public:
+    ~WritableFilesystem();
+    const std::string& name() const { return m_name; }
+    bool readOnly() const { return m_readOnly; }
+    // Runs `fn` on the filesystem under the pool lock.  `modifies`: fn
+    // changes the filesystem; `bytes` of new data count against the space a
+    // dataset may still take (S20 §6.10) and the dirty-data limit.
+    Result<void> run(const std::function<Result<void>(zpl::Filesystem&)>& fn, bool modifies, uint64_t bytes = 0);
+    // Durability of everything done so far (fsync): commits the open txg
+    // (no intent log is written, S17 §5.7).
+    Result<void> commit();
+    // Space: total and available bytes of the dataset, used bytes.
+    struct Space {
+        uint64_t used = 0, available = 0, referenced = 0;
+    };
+    Result<Space> space();
+
+private:
+    friend class WritablePool;
+    WritableFilesystem(WritablePool& pool, std::string name, uint64_t serial, bool ro);
+    WritablePool* m_pool;
+    std::string m_name;
+    uint64_t m_serial;
+    bool m_readOnly;
+    std::unique_ptr<zpl::Filesystem> m_fs;
+    uint64_t m_instance = 0, m_propGen = ~uint64_t(0);
+    std::unique_ptr<dmu::ObjectSet> m_snapOs;           // snapshots: read through the read-only adapter
+    std::unique_ptr<write::ObjectWriter> m_snapObjects;
+};
+
 class WritablePool {
 public:
     ~WritablePool();
@@ -91,8 +132,19 @@ public:
     Result<void> createVolume(const std::string& name, uint64_t volsize, uint32_t volblocksize);
     Result<std::unique_ptr<WritableVolume>> openVolume(const std::string& name, bool readOnly);
     // zfs destroy of a volume or a volume clone without snapshots (S19 §5.7,
-    // §5.8 in one txg).
+    // §5.8 in one txg); filesystems too (no snapshots, no children).
     Result<void> destroyVolume(const std::string& name);
+
+    // --- filesystems (writable_fs.cpp; S18 §6.6, S33 §5.2) ---------------
+    struct FilesystemOptions {
+        std::vector<std::pair<std::string, std::string>> props;   // -o; normalization, utf8only, casesensitivity included
+        bool parents = false;                                      // -p
+    };
+    Result<void> createFilesystem(const std::string& name, const FilesystemOptions& opts);
+    // A filesystem head (readOnly as asked) or a filesystem snapshot (always
+    // read-only).  A head whose intent log holds records that were never
+    // replayed opens read-only only (S17 §5.5).
+    Result<std::unique_ptr<WritableFilesystem>> openFilesystem(const std::string& name, bool readOnly);
     // zfs snapshot ds@s (S18 §6.10, S19 §5.5).
     Result<void> createSnapshot(const std::string& name);
     // Several snapshots in one txg (§6.10.7): all are checked first, then
@@ -147,6 +199,8 @@ public:
     Result<std::vector<NvList>> history();
     // The scrub (S22) and trim (S23) engines; they live as long as the pool.
     scan::ScanEngine& scanEngine() { return *m_scan; }
+    // The pool's cache domain (ARC buffers, prefetch streams, cache devices).
+    cache::Domain* cacheDomain() { return m_blocks ? m_blocks->cache() : nullptr; }
     scan::TrimEngine& trimEngine() { return *m_trim; }
 
     // --- properties (S20; property_writer.cpp) ---------------------------
@@ -170,12 +224,24 @@ public:
     // never activating any beyond the activate-on-enable ones.  Returns the
     // short names newly enabled.
     Result<std::vector<std::string>> upgradeFeatures();
+
+    // --- cache devices (S27; l2cache.cpp) --------------------------------
+    // zpool add POOL cache DEV...: auxiliary labels (S27 §3.2), the MOS
+    // `l2cache` list (§3.1) rewritten in one txg, then each device opened
+    // for the ARC (header, rebuild; §5.1, §5.3).  A device with a pool
+    // member label needs `force`.
+    Result<void> addCacheDevices(const std::vector<std::string>& specs, bool force);
+    // zpool remove POOL DEV of a cache device, by path, last path component
+    // or GUID (§5.2): the list is rewritten, the device's labels and header
+    // are left alone.
+    Result<void> removeCacheDevice(const std::string& spec);
     // Feature short name -> "disabled" / "enabled" / "active".
     std::vector<std::pair<std::string, std::string>> featureStates();
 
 private:
     class PropMos;   // properties' MOS reader (property_writer.cpp)
     friend class WritableVolume;
+    friend class WritableFilesystem;
     friend struct RenamePromote;   // rename_promote.cpp
     friend class scan::ScanEngine;   // scan/scrub.cpp
     friend class scan::TrimEngine;   // scan/trim.cpp
@@ -207,6 +273,12 @@ private:
         inline static std::atomic<uint64_t> s_nextSerial{1};
         uint64_t serial = s_nextSerial++;
         uint64_t volsize = 0;   // volumes: current size once known (property_writer.cpp)
+        // Filesystems (writable_fs.cpp): an intent log with records never
+        // replayed (S17 §5.5) blocks writes; the delete queue is drained
+        // on the first modification after import (S33 §5.4).
+        bool zilBlocked = false;
+        std::string zilDetail;
+        bool drained = false;
     };
     // The entry a volume handle was opened on, under its current name
     // (updates `name`); null when it is gone (rename_promote.cpp).
@@ -287,11 +359,39 @@ private:
     int64_t m_mosUsed = 0, m_mosComp = 0;
     bool m_adminDirty = false;     // DSL changes in the open txg
     bool m_exported = false;
+    // --- filesystems (writable_fs.cpp) ---
+    uint64_t m_propGeneration = 0;   // bumped by refreshPolicies (property changes)
+    Result<zpl::FsParams> fsParamsLocked(Dataset& d);
+    std::optional<uint64_t> zplPropertyLocked(uint64_t dsObj, const std::string& prop);
+    // userquota@… / userused@… and the other S37 names (writable_fs.cpp):
+    // nullopt when `name` is not one of them.
+    std::optional<Result<props::PropValue>> quotaPropertyGetLocked(Dataset& d, const std::string& name);
+    std::optional<Result<void>> quotaPropertySetLocked(Dataset& d, const std::string& name, const std::string& value);
+    Result<uint64_t> propertyNumberLocked(Dataset& d, const std::string& name);   // property_writer.cpp
+    // --- intent logs (intent_log.cpp; S17 §5.4–5.6) ---
+    std::function<Result<std::vector<uint8_t>>(const format::BlockPointer&)> rawLogReader();
+    zpl::SetattrConvention setattrConventionLocked();
+    Result<uint64_t> claimIntentLogsLocked();   // returns the highest birth claimed
+    Result<void> freeIntentLogBlocksLocked(const zpl::ZilHeader& h);
+    Result<void> deactivateZilSaXattrLocked(uint64_t dsObj);
+    Result<void> destroyIntentLogLocked(Dataset& d, bool keepFirst);
+    Result<void> replayIntentLogLocked(Dataset& d, zpl::Filesystem* fs);
+    Result<void> prepareForWriteLocked(Dataset& d, zpl::Filesystem* fs);
+    Result<void> resetIntentLogHeaderLocked(Dataset& d);
+    Result<void> freeLogOfRootLocked(const format::BlockPointer& rootBp);
+    void applyAccountingMode(Dataset& d);
+    Result<void> createFilesystemLocked(const std::string& name, const FilesystemOptions& opts);
     uint64_t m_state = 0;          // pool state written to the config (0 active, 1 exported)
     std::string m_hostname;
 
     // --- properties (property_writer.cpp) ---
     std::string m_cachefile;       // pool `cachefile` (never stored, S20 §6.14)
+    // --- cache devices (l2cache.cpp) ---
+    std::vector<NvList> m_l2cache;   // the MOS l2cache list (S27 §3.1)
+    uint64_t m_l2cacheObj = 0;
+    std::vector<std::string> m_searchedDevices;   // devices the import looked at (cache devices that moved)
+    void loadCacheDevices();          // import: open the listed devices (failures never fail the import)
+    Result<void> writeL2cacheLocked();
     uint64_t m_loadGuid = 0;
     props::PoolContext propContext();
     props::DatasetRef propRef(Dataset& d);

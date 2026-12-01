@@ -16,6 +16,7 @@
 #include "platform/device.h"
 #include "pool/pool_reader.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <map>

@@ -3,6 +3,7 @@
 // S18 §5).  The write rules are in property_writer.cpp.
 
 #include "properties.h"
+#include "../zpl/zpl.h"
 
 #include "pool_view.h"
 #include "../codec/features.h"
@@ -93,6 +94,30 @@ std::vector<PropDef> buildTable() {
     ro("numclones", K::Number, Sn, Fmt::Plain, true);
     // Kept in the master node (S33) or the key object (S28): reported, never
     // set here.  volblocksize is fixed at creation (S12).
+    // The filesystem's master node (S33 §3.2, S20 §5.2): set at creation only.
+    {
+        PropDef d{"version", K::Number, F | Sn, C::Once, S::Elsewhere, 5};
+        d.settable = false;
+        t.push_back(d);
+    }
+    {
+        PropDef d{"utf8only", K::Index, F | Sn, C::Once, S::Elsewhere, 0};
+        d.names = boolNames();
+        d.settable = false;
+        t.push_back(d);
+    }
+    {
+        PropDef d{"normalization", K::Index, F | Sn, C::Once, S::Elsewhere, 0};
+        d.names = {{"none", 0}, {"formD", 16}, {"formKD", 32}, {"formC", 80}, {"formKC", 96}};
+        d.settable = false;
+        t.push_back(d);
+    }
+    {
+        PropDef d{"casesensitivity", K::Index, F | Sn, C::Once, S::Elsewhere, 0};
+        d.names = {{"sensitive", 0}, {"insensitive", 1}, {"mixed", 2}};
+        d.settable = false;
+        t.push_back(d);
+    }
     {
         PropDef d{"volblocksize", K::Number, V, C::Once, S::Elsewhere, 16384};
         d.fmt = Fmt::Size;
@@ -388,7 +413,7 @@ const std::vector<std::string_view>& allOrder() {
         "type", "creation", "used", "available", "referenced", "compressratio", "mounted", "origin", "quota",
         "reservation", "recordsize", "mountpoint", "sharenfs", "volsize", "volblocksize", "checksum", "compression",
         "atime", "devices", "exec", "setuid", "readonly", "zoned", "snapdir", "aclmode", "aclinherit", "createtxg",
-        "canmount", "xattr", "copies", "vscan", "nbmand", "sharesmb", "refquota", "refreservation", "guid",
+        "canmount", "xattr", "copies", "version", "utf8only", "normalization", "casesensitivity", "vscan", "nbmand", "sharesmb", "refquota", "refreservation", "guid",
         "primarycache", "secondarycache", "defer_destroy", "userrefs", "usedbysnapshots", "usedbydataset",
         "usedbychildren", "usedbyrefreservation", "logbias", "objsetid", "dedup", "mlslabel", "sync", "dnodesize",
         "refcompressratio", "written", "clones", "logicalused", "logicalreferenced", "volmode", "filesystem_limit",
@@ -836,6 +861,14 @@ Result<std::vector<PropValue>> getDatasetProperties(MosReader& inner, const Pool
             emitNum(p, d.volblocksize, d.volblocksize == p.defNum ? "default" : "-");
             return true;
         }
+        if (n == "version" || n == "utf8only" || n == "normalization" || n == "casesensitivity") {
+            std::optional<uint64_t> v;
+            if (pc.zplValue) v = pc.zplValue(d.dsObj, n);
+            if (!v) return false;   // not a filesystem (or its master node cannot be read)
+            if (p.kind == Kind::Index) emit(n, indexName(p, *v), indexName(p, *v), "-");
+            else emitNum(p, *v, "-");
+            return true;
+        }
         if (p.store == Store::Elsewhere) {   // encryption and key properties: not encrypted
             if (p.kind == Kind::Index) emit(n, indexName(p, p.defNum), indexName(p, p.defNum), "default");
             else emitNum(p, p.defNum, "default");
@@ -1116,6 +1149,22 @@ Result<PoolContext> contextFor(PoolView& view, MosReader& mos) {
     auto o = originSnapOf(mos);
     if (!o) return o.error();
     pc.originSnap = *o;
+    PoolView* v = &view;
+    pc.zplValue = [v](uint64_t dsObj, const std::string& prop) -> std::optional<uint64_t> {
+        auto dn = v->mos().dnode(dsObj);
+        if (!dn) return std::nullopt;
+        auto rec = DatasetRecord::decode(dn->info().bonus, dn->info().order);
+        if (!rec || rec->rootBp.isHole()) return std::nullopt;
+        auto os = dmu::ObjectSet::open(v->blocks(), rec->rootBp);
+        if (!os || (*os)->type() != 2) return std::nullopt;
+        auto objs = zpl::readOnlyObjects(**os);
+        zpl::FsParams p;
+        p.readOnly = true;
+        p.poolVersion = v->version();
+        auto fs = zpl::Filesystem::open(*objs, p);
+        if (!fs) return std::nullopt;
+        return zpl::masterNodeProperty(**fs, prop);
+    };
     return pc;
 }
 

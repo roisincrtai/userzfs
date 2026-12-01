@@ -15,6 +15,7 @@
 #include "vdev/raidz.h"
 #include "vdev/vdev.h"
 
+#include <algorithm>
 #include <cstring>
 #include <random>
 

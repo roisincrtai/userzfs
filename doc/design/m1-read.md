@@ -65,7 +65,7 @@ Decoders take that order as an argument and never assume the host's.
 
 - **Unit tests** (`src/tests/unit/test_*.cpp`) use synthetic structures
   built from the spec's tables and vectors.
-- **Golden-pool tests** load the reference pools from `src/tests/golden/pools/`
+- **Golden-pool tests** load the reference pools from `testdata/golden/pools/`
   (made by stock OpenZFS in a Linux VM: `golden/make-golden.sh`, packed by
   `golden/pack-golden.py`) into sparse RAM disks with `uzt::loadGolden`. They
   check the results against the recorded `zfs-list.tsv`, `volumes.sha256` and

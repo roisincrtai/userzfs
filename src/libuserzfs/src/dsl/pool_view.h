@@ -79,6 +79,8 @@ public:
     Result<std::vector<DatasetInfo>> datasets();
     Result<DatasetInfo> dataset(const std::string& name);
     Result<std::unique_ptr<VolumeReader>> openVolume(const std::string& name);
+    // The dataset's cache policies (primarycache, secondarycache, prefetch).
+    cache::CacheHints cacheHints(const DatasetInfo& info);
 
 private:
     PoolView() = default;

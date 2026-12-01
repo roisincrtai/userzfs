@@ -6,6 +6,8 @@
 
 namespace userzfs::zap {
 
+std::string textPrepare(std::string_view name, uint64_t flags);   // text_prep.cpp (S35 §5.2)
+
 namespace {
 
 // S11 §5.1.1: the reflected CRC-64 table for P = 0xC96C5795D7870F42.
@@ -45,9 +47,8 @@ Result<std::string> zapPrepareName(std::string_view name, uint64_t normFlags) {
         const auto c = static_cast<uint8_t>(ch);
         // S11 §5.2: the hashed form ends at the first NUL.
         if (c == 0) break;
-        // Non-ASCII characters need the Unicode case and normalisation tables
-        // (S35), which are not implemented yet.
-        if (c >= 0x80) return makeError(UZFS_ENOTSUP, "ZAP name normalisation of non-ASCII names is not supported");
+        // Non-ASCII names: the full transform of S35 §5.2.
+        if (c >= 0x80) return textPrepare(name, normFlags);
         // ASCII: step 2 maps a-z to A-Z, step 2b (bit 0x04) A-Z to a-z
         // (S11 §5.2).  Every normalisation form leaves pure-ASCII keys
         // unchanged (S11 §5.2 "ASCII keys"), so step 3 is the identity here.

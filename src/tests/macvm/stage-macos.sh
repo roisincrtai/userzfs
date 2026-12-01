@@ -15,5 +15,6 @@ for t in "$BUILD"/cmake/tests/*; do [[ -f "$t" && -x "$t" ]] && cp -f "$t" "$STA
 cp -R "$BUILD/UserZFS.app" "$STAGE/"
 cp -R "$SRC/share" "$STAGE/src/"
 rsync -a "$SRC/src/tests" "$STAGE/src/src/"
+rsync -a "$SRC/testdata" "$STAGE/src/"   # binary test fixtures (golden pools)
 /bin/cp -f "$0" "$(dirname "$0")/macos-run-tests.sh" "$(dirname "$0")/macos-raw-server.sh" "$(dirname "$0")/macos-native-import.sh" "$STAGE/"
 echo "staged $(du -sh "$STAGE" | cut -f1) in $STAGE"

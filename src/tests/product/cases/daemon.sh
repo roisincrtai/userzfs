@@ -111,7 +111,7 @@ if port_open "$PORT"; then ok "iSCSI portal accepts TCP connections"; else bad "
 
 expect "smb status" 0 "$CLI" -s "$SOCK" smb status
 contains "share listed" "data"
-contains "dataset share reports the filesystem engine missing" "filesystem datasets are not available yet"
+contains "dataset share reports its pool missing" "pool tank is not imported"
 
 expect "zpool list with no imported pools" 0 "$CLI" -s "$SOCK" zpool list
 contains "zpool list wording" "no pools available"

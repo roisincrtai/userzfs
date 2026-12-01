@@ -11,6 +11,7 @@
 #include "space/space_manager.h"
 #include "write/object_writer.h"
 
+#include <algorithm>
 #include <map>
 #include <set>
 

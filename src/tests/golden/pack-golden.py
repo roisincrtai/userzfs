@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # pack-golden.py — turns the output of make-golden.sh into the files kept in
-# the repository (src/tests/golden/pools/).
+# the repository (testdata/golden/pools/ of the userzfs repository).
 #
 #   pack-golden.py OUTDIR [POOLSDIR]
 #
@@ -57,7 +57,7 @@ def main():
         print(__doc__ or "usage: pack-golden.py OUTDIR [POOLSDIR]", file=sys.stderr)
         sys.exit(2)
     src = sys.argv[1]
-    dst = sys.argv[2] if len(sys.argv) == 3 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "pools")
+    dst = sys.argv[2] if len(sys.argv) == 3 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "testdata", "golden", "pools")
     os.makedirs(dst, exist_ok=True)
     for pool in sorted(os.listdir(src)):
         pdir = os.path.join(src, pool)

@@ -6,6 +6,7 @@
 // returns the new root block pointer.
 #pragma once
 
+#include "../cache/policy.h"
 #include "../dmu/block_reader.h"
 #include "../dmu/objset.h"
 #include "../space/space_manager.h"
@@ -33,7 +34,11 @@ public:
         uint8_t compressionLevel = 0;     // zstd level code (S04 §9.1); 0 = level 3
         int copies = 1;
         ByteOrder order = ByteOrder::Little;
+        cache::Policy primaryCache = cache::Policy::All;   // whether the written block enters the ARC
     };
+    // The pool's cache domain: written blocks populate the ARC, freed ones
+    // leave it (cache/arc.h).  Null: no cache.
+    void setCache(cache::Domain* domain) { m_cache = domain; }
     // Writes `logical` (lsize bytes) in txg `txg`; an all-zero data block is
     // written as a hole (S07) unless it is metadata.
     Result<format::BlockPointer> write(std::span<const uint8_t> logical, const Params& p, uint64_t txg);
@@ -82,6 +87,7 @@ private:
 
     vdev::Vdev& m_root;
     space::SpaceManager& m_space;
+    cache::Domain* m_cache = nullptr;
     uint64_t m_unfreed = 0;
     Born m_born;
     void noteBorn(uint8_t checksum, uint8_t compression, uint64_t lsize) {
@@ -127,6 +133,46 @@ public:
         (void)object, (void)type;
         return makeError(UZFS_ENOTSUP, "setObjectType not supported by this object writer");
     }
+
+    // --- filesystem objects (S10 §2.4 large dnodes, §2.2 spill; S33 §5.6.1) ---
+    struct ObjectSpec {
+        uint8_t type = 0;
+        uint32_t dataBlockSize = 512;
+        uint8_t bonusType = 0;
+        uint16_t bonusLength = 0;
+        uint8_t indirectShift = 17;
+        uint8_t slots = 1;          // dnode size / 512 (1 … 32)
+        uint8_t nblkptr = 0;        // 0: as many as the bonus leaves room for (at most 3)
+    };
+    // Allocates `slots` free slots inside one dnode block and creates the
+    // object there; `maxObject` bounds the number (S33 §5.6.1, Q4).
+    virtual Result<uint64_t> createObjectSpec(const ObjectSpec& spec, uint64_t maxObject = (uint64_t(1) << 48) - 1) {
+        (void)spec, (void)maxObject;
+        return makeError(UZFS_ENOTSUP, "createObjectSpec not supported by this object writer");
+    }
+    // The same at a given number (intent-log replay, S17 §5.5.1).
+    virtual Result<void> createObjectSpecAt(uint64_t object, const ObjectSpec& spec) {
+        (void)object, (void)spec;
+        return makeError(UZFS_ENOTSUP, "createObjectSpecAt not supported by this object writer");
+    }
+    // The spill block's contents (S10 §2.2; empty when the object has none).
+    virtual Result<std::vector<uint8_t>> spill(uint64_t object) {
+        (void)object;
+        return makeError(UZFS_ENOTSUP, "spill blocks not supported by this object writer");
+    }
+    // Replaces the spill block (a multiple of 512 bytes, 512 … 131072); an
+    // empty span removes it.  The bonus room shrinks by 128 bytes while a
+    // spill pointer exists, so a caller sets the spill before a bonus that
+    // depends on it.
+    virtual Result<void> setSpill(uint64_t object, std::span<const uint8_t> data) {
+        (void)object, (void)data;
+        return makeError(UZFS_ENOTSUP, "spill blocks not supported by this object writer");
+    }
+    // Changes the bonus type (S34 §5.7: a legacy znode becomes SA).
+    virtual Result<void> setBonusType(uint64_t object, uint8_t bonusType) {
+        (void)object, (void)bonusType;
+        return makeError(UZFS_ENOTSUP, "setBonusType not supported by this object writer");
+    }
 };
 
 class WritableObjectSet : public ObjectWriter {
@@ -170,6 +216,9 @@ public:
         // hole indirect block with a birth inherit it (rule 3) either way,
         // since such holes exist only where the feature is active.
         bool holeBirth = false;
+        // primarycache / secondarycache / prefetch of the dataset (S20):
+        // applied to this set's reads, and primarycache to its writes.
+        cache::CacheHints cache;
     };
     virtual void setPolicy(const Policy& policy) = 0;
     virtual const Policy& policy() const = 0;
@@ -180,11 +229,36 @@ public:
     // MACs, the user/group/project-used dnodes of V2/V3 roots) are kept as
     // they were.
     virtual Result<void> setRootSize(uint64_t lsize) = 0;
-    // Object-set flags of the root (S09 §3.3).  When any of bits 0–2 is set
-    // (accounting complete) the objects cannot be modified: keeping the
-    // accounting objects complete (S03 §10.4.13, S37) is not implemented, so
-    // every object change returns UZFS_ENOTSUP.
+    // Object-set flags of the root (S09 §3.3).  A set whose flags say that
+    // accounting is complete can be modified only once setAccounting() has
+    // said which accounting the pool keeps (S37 §6): until then every object
+    // change returns UZFS_ENOTSUP.
     virtual uint64_t rootFlags() const = 0;
+    virtual void setRootFlags(uint64_t flags) = 0;
+
+    // User/group/project accounting kept by sync (S37 §4.3, §6): every
+    // ordinary dnode written gets dnode flag bit 1 (and 3 with object
+    // counts), and the deltas of the dnode states are applied to the used
+    // objects 2^64−1, −2 (and −3 with project accounting, which needs a
+    // 4096-byte root), creating them when needed.  Filesystems only.
+    struct AccountingMode {
+        bool space = false;     // pool version ≥ 15
+        bool objects = false;   // userobj_accounting enabled
+        bool project = false;   // project_quota enabled (root 4096 bytes)
+        bool operator==(const AccountingMode&) const = default;
+    };
+    virtual void setAccounting(const AccountingMode& mode) = 0;
+    virtual AccountingMode accounting() const = 0;
+    // Whether a dnode with extra slots was written since the last take
+    // (per-dataset feature large_dnode, S18 §6.8).
+    virtual bool takeLargeDnodeWritten() = 0;
+    // The intent-log header (S17 §2.1): 192 bytes of the root, in order().
+    virtual std::vector<uint8_t> intentLogHeader() const = 0;
+    // Replaces it (claim, replay, destroy, reset: S17 §5.4–5.6); the root is
+    // rewritten by the next sync.
+    virtual void setIntentLogHeader(std::span<const uint8_t> header) = 0;
+    // A number unique to this instance (caches keyed by an object set).
+    virtual uint64_t instanceId() const = 0;
 
     // What happens to a block killed by sync (replaced or freed).  Default:
     // BlockWriter::free.  The DSL installs its own handler for datasets with

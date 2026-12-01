@@ -20,7 +20,7 @@ echo "userzfsd runs as: $(ps -o user= -C userzfsd)"
 c zpool import
 c zpool import -o readonly=on g-raidz1
 c zpool status g-raidz1
-N=/mnt/macvm/userzfs/src/tests/golden/pools/g-raidz1/zfs-list.tsv
+N=/mnt/macvm/userzfs/testdata/golden/pools/g-raidz1/zfs-list.tsv
 awk -F'\t' '{print $1"\t"$2"\t"$3"\t"$5"\t"$6"\t"$7"\t"$10}' $N | sort > $W/native
 c zfs list -H -p -t all -o name,type,used,refer,volsize,volblocksize,origin -r g-raidz1 | sort > $W/ours
 if cmp -s $W/native $W/ours; then echo "RESULT: zfs list from raw block devices matches native ZFS ($(wc -l < $W/ours) datasets)"; else echo "RESULT: MISMATCH"; diff $W/native $W/ours; fi

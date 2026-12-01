@@ -8,6 +8,7 @@
 #include <list>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace userzfs::daemon {
 
@@ -34,6 +35,7 @@ private:
     std::thread m_acceptThread;
     std::mutex m_mutex;
     std::list<std::thread> m_clients;
+    std::vector<std::thread::id> m_done;   // finished clients, joined by the accept loop
     std::list<int> m_clientFds;
 };
 

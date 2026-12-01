@@ -426,6 +426,15 @@ Result<std::string> xdrReadString(Reader& r, size_t limit) {
 
 Result<NvList> xdrReadBody(Reader& r, size_t limit, int depth);
 
+// S01 §4: an 8- or 16-bit value travels in a 32-bit XDR word; its value is
+// the low-order bits (sign-extended for signed types), as the native form keeps.
+int64_t xdrNarrowSigned(uint32_t word, int width) {
+    return width == 1 ? int64_t(int8_t(word)) : width == 2 ? int64_t(int16_t(word)) : int64_t(int32_t(word));
+}
+uint64_t xdrNarrowUnsigned(uint32_t word, int width) {
+    return width == 1 ? uint64_t(uint8_t(word)) : width == 2 ? uint64_t(uint16_t(word)) : uint64_t(word);
+}
+
 Result<void> xdrReadValue(Reader& r, size_t limit, NvPair& p, uint32_t nelem, int depth) {
     TypeInfo ti = typeInfo(p.type);
     auto need = [&](size_t n) -> bool { return r.pos() <= limit && limit - r.pos() >= n; };
@@ -437,7 +446,7 @@ Result<void> xdrReadValue(Reader& r, size_t limit, NvPair& p, uint32_t nelem, in
             p.value = int64_t(r.u64());
         } else {
             if (!need(4)) return corrupt("truncated value");
-            int64_t v = int32_t(r.u32());
+            int64_t v = xdrNarrowSigned(r.u32(), ti.width);
             if (p.type == NvType::BooleanValue && v != 0 && v != 1) return corrupt("invalid boolean value");
             p.value = v;
         }
@@ -448,7 +457,7 @@ Result<void> xdrReadValue(Reader& r, size_t limit, NvPair& p, uint32_t nelem, in
             p.value = r.u64();
         } else {
             if (!need(4)) return corrupt("truncated value");
-            p.value = uint64_t(r.u32());
+            p.value = xdrNarrowUnsigned(r.u32(), ti.width);
         }
         return {};
     case Kind::Dbl: {
@@ -491,12 +500,12 @@ Result<void> xdrReadValue(Reader& r, size_t limit, NvPair& p, uint32_t nelem, in
         if (ti.kind == Kind::SignedArr) {
             std::vector<int64_t> v;
             v.reserve(nelem);
-            for (uint32_t i = 0; i < nelem; ++i) v.push_back(ew == 8 ? int64_t(r.u64()) : int64_t(int32_t(r.u32())));
+            for (uint32_t i = 0; i < nelem; ++i) v.push_back(ew == 8 ? int64_t(r.u64()) : xdrNarrowSigned(r.u32(), ti.width));
             p.value = std::move(v);
         } else {
             std::vector<uint64_t> v;
             v.reserve(nelem);
-            for (uint32_t i = 0; i < nelem; ++i) v.push_back(ew == 8 ? r.u64() : uint64_t(r.u32()));
+            for (uint32_t i = 0; i < nelem; ++i) v.push_back(ew == 8 ? r.u64() : xdrNarrowUnsigned(r.u32(), ti.width));
             p.value = std::move(v);
         }
         return {};

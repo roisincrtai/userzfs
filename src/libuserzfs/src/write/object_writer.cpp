@@ -30,11 +30,24 @@
 //     embedded.
 //   - object-set roots of every size class keep everything beyond the
 //     meta-dnode as read; sets whose flags say accounting is complete refuse
-//     object changes (S03 §10.4.13: this writer does not maintain S37).
+//     object changes unless the owner turned accounting on (setAccounting).
+//
+// Filesystems (S33–S37):
+//   - large dnodes: an object of S slots takes S free slots of one dnode
+//     block; its interior slots stay reserved until the free is synced.
+//   - spill blocks (S10 §2.2): written at sync as a level-0 block of type 44.
+//   - user/group/project accounting (S37 §4.3): each ordinary dnode written
+//     contributes (its new state − its state at the end of the previous txg)
+//     to the used objects 2^64−1/−2/−3, applied before the root is written.
 #include "object_writer.h"
 
 #include "../codec/compress.h"
 #include "../format/objtype.h"
+#include "../zap/zap.h"
+#include "../zap/zap_writer.h"
+
+#include <atomic>
+#include <cstdio>
 
 #include <algorithm>
 #include <cstring>
@@ -109,6 +122,59 @@ private:
     std::map<uint64_t, uint64_t> m_set;
 };
 
+// What one dnode state adds to the accounting totals (S37 §4.2).
+struct Contrib {
+    bool charged = false;
+    uint64_t space = 0, count = 0;
+    uint64_t user = 0, group = 0, project = 0;
+};
+
+constexpr uint32_t kSaMagic = 0x002F505A;   // S34 §3.4
+constexpr uint8_t kBonusZnode = 17, kBonusSa = 44;
+constexpr uint8_t kFlagSpaceCharged = 0x02, kFlagCountCharged = 0x08;   // S37 §3.2
+constexpr uint8_t kTypeUsed = 39;           // S37 §2.1
+constexpr uint8_t kTypeSaBlock = 44;        // spill blocks (S34 §5.2)
+
+bool isAccountingObject(uint64_t n) {
+    return n == dmu::kUserUsedObject || n == dmu::kGroupUsedObject || n == dmu::kProjectUsedObject;
+}
+size_t accountingRootOffset(uint64_t n) {   // S09 §2.1
+    return n == dmu::kUserUsedObject ? 1024 : n == dmu::kGroupUsedObject ? 1536 : 2048;
+}
+
+// S37 §4.1: identities from the bonus at fixed offsets.
+Contrib contribOf(const DnodeInfo& d, ByteOrder order) {
+    Contrib c;
+    if (!d.allocated() || (d.bonusType != kBonusZnode && d.bonusType != kBonusSa)) return c;
+    c.charged = true;
+    if (d.flags & kFlagSpaceCharged) c.space = 512 + d.usedBytes();
+    if (d.flags & kFlagCountCharged) c.count = 1;
+    const auto& b = d.bonus;
+    if (d.bonusType == kBonusZnode) {
+        if (b.size() >= 144) {
+            c.user = codec::load64(b.data() + 128, order);
+            c.group = codec::load64(b.data() + 136, order);
+        }
+        return c;
+    }
+    if (b.size() < 8) return c;
+    ByteOrder o = order;
+    uint32_t magic = codec::load32(b.data(), o);
+    if (magic != kSaMagic) {
+        o = codec::otherByteOrder(order);
+        magic = codec::load32(b.data(), o);
+        if (magic != kSaMagic) return c;   // magic 0: an object being created (user 0, group 0)
+    }
+    const size_t H = size_t(codec::load16(b.data() + 4, o) >> 10) * 8;
+    if (b.size() >= H + 56) {
+        c.user = codec::load64(b.data() + H + 24, o);
+        c.group = codec::load64(b.data() + H + 32, o);
+        const uint64_t flags = codec::load64(b.data() + H + 48, o);
+        if (((flags >> 47) & 1) && b.size() >= H + 136) c.project = codec::load64(b.data() + H + 128, o);
+    }
+    return c;
+}
+
 struct Obj {
     DnodeInfo d;                   // type 0: free
     bool interior = false;         // an interior slot of a large dnode on disk (S09 §4.5)
@@ -116,6 +182,10 @@ struct Obj {
     std::map<uint64_t, Buffer> dirty;
     IntervalSet freed;
     std::map<std::pair<unsigned, uint64_t>, Buffer> pending;   // (level, id) → grown indirect block
+    bool spillDirty = false;       // newSpill replaces the spill block at sync (empty: removed)
+    Buffer newSpill;
+    Contrib synced;                // contribution of the state at the end of the previous txg (S37 §4.3)
+    uint8_t reservedBy = 0;        // interior slot of a large dnode created or freed in the open txg
 };
 
 // Bytes of one block as reads see them.
@@ -149,6 +219,10 @@ public:
     ByteOrder order() const override { return m_order; }
     Result<void> setBlockSize(uint64_t object, uint32_t dataBlockSize) override;
     Result<void> setObjectType(uint64_t object, uint8_t type) override;
+    Result<uint64_t> createObjectSpec(const ObjectSpec& spec, uint64_t maxObject) override;
+    Result<std::vector<uint8_t>> spill(uint64_t object) override;
+    Result<void> setSpill(uint64_t object, std::span<const uint8_t> data) override;
+    Result<void> setBonusType(uint64_t object, uint8_t bonusType) override;
 
     // WritableObjectSet
     bool dirty() const override { return m_rootDirty || !m_dirtyObjects.empty(); }
@@ -158,6 +232,24 @@ public:
     const Policy& policy() const override { return m_policy; }
     Result<void> setRootSize(uint64_t lsize) override;
     uint64_t rootFlags() const override { return codec::load64(m_root.data() + kRootFlags, m_order); }
+    void setRootFlags(uint64_t flags) override {
+        if (flags == rootFlags()) return;
+        codec::store64(m_root.data() + kRootFlags, flags, m_order);
+        m_rootDirty = true;
+    }
+    void setAccounting(const AccountingMode& mode) override { m_acctMode = mode; }
+    AccountingMode accounting() const override { return m_acctMode; }
+    bool takeLargeDnodeWritten() override { return std::exchange(m_largeDnode, false); }
+    std::vector<uint8_t> intentLogHeader() const override {
+        return std::vector<uint8_t>(m_root.begin() + 512, m_root.begin() + 704);
+    }
+    void setIntentLogHeader(std::span<const uint8_t> header) override {
+        if (header.size() != 192 || std::equal(header.begin(), header.end(), m_root.begin() + 512)) return;
+        std::copy(header.begin(), header.end(), m_root.begin() + 512);
+        m_rootDirty = true;
+    }
+    Result<void> createObjectSpecAt(uint64_t object, const ObjectSpec& spec) override { return createAt(object, spec); }
+    uint64_t instanceId() const override { return m_instance; }
     void setKillHandler(KillHandler handler) override { m_kill = std::move(handler); }
     uint64_t type() const override { return m_type; }
     BlockPointer rootBp() const override { return m_rootBp; }
@@ -196,6 +288,9 @@ private:
     BlockPointer replacementHole(const BlockPointer& old, uint64_t fallbackLsize) const;
     void born(Obj* o, const BlockPointer& bp);
     Result<BlockPointer> syncAll(uint64_t txg);
+    Result<void> createAt(uint64_t n, const ObjectSpec& spec);
+    Result<void> syncSpill(Obj& o);
+    Result<void> applyAccounting(const std::map<std::pair<int, uint64_t>, std::pair<int64_t, int64_t>>& deltas);
 
     dmu::BlockReader& m_reader;
     ByteOrder m_order = codec::hostByteOrder();
@@ -211,10 +306,15 @@ private:
     KillHandler m_kill;
     uint64_t m_txg = 0, m_pass = 0;
     uint64_t m_allocHint = 1;
+    std::map<uint64_t, uint64_t> m_slotHints;   // slots -> first number worth trying
     Accounting m_acct;
     BlockWriter* m_writer = nullptr;    // during sync
     std::map<std::tuple<uint64_t, unsigned, uint64_t>, dmu::BlockData> m_cache;   // synced blocks
     std::map<size_t, std::shared_ptr<const Buffer>> m_zeros;
+    AccountingMode m_acctMode;
+    bool m_largeDnode = false;
+    inline static std::atomic<uint64_t> s_instances{1};
+    uint64_t m_instance = s_instances++;
 };
 
 // --- setup ------------------------------------------------------------------
@@ -292,6 +392,26 @@ Result<void> ObjectSetWriter::setRootSize(uint64_t lsize) {
 
 Result<Obj*> ObjectSetWriter::object(uint64_t n) {
     if (n == 0) return &m_meta;
+    if (isAccountingObject(n)) {   // dnodes in the root (S09 §2.1)
+        auto it = m_objects.find(n);
+        if (it != m_objects.end()) return &it->second;
+        Obj o;
+        o.d.object = n;
+        o.d.order = m_order;
+        const size_t off = accountingRootOffset(n);
+        if (off + kSlot <= m_root.size()) {
+            auto info = dmu::decodeDnode(std::span<const uint8_t>(m_root.data() + off, kSlot), m_order, n);
+            if (!info) return info.error();
+            if (info->allocated()) {
+                if (!(info->flags & DnodeInfo::kFlagUsedBytes)) {
+                    info->used *= 512;
+                    info->flags |= DnodeInfo::kFlagUsedBytes;
+                }
+                o.d = std::move(*info);
+            }
+        }
+        return &m_objects.emplace(n, std::move(o)).first->second;
+    }
     if (n > dmu::kMaxObjectNumber)
         return makeError(UZFS_ENOENT, "object " + std::to_string(n) + " is not an ordinary object (S09 §3.4)");
     auto it = m_objects.find(n);
@@ -327,6 +447,7 @@ Result<Obj*> ObjectSetWriter::object(uint64_t n) {
                 }
                 info->order = m_order;
                 o.d = std::move(*info);
+                o.synced = contribOf(o.d, m_order);
             }
         }
     }
@@ -348,7 +469,7 @@ Result<Obj*> ObjectSetWriter::allocatedObject(uint64_t n) {
 // the user/group/project-used objects, so it changes no object of such a set.
 Result<void> ObjectSetWriter::checkMutable() const {
     if (m_failed) return makeError(UZFS_EIO, "an earlier sync failed; the object set is unusable");
-    if (rootFlags() & kAccountingFlags)
+    if ((rootFlags() & kAccountingFlags) && !m_acctMode.space)
         return makeError(UZFS_ENOTSUP, "object set has complete user/group/project accounting (S09 §3.3 flags " +
                                            std::to_string(rootFlags()) + "); keeping it complete (S37) is not supported");
     return {};
@@ -376,22 +497,49 @@ Result<bool> ObjectSetWriter::slotFreeOnDisk(uint64_t n, uint64_t& cachedBlock, 
 
 Result<uint64_t> ObjectSetWriter::createObject(uint8_t type, uint32_t dataBlockSize, uint8_t bonusType,
                                                uint16_t bonusLength, uint8_t indirectShift) {
+    ObjectSpec spec;
+    spec.type = type;
+    spec.dataBlockSize = dataBlockSize;
+    spec.bonusType = bonusType;
+    spec.bonusLength = bonusLength;
+    spec.indirectShift = indirectShift;
+    return createObjectSpec(spec, dmu::kMaxObjectNumber);
+}
+
+Result<uint64_t> ObjectSetWriter::createObjectSpec(const ObjectSpec& spec, uint64_t maxObject) {
     if (auto m = checkMutable(); !m) return m.error();
+    const uint64_t S = spec.slots;
+    const uint64_t perBlock = slotsPerDnodeBlock();
+    if (S < 1 || S > perBlock) return makeError(UZFS_EINVAL, "dnode slot count out of range (S10 §2.4)");
+    maxObject = std::min(maxObject, dmu::kMaxObjectNumber);
     uint64_t cachedBlock = 0;
     std::vector<int> cachedMap;
-    for (uint64_t n = std::max<uint64_t>(m_allocHint, 1); n <= dmu::kMaxObjectNumber; ++n) {
+    auto slotFree = [&](uint64_t n) -> Result<bool> {
         auto it = m_objects.find(n);
-        bool free;
-        if (it != m_objects.end()) {
-            free = !it->second.d.allocated() && !it->second.interior && !it->second.destroyed;
-        } else {
-            auto f = slotFreeOnDisk(n, cachedBlock, cachedMap);
+        if (it != m_objects.end())
+            return !it->second.d.allocated() && !it->second.interior && !it->second.destroyed && !it->second.reservedBy;
+        return slotFreeOnDisk(n, cachedBlock, cachedMap);
+    };
+    uint64_t& hint = S == 1 ? m_allocHint : m_slotHints[S];
+    if (hint == 0) hint = m_allocHint;
+    for (uint64_t n = std::max<uint64_t>(hint, 1); n + S - 1 <= maxObject; ++n) {
+        // S33 §5.6.1: the S slots lie within one dnode block (S09 §4.4).
+        if (n % perBlock + S > perBlock) {
+            n = (n / perBlock + 1) * perBlock - 1;
+            continue;
+        }
+        bool free = true;
+        for (uint64_t k = 0; k < S && free; ++k) {
+            auto f = slotFree(n + k);
             if (!f) return f.error();
-            free = *f;
+            if (!*f) {
+                free = false;
+                if (k > 0) n += k - 1;   // the next candidate starts after the busy slot
+            }
         }
         if (!free) continue;
-        if (auto r = createObjectAt(n, type, dataBlockSize, bonusType, bonusLength, indirectShift); !r) return r.error();
-        m_allocHint = n + 1;
+        if (auto r = createAt(n, spec); !r) return r.error();
+        hint = n + S;
         return n;
     }
     return makeError(UZFS_ENOSPC, "no free object number (S09 §3.1: at most 2^48 − 1)");
@@ -399,45 +547,78 @@ Result<uint64_t> ObjectSetWriter::createObject(uint8_t type, uint32_t dataBlockS
 
 Result<void> ObjectSetWriter::createObjectAt(uint64_t n, uint8_t type, uint32_t dataBlockSize, uint8_t bonusType,
                                              uint16_t bonusLength, uint8_t indirectShift) {
+    ObjectSpec spec;
+    spec.type = type;
+    spec.dataBlockSize = dataBlockSize;
+    spec.bonusType = bonusType;
+    spec.bonusLength = bonusLength;
+    spec.indirectShift = indirectShift;
+    return createAt(n, spec);
+}
+
+Result<void> ObjectSetWriter::createAt(uint64_t n, const ObjectSpec& spec) {
     if (auto m = checkMutable(); !m) return m;
-    if (n == 0 || n > dmu::kMaxObjectNumber) return makeError(UZFS_EINVAL, "object number out of range (S09 §3.4)");
+    const bool acctObj = isAccountingObject(n);
+    if (n == 0 || (n > dmu::kMaxObjectNumber && !acctObj)) return makeError(UZFS_EINVAL, "object number out of range (S09 §3.4)");
+    const uint8_t type = spec.type, bonusType = spec.bonusType;
     if (type == 0 || !format::isValidObjectType(type) || type == format::objtype::kDnode ||
         type == format::objtype::kObjset)
         return makeError(UZFS_EINVAL, "invalid object type " + std::to_string(type) + " for an object (S10 §3.6)");
+    if (acctObj && (type != kTypeUsed || spec.slots != 1))
+        return makeError(UZFS_EINVAL, "accounting objects are single-slot objects of type 39 (S37 §2.1)");
     if (!format::isValidObjectType(bonusType)) return makeError(UZFS_EINVAL, "invalid bonus type");
-    if (dataBlockSize < 512 || dataBlockSize % 512 || dataBlockSize > kMaxDataBlock)
+    if (spec.dataBlockSize < 512 || spec.dataBlockSize % 512 || spec.dataBlockSize > kMaxDataBlock)
         return makeError(UZFS_EINVAL, "data block size must be a multiple of 512 up to 128 KiB (S10 §3.1)");
-    if (indirectShift < kCreateMinShift || indirectShift > dmu::kMaxIndirectShift)
+    if (spec.indirectShift < kCreateMinShift || spec.indirectShift > dmu::kMaxIndirectShift)
         return makeError(UZFS_EINVAL, "indirect block shift must be 12 to 17 (S10 §3.1)");
-    // nblkptr: as many block pointers as the bonus leaves room for in one
-    // 512-byte slot (S10 §2.2: bonus at 64 + 128 n, at most 3); larger bonus
-    // buffers need large dnodes (feature large_dnode, not in version 1).
-    if (bonusLength > kSlot - 64 - 128) return makeError(UZFS_ENOTSUP, "bonus too large for a 512-byte dnode (large_dnode)");
-    const uint8_t nblkptr = uint8_t(std::min<size_t>(3, (kSlot - 64 - bonusLength) / 128));
+    const size_t S = spec.slots;
+    const uint64_t perBlock = slotsPerDnodeBlock();
+    if (S < 1 || S > perBlock || (!acctObj && n % perBlock + S > perBlock))
+        return makeError(UZFS_EINVAL, "a dnode's slots must lie within one dnode block (S09 §4.4)");
+    const size_t z = kSlot * S;
+    // nblkptr: S18 §6.7 rule min(3, 1 + ⌊(Z − 192 − bonus) / 128⌋) unless given.
+    if (spec.bonusLength > z - 64 - 128) return makeError(UZFS_EINVAL, "bonus too large for the dnode (S10 §2.2)");
+    uint8_t nblkptr = spec.nblkptr ? spec.nblkptr : uint8_t(std::min<size_t>(3, (z - 64 - spec.bonusLength) / 128));
+    if (nblkptr < 1 || nblkptr > 3 || 64 + 128 * size_t(nblkptr) + spec.bonusLength > z)
+        return makeError(UZFS_EINVAL, "bonus and block pointers do not fit the dnode (S10 §2.2)");
 
     auto o = object(n);
     if (!o) return o.error();
     Obj& obj = **o;
-    if (obj.d.allocated() || obj.interior) return makeError(UZFS_EEXIST, "object " + std::to_string(n) + " exists");
+    if (obj.d.allocated() || obj.interior || obj.reservedBy) return makeError(UZFS_EEXIST, "object " + std::to_string(n) + " exists");
     if (obj.destroyed) return makeError(UZFS_EBUSY, "object " + std::to_string(n) + " was destroyed in this txg");
+    for (size_t k = 1; k < S; ++k) {
+        auto in = object(n + k);
+        if (!in) return in.error();
+        if ((*in)->d.allocated() || (*in)->interior || (*in)->destroyed || (*in)->reservedBy)
+            return makeError(UZFS_EEXIST, "slot " + std::to_string(n + k) + " is in use");
+    }
+    for (size_t k = 1; k < S; ++k) {
+        Obj& in = m_objects.at(n + k);
+        in.interior = true;
+        in.reservedBy = 1;
+    }
 
     DnodeInfo& d = obj.d;   // S10 §2.1
     d = DnodeInfo{};
     d.object = n;
     d.type = type;
-    d.indirectShift = indirectShift;
+    d.indirectShift = spec.indirectShift;
     d.levels = 1;
     d.nblkptr = nblkptr;
     d.bonusType = bonusType;
     d.flags = DnodeInfo::kFlagUsedBytes;
-    d.dataBlockSize = dataBlockSize;
-    d.bonusLength = bonusLength;
+    d.dataBlockSize = spec.dataBlockSize;
+    d.bonusLength = spec.bonusLength;
+    d.extraSlots = uint8_t(S - 1);
     d.blkptr.assign(nblkptr, format::holeBlockPointer());
-    d.bonus.assign(bonusLength, 0);
+    d.bonus.assign(spec.bonusLength, 0);
     d.order = m_order;
     obj.dirty.clear();
     obj.freed.clear();
     obj.pending.clear();
+    obj.spillDirty = false;
+    obj.newSpill.clear();
     markDirty(n);
     return {};
 }
@@ -450,6 +631,8 @@ Result<void> ObjectSetWriter::destroyObject(uint64_t n) {
     obj.dirty.clear();
     obj.freed.add(0, kAll);   // sync frees every block; pending grown blocks hold the old tops
     obj.destroyed = true;
+    obj.spillDirty = false;
+    obj.newSpill.clear();
     markDirty(n);
     return {};
 }
@@ -475,10 +658,13 @@ Result<dmu::BlockData> ObjectSetWriter::cachedRead(uint64_t obj, unsigned level,
     // Consistency checks of S07 §4.10 / S10 §5.
     if (bp.level != level) return corrupt(where + "block pointer level " + std::to_string(bp.level) + " where " + std::to_string(level) + " expected");
     if (bp.type != d.type) return corrupt(where + "block pointer type differs from the object's type");
-    auto data = m_reader.read(bp);
+    auto data = m_reader.read(bp, m_policy.cache);
     if (!data) return data.error();
     const uint64_t expect = level == 0 ? d.dataBlockSize : (uint64_t(1) << d.indirectShift);
     if (data->size() != expect) return corrupt(where + "block size differs from the dnode's");
+    // With the ARC in front of the reader, data blocks are its business
+    // (limits, policies, statistics); only indirect blocks stay here.
+    if (level == 0 && m_reader.cache()) return *data;
     if (m_cache.size() >= kCacheLimit) m_cache.clear();
     m_cache.emplace(key, *data);
     return *data;
@@ -555,6 +741,18 @@ Result<void> ObjectSetWriter::read(uint64_t n, uint64_t offset, std::span<uint8_
         if (!v) return v.error();
         std::memcpy(out.data() + done, v->data + in, len);
         done += len;
+    }
+    // Predictive prefetch of what follows a sequential read (cache/prefetch.h).
+    if (!out.empty() && m_reader.cache()) {
+        const uint64_t first = offset / D, last = (offset + out.size() - 1) / D;
+        m_reader.noteRead(reinterpret_cast<uintptr_t>(this), n, first, last - first + 1, D, obj.d.maxBlockId,
+                          format::objectTypeInfo(obj.d.type).metadata, m_policy.cache, [this, n](uint64_t id) -> Result<BlockPointer> {
+                              auto o = allocatedObject(n);
+                              if (!o) return o.error();
+                              if ((*o)->dirty.count(id) || (*o)->freed.contains(id) || id > (*o)->d.maxBlockId)
+                                  return format::holeBlockPointer();   // served from memory or zeros
+                              return lookup(**o, 0, id);
+                          });
     }
     return {};
 }
@@ -727,6 +925,16 @@ Result<void> ObjectSetWriter::setObjectType(uint64_t n, uint8_t type) {
     return {};
 }
 
+Result<void> ObjectSetWriter::setBonusType(uint64_t n, uint8_t bonusType) {
+    if (auto m = checkMutable(); !m) return m;
+    auto o = allocatedObject(n);
+    if (!o) return o.error();
+    if (!format::isValidObjectType(bonusType)) return makeError(UZFS_EINVAL, "invalid bonus type");
+    (*o)->d.bonusType = bonusType;
+    markDirty(n);
+    return {};
+}
+
 Result<void> ObjectSetWriter::setBlockSize(uint64_t n, uint32_t size) {
     if (auto m = checkMutable(); !m) return m;
     auto o = allocatedObject(n);
@@ -746,6 +954,62 @@ Result<void> ObjectSetWriter::setBlockSize(uint64_t n, uint32_t size) {
     return {};
 }
 
+Result<std::vector<uint8_t>> ObjectSetWriter::spill(uint64_t n) {
+    auto o = allocatedObject(n);
+    if (!o) return o.error();
+    Obj& obj = **o;
+    if (obj.spillDirty) return obj.newSpill;
+    if (!obj.d.spill || obj.d.spill->isHole()) return std::vector<uint8_t>{};
+    auto blk = m_reader.read(*obj.d.spill);
+    if (!blk) return blk.error();
+    return std::vector<uint8_t>(blk->data(), blk->data() + blk->size());
+}
+
+Result<void> ObjectSetWriter::setSpill(uint64_t n, std::span<const uint8_t> data) {
+    if (auto m = checkMutable(); !m) return m;
+    auto o = allocatedObject(n);
+    if (!o) return o.error();
+    Obj& obj = **o;
+    if (!data.empty() && (data.size() % 512 || data.size() > kMaxDataBlock))
+        return makeError(UZFS_EINVAL, "spill block size must be a multiple of 512 up to 128 KiB (S34 §4.1)");
+    DnodeInfo& d = obj.d;
+    const size_t z = kSlot * d.slots();
+    if (!data.empty() && 64 + 128 * size_t(d.nblkptr) + 128 > z)
+        return makeError(UZFS_EINVAL, "the dnode leaves no room for a spill pointer (S10 §2.2)");
+    obj.spillDirty = true;
+    obj.newSpill.assign(data.begin(), data.end());
+    if (data.empty()) d.flags &= uint8_t(~DnodeInfo::kFlagSpill);
+    else d.flags |= DnodeInfo::kFlagSpill;
+    markDirty(n);
+    return {};
+}
+
+// The spill block (S10 §2.2): written as a level-0 block of type 44 whose
+// pointer goes into the last 128 bytes of the dnode.
+Result<void> ObjectSetWriter::syncSpill(Obj& o) {
+    if (!o.spillDirty) return {};
+    DnodeInfo& d = o.d;
+    const BlockPointer old = d.spill ? *d.spill : format::holeBlockPointer();
+    if (o.newSpill.empty()) {
+        kill(&o, old);
+        d.spill.reset();
+        d.flags &= uint8_t(~DnodeInfo::kFlagSpill);
+    } else {
+        DnodeInfo as = d;
+        as.type = kTypeSaBlock;
+        as.checksum = 0;
+        as.compression = 0;
+        auto bp = writeNode(&o, o.newSpill, paramsFor(as, 0, old), old);
+        if (!bp) return bp.error();
+        if (bp->isHole()) return makeError(UZFS_EIO, "object " + std::to_string(d.object) + ": spill block written as a hole");
+        d.spill = *bp;
+        d.flags |= DnodeInfo::kFlagSpill;
+    }
+    o.spillDirty = false;
+    o.newSpill.clear();
+    return {};
+}
+
 // --- sync ---------------------------------------------------------------------
 
 BlockWriter::Params ObjectSetWriter::paramsFor(const DnodeInfo& d, unsigned level, const BlockPointer& old) const {
@@ -753,6 +1017,7 @@ BlockWriter::Params ObjectSetWriter::paramsFor(const DnodeInfo& d, unsigned leve
     p.type = d.type;
     p.level = uint8_t(level);
     p.order = m_order;
+    p.primaryCache = m_policy.cache.primary;
     const bool metadata = level > 0 || format::objectTypeInfo(d.type).metadata;
     // Per-object overrides (S10 §2.1, 0 = inherit) when this writer can use them.
     p.checksum = m_policy.checksum;
@@ -989,16 +1254,45 @@ Result<void> ObjectSetWriter::syncTree(Obj& o) {
 
 Result<BlockPointer> ObjectSetWriter::syncAll(uint64_t txg) {
     (void)txg;
+    const bool acct = m_acctMode.space;
+    if (acct) {   // S37 §3.3: the root holds the used dnodes (S09 §4.2)
+        const size_t want = m_acctMode.project ? 4096 : 2048;
+        if (m_root.size() < want) {
+            m_root.resize(want, 0);
+            m_rootDirty = true;
+        }
+    }
+    // (kind 0 user / 1 group / 2 project, id) -> (space Δ, count Δ)
+    std::map<std::pair<int, uint64_t>, std::pair<int64_t, int64_t>> deltas;
+    auto addContrib = [&](const Contrib& c, int64_t sign) {
+        if (!c.charged) return;
+        auto add = [&](int kind, uint64_t id) {
+            auto& e = deltas[{kind, id}];
+            e.first += sign * int64_t(c.space);
+            e.second += sign * int64_t(c.count);
+        };
+        add(0, c.user);
+        add(1, c.group);
+        if (m_acctMode.project) add(2, c.project);
+    };
+
     // 1. Ordinary objects: their trees, then their dnodes into the dnode array.
     const std::set<uint64_t> objects = std::move(m_dirtyObjects);
     m_dirtyObjects.clear();
+    std::set<uint64_t> acctObjects;
     uint64_t lowestDestroyed = kAll;
     for (uint64_t n : objects) {
         if (n == 0) continue;
+        if (isAccountingObject(n)) {
+            acctObjects.insert(n);
+            continue;
+        }
         Obj& o = m_objects.at(n);
         const uint32_t slots = o.d.allocated() ? o.d.slots() : 1;
         if (o.d.allocated()) {
             if (auto r = syncTree(o); !r) return r.error();
+            if (!o.destroyed)
+                if (auto r = syncSpill(o); !r) return r.error();
         }
         if (o.destroyed) {
             if (o.d.spill) kill(&o, *o.d.spill);
@@ -1007,13 +1301,59 @@ Result<BlockPointer> ObjectSetWriter::syncAll(uint64_t txg) {
             o.d.order = m_order;
             o.destroyed = false;
             lowestDestroyed = std::min(lowestDestroyed, n);
+            // The interior slots become free with this sync (S33 §5.6.1).
+            for (uint64_t k = 1; k < slots; ++k)
+                if (auto it = m_objects.find(n + k); it != m_objects.end()) {
+                    it->second.interior = false;
+                    it->second.reservedBy = 0;
+                }
+        } else if (slots > 1) {
+            m_largeDnode = true;   // S18 §6.8 large_dnode
+            for (uint64_t k = 1; k < slots; ++k)
+                if (auto it = m_objects.find(n + k); it != m_objects.end()) it->second.reservedBy = 0;
+        }
+        if (acct) {   // S37 §3.2, §4.3
+            if (o.d.allocated()) o.d.flags |= uint8_t(kFlagSpaceCharged | (m_acctMode.objects ? kFlagCountCharged : 0));
+            Contrib now = contribOf(o.d, m_order);
+            addContrib(o.synced, -1);
+            addContrib(now, +1);
+            o.synced = now;
+        } else {
+            o.synced = contribOf(o.d, m_order);
         }
         Buffer bytes(kSlot * slots, 0);
         if (auto r = dmu::encodeDnode(o.d, bytes, m_order); !r) return r.error();
         if (auto r = writeData(m_meta, n * kSlot, bytes); !r) return r.error();
     }
-    m_dirtyObjects.clear();   // writeData marked object 0
     if (lowestDestroyed < m_allocHint) m_allocHint = lowestDestroyed;
+    for (auto& [k, h] : m_slotHints)
+        if (lowestDestroyed < h) h = lowestDestroyed;
+
+    // 1b. Accounting deltas into the used objects, then their trees and
+    //     dnodes (in the root, not the dnode array).
+    if (acct)
+        if (auto r = applyAccounting(deltas); !r) return r.error();
+    for (uint64_t n : m_dirtyObjects)
+        if (isAccountingObject(n)) acctObjects.insert(n);
+    for (uint64_t n : acctObjects) {
+        Obj& o = m_objects.at(n);
+        if (o.d.allocated())
+            if (auto r = syncTree(o); !r) return r.error();
+        if (o.destroyed) {
+            o.d = DnodeInfo{};
+            o.d.object = n;
+            o.d.order = m_order;
+            o.destroyed = false;
+        }
+        const size_t off = accountingRootOffset(n);
+        if (off + kSlot > m_root.size()) {
+            if (o.d.allocated()) return makeError(UZFS_EINVAL, "accounting object does not fit the object-set root (S09 §4.2)");
+            continue;
+        }
+        if (auto r = dmu::encodeDnode(o.d, std::span<uint8_t>(m_root.data() + off, kSlot), m_order); !r) return r.error();
+        m_rootDirty = true;
+    }
+    m_dirtyObjects.clear();   // writeData marked object 0
 
     // 2. The meta-dnode's tree (dnode blocks, S09 §2.2).
     if (auto r = syncTree(m_meta); !r) return r.error();
@@ -1034,6 +1374,66 @@ Result<BlockPointer> ObjectSetWriter::syncAll(uint64_t txg) {
     m_rootBp = *root;
     m_rootDirty = false;
     return m_rootBp;
+}
+
+// S37 §2.2, §2.3, §4.3 step 3: hex(id) and obj-hex(id) entries; an entry
+// reaching 0 is removed; user-used and group-used are created together.
+Result<void> ObjectSetWriter::applyAccounting(
+    const std::map<std::pair<int, uint64_t>, std::pair<int64_t, int64_t>>& deltas) {
+    bool any = false;
+    for (const auto& [k, d] : deltas)
+        if (d.first || d.second) any = true;
+    if (!any) return {};
+    auto ensure = [&](uint64_t n) -> Result<void> {
+        auto o = object(n);
+        if (!o) return o.error();
+        if ((*o)->d.allocated()) return {};
+        if (auto r = createObjectAt(n, kTypeUsed, zap::ZapWriter::kNewMicroBlock, 0, 0, 17); !r) return r;
+        return zap::ZapWriter::createAt(*this, n, kTypeUsed);
+    };
+    if (auto r = ensure(dmu::kUserUsedObject); !r) return r;
+    if (auto r = ensure(dmu::kGroupUsedObject); !r) return r;
+    if (m_acctMode.project)
+        if (auto r = ensure(dmu::kProjectUsedObject); !r) return r;
+    auto hex = [](uint64_t v) {
+        char b[24];
+        std::snprintf(b, sizeof b, "%llx", static_cast<unsigned long long>(v));
+        return std::string(b);
+    };
+    auto adjust = [&](uint64_t obj, const std::string& key, int64_t delta) -> Result<void> {
+        if (delta == 0) return {};
+        auto info = this->info(obj);
+        if (!info) return info.error();
+        const uint32_t bs = info->dataBlockSize;
+        zap::BlockFetcher fetch = [this, obj, bs](uint64_t id) -> Result<dmu::BlockData> {
+            auto buf = std::make_shared<std::vector<uint8_t>>(bs);
+            if (auto r = read(obj, id * bs, *buf); !r) return r.error();
+            dmu::BlockData d;
+            d.bytes = buf;
+            d.order = m_order;
+            return d;
+        };
+        auto z = zap::Zap::open(std::move(fetch), bs);
+        if (!z) return z.error();
+        uint64_t cur = 0;
+        bool present = false;
+        if (auto v = z->lookupUint64(key)) {
+            cur = *v;
+            present = true;
+        } else if (v.error().code != UZFS_ENOENT) {
+            return v.error();
+        }
+        const uint64_t next = cur + uint64_t(delta);   // modulo 2^64 (S37 §5.2 caveat)
+        zap::ZapWriter w(*this, obj);
+        if (next == 0) return present ? w.remove(key) : Result<void>{};
+        return w.setUint64(key, next);
+    };
+    for (const auto& [k, d] : deltas) {
+        const uint64_t obj = k.first == 0 ? dmu::kUserUsedObject : k.first == 1 ? dmu::kGroupUsedObject : dmu::kProjectUsedObject;
+        if (auto r = adjust(obj, hex(k.second), d.first); !r) return r;
+        if (auto r = adjust(obj, "obj-" + hex(k.second), d.second); !r) return r;
+    }
+    return {};
 }
 
 Result<BlockPointer> ObjectSetWriter::sync(uint64_t txg, BlockWriter& writer) {

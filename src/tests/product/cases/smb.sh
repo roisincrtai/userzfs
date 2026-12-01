@@ -19,6 +19,24 @@ mkdir -p "$WORK/run" "$WORK/state"
 SOCK="$WORK/run/userzfsd.sock"
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 
+# The "tank" share serves a real filesystem dataset (zpl.sh covers it in depth).
+mkdir -p "$WORK/dev"
+echo "daemon: {control_socket: $SOCK, pid_file: $WORK/run/userzfsd.pid, state_dir: $WORK/state}" > "$WORK/mk.yaml"
+"$DAEMON" -c "$WORK/mk.yaml" > "$WORK/mk.log" 2>&1 &
+MK_PID=$!
+track_pid "$MK_PID"
+if wait_for 10 "$CLI" -s "$SOCK" daemon ping &&
+   "$CLI" -s "$SOCK" mkfile 256M "$WORK/dev/tank.img" > /dev/null &&
+   "$CLI" -s "$SOCK" zpool create tank "$WORK/dev/tank.img" > /dev/null &&
+   "$CLI" -s "$SOCK" zfs create -o casesensitivity=mixed tank/data > /dev/null &&
+   "$CLI" -s "$SOCK" zpool export tank > /dev/null; then
+    ok "pool tank with filesystem tank/data made"
+else
+    bad "pool tank with filesystem tank/data made" "$(cat "$WORK/mk.log")"
+fi
+"$CLI" -s "$SOCK" daemon shutdown > /dev/null 2>&1
+wait "$MK_PID" 2>/dev/null
+
 write_config() {  # write_config <file> <port> <extra smb keys>
     cat > "$1" <<EOF
 daemon:
@@ -26,6 +44,9 @@ daemon:
   pid_file: $WORK/run/userzfsd.pid
   log_level: debug
   state_dir: $WORK/state
+pools:
+  - name: tank
+    devices: [$WORK/dev/tank.img]
 smb:
   enabled: true
   bonjour: false
@@ -99,7 +120,8 @@ if port_open "$PORT"; then ok "SMB port accepts connections"; else bad "SMB port
 expect "smb status" 0 "$CLI" -s "$SOCK" smb status
 contains "service running" "running"
 contains "mem share online" "mem:smbcase"
-contains "dataset share offline until the filesystem engine lands" "filesystem datasets are not available yet"
+contains "dataset share online" "tank/data"
+if [[ "$OUT" == *"not imported"* || "$OUT" == *"not available"* ]]; then bad "dataset share has no error" "$OUT"; else ok "dataset share has no error"; fi
 expect "smb status as JSON" 0 "$CLI" -s "$SOCK" --json smb status
 contains "JSON has sessions" "\"sessions\""
 
@@ -107,6 +129,8 @@ contains "JSON has sessions" "\"sessions\""
 PY=${SMB_PYTHON:-python3}
 if "$PY" -c "import smbprotocol, smbclient" 2>/dev/null; then
     expect "smbprotocol client: full session suite" 0 "$PY" -I "$HERE/smb_client.py" 127.0.0.1 "$PORT" alice Secret123
+    echo "$OUT" | grep -E "^(FAIL|# smb_client)" | sed 's/^/       /'
+    expect "smbprotocol client: full session suite on the dataset share tank" 0 "$PY" -I "$HERE/smb_client.py" 127.0.0.1 "$PORT" alice Secret123 tank ro
     echo "$OUT" | grep -E "^(FAIL|# smb_client)" | sed 's/^/       /'
     expect "account given by NT hash logs on" 0 "$PY" -I -c "
 import uuid

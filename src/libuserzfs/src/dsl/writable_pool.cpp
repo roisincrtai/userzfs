@@ -6,6 +6,8 @@
 #include "deadlist.h"
 #include "../zap/zap.h"
 #include "../zap/zap_writer.h"
+#include "../scan/scrub.h"
+#include "../zpl/zpl.h"
 
 #include <algorithm>
 #include "../format/objtype.h"
@@ -115,6 +117,9 @@ const std::set<std::string>& writerFeatures() {
         "lz4_compress", "embedded_data", "hole_birth", "spacemap_v2", "spacemap_histogram", "log_spacemap",
         "vdev_zaps_v2", "extensible_dataset", "enabled_txg", "head_errlog", "userobj_accounting", "project_quota",
         "empty_bpobj", "async_destroy",
+        // Filesystems (zpl/): dnodes with extra slots are written and read;
+        // no intent log is ever written, so zilsaxattr needs nothing.
+        "large_dnode", "zilsaxattr",
         // Per-dataset features whose entries snapshot, clone, rollback and
         // destroy keep (property_writer.cpp, S03 §10.3).
         "sha512", "zstd_compress",
@@ -371,10 +376,12 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     p->m_guid = p->m_vdevTree.getUint64("guid").value_or(0);
     p->m_source = std::make_unique<VdevDvaSource>(*p->m_root);
     p->m_blocks = std::make_unique<dmu::BlockReader>(*p->m_source);
+    p->m_blocks->enableCache(p->m_guid, p->m_name);   // the ARC (cache/arc.h)
     auto space = space::SpaceManager::forNewPool(*p->m_root);
     if (!space) return space.error();
     p->m_space = std::move(*space);
     p->m_writer = std::make_unique<write::BlockWriter>(*p->m_root, *p->m_space);
+    p->m_writer->setCache(p->m_blocks->cache());
     p->m_openTxg = pool::kFirstTxg;
     p->m_newPool = true;
 
@@ -454,10 +461,21 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     // 7. The root dataset, a clone of $ORIGIN@$ORIGIN.
     auto rds = p->newDataset(*root, *s0, 1);
     if (!rds) return rds.error();
-    // 8. Its object set: an empty filesystem object set (no ZPL contents yet).
+    // 8. Its object set: a filesystem with the contents of S33 §5.2.  The
+    //    pool has no features yet, so space accounting only (S37 §5.1).
     auto ros = write::WritableObjectSet::create(dmu::kObjsetTypeZfs, *p->m_blocks);
     if (!ros) return ros.error();
     applyPolicy(**ros, false);
+    {
+        write::WritableObjectSet::AccountingMode am;
+        am.space = true;
+        (*ros)->setAccounting(am);
+        (*ros)->setRootFlags(0x1);
+        zpl::MkfsOptions mo;
+        mo.txg = pool::kFirstTxg;
+        mo.now = {int64_t(std::time(nullptr)), 0};
+        if (auto r = zpl::mkfs(**ros, mo); !r) return r.error();
+    }
     auto rootEntry = std::make_unique<Dataset>();
     rootEntry->name = p->m_name;
     rootEntry->dirObj = *root;
@@ -503,6 +521,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandida
     p->m_guid = p->m_reader->guid();
     p->m_hostname = thisHost();
     p->m_blocks = std::make_unique<dmu::BlockReader>(*p->m_reader);
+    p->m_blocks->enableCache(p->m_guid, p->m_name);   // the ARC (cache/arc.h)
     const auto& ub = p->m_reader->uberblock();
     if (ub.version != kVersion) return makeError(UZFS_ENOTSUP, "read-write import needs a pool at version 5000");
     auto mos = write::WritableObjectSet::open(ub.rootBp, *p->m_blocks);
@@ -569,12 +588,28 @@ Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandida
     if (!space) return space.error();
     p->m_space = std::move(*space);
     p->m_writer = std::make_unique<write::BlockWriter>(*p->m_root, *p->m_space);
+    p->m_writer->setCache(p->m_blocks->cache());
     p->m_lastTxg = ub.txg;
     p->m_openTxg = p->m_reader->nextTxg();
 
     if (auto r = p->loadCatalog(); !r) return r.error();
+    // Intent logs of every head are claimed in the first txg, before
+    // anything is allocated (S17 §5.4); intent_log.cpp.
+    auto maxClaimed = p->claimIntentLogsLocked();
+    if (!maxClaimed) return maxClaimed.error();
+    p->m_searchedDevices = candidate.searched;
+    p->loadCacheDevices();   // the MOS l2cache list (S27 §5.3)
     // The first txg rewrites the labels (state active, this host).
     p->m_configDirty = true;
+    if (*maxClaimed) {
+        // The claims are committed in the first txg, then empty txgs follow
+        // until no claimed block is born in the pool's future (S17 §5.4).
+        if (auto r = p->syncLocked(); !r) return r.error();
+        while (p->m_lastTxg < *maxClaimed) {
+            p->m_adminDirty = true;
+            if (auto r = p->syncLocked(); !r) return r.error();
+        }
+    }
     p->startBackgroundWork(true);   // resumes a recorded scrub or trim (S22 §5.8, S23 §5.2)
     return p;
 }
@@ -687,6 +722,7 @@ Result<void> WritablePool::sync() {
 
 Result<void> WritablePool::syncLocked() {
     if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    if (m_scan) (void)m_scan->flushReadErrorsLocked();   // errors of ordinary reads (S22 §3.8)
     bool dsDirty = false;
     for (auto& [n, d] : m_datasets)
         if (d->os && d->os->dirty()) dsDirty = true;
@@ -811,6 +847,8 @@ Result<void> WritablePool::syncDataset(Dataset& d, uint64_t t) {
         if (auto r = putDs(rec->prevSnap, prev); !r) return r;
     }
     if (auto r = activateBornFeatures(d); !r) return r;
+    if (d.os->takeLargeDnodeWritten() && !d.snapshot && featureEnabled("large_dnode"))   // S18 §6.8
+        if (auto r = activateDatasetFeature(d.dsObj, "large_dnode"); !r) return r;
     if (auto r = chargeDirectory(d.dirObj, acc.used + held.used, acc.compressed + held.comp, acc.uncompressed + held.uncomp, true,
                                  refreservationOf(d.dirObj), u0); !r)
         return r;
@@ -1025,9 +1063,13 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     Dataset* d = findDataset(name);
     if (!d) return makeError(UZFS_ENOENT, "dataset does not exist: " + name);
     if (d->snapshot) return makeError(UZFS_EINVAL, name + " is a snapshot");
-    if (d->objsetType != dmu::kObjsetTypeZvol) return makeError(UZFS_ENOTSUP, "only volumes can be destroyed so far");
-    for (auto& [n, o] : m_datasets)
+    if (d->objsetType != dmu::kObjsetTypeZvol && d->objsetType != dmu::kObjsetTypeZfs)
+        return makeError(UZFS_ENOTSUP, "only volumes and filesystems can be destroyed");
+    if (name == m_name) return makeError(UZFS_EINVAL, "the pool's root filesystem cannot be destroyed");
+    for (auto& [n, o] : m_datasets) {
         if (n.rfind(name + "@", 0) == 0) return makeError(UZFS_EBUSY, name + " has snapshots");
+        if (n.rfind(name + "/", 0) == 0) return makeError(UZFS_EBUSY, name + " has children");
+    }
     auto pre = ds(d->dsObj);
     if (!pre) return pre.error();
     if (auto r = requireDatasetOpsSupported("zfs destroy", {d->dsObj, d->dirObj}); !r) return r;
@@ -1046,6 +1088,8 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     if (!h) return h.error();
     auto e = dir(d->dirObj);
     if (!e) return e.error();
+    // The head's intent log goes with it (S17 §5.3, §5.6).
+    if (auto r = freeLogOfRootLocked(h->rootBp); !r) return r;
     // Only blocks born after the previous snapshot (the origin) belong to the head.
     std::vector<format::BlockPointer> blocks;
     if (auto r = collectTree(h->rootBp, blocks, h->prevSnapTxg); !r) return r;
@@ -1460,6 +1504,7 @@ Result<void> WritablePool::rollback(const std::string& snapshot) {
     if (auto r = rollbackPropertyCheck(*d, sd->dsObj); !r) return r;
     const uint64_t uniqueBefore = h->unique;
     const uint64_t t = m_openTxg;
+    if (auto r = freeLogOfRootLocked(h->rootBp); !r) return r;   // H's old intent log (S18 §6.14.2)
     d->os.reset();
     auto dr = dir(d->dirObj);
     if (!dr) return dr.error();
@@ -1495,6 +1540,7 @@ Result<void> WritablePool::rollback(const std::string& snapshot) {
     if (auto r = chargeDirectory(d->dirObj, -released.used, -released.comp, -released.uncomp, true,
                                  refreservationOf(d->dirObj), uniqueBefore); !r) return r;
     if (auto r = matchDatasetFeatures(d->dsObj, sd->dsObj); !r) return r;   // S18 §6.14.2
+    if (auto r = resetIntentLogHeaderLocked(*d); !r) return r;            // a zero log header (S18 §6.14.2)
     if (e->used) {
         auto d2 = dir(d->dirObj);
         if (!d2) return d2.error();
@@ -1536,7 +1582,9 @@ Result<void> WritablePool::cloneSnapshot(const std::string& snapshot, const std:
     entry->dirObj = *eDir;
     entry->dsObj = *k;
     entry->objsetType = sd->objsetType;
+    Dataset& clone = *entry;
     m_datasets[target] = std::move(entry);
+    if (auto r = resetIntentLogHeaderLocked(clone); !r) return r;   // intent-log reset (S18 §6.15)
     m_adminDirty = true;
     return syncLocked();
 }
@@ -1669,6 +1717,7 @@ Result<write::WritableObjectSet*> WritablePool::objsetFor(Dataset& d) {
     applyPolicy(**os, featureActive("hole_birth"));
     d.os = std::move(*os);
     if (auto r = applyDatasetPolicy(d); !r) return r.error();   // S20 §6.15
+    applyAccountingMode(d);   // S37 §6 (writable_fs.cpp)
     installKillHandler(d);
     return d.os.get();
 }
@@ -1723,6 +1772,8 @@ Result<std::unique_ptr<WritableVolume>> WritablePool::openVolume(const std::stri
 
     auto os = objsetFor(*d);
     if (!os) return os.error();
+    if (!readOnly)   // a claimed log is replayed before the first write (S17 §5.5)
+        if (auto r = prepareForWriteLocked(*d, nullptr); !r) return r.error();
     auto info = (*os)->info(1);
     if (!info) return info.error();
     auto z = zapOn(**os, 2, false);
@@ -1797,6 +1848,7 @@ Result<void> WritableVolume::read(uint64_t offset, std::span<uint8_t> out) {
     std::fill(out.begin(), out.end(), 0);
     if (offset >= logical) return {};
     size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), logical - offset));
+    scan::ReadOriginScope origin(m_pool->m_scan.get(), {d->dsObj, d->dirObj, 1, offset / std::max<uint32_t>(m_blockSize, 1)});
     return (*os)->read(1, offset, out.subspan(0, n));
 }
 

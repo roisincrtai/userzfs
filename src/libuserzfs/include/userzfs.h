@@ -36,7 +36,15 @@ enum {
     UZFS_EPERM = -11,     /* not permitted */
     UZFS_ESTATE = -12,    /* library not initialised, or wrong state */
     UZFS_EFEATURE = -13,  /* pool uses a feature this library does not support */
-    UZFS_ECORRUPT = -14   /* on-disk structure is invalid */
+    UZFS_ECORRUPT = -14,  /* on-disk structure is invalid */
+    /* filesystem operations (uzfs_fs_*) */
+    UZFS_ENOTDIR = -15,   /* not a directory */
+    UZFS_EISDIR = -16,    /* is a directory */
+    UZFS_ENOTEMPTY = -17, /* directory not empty */
+    UZFS_ENAMETOOLONG = -18, /* name too long */
+    UZFS_EXDEV = -19,     /* cross-namespace or cross-project link or rename */
+    UZFS_EILSEQ = -20,    /* illegal byte sequence in a name */
+    UZFS_EDQUOT = -21     /* quota exceeded */
 };
 
 /* Log levels for the log callback. */
@@ -249,6 +257,138 @@ UZFS_API int uzfs_pool_upgrade(uzfs_pool_t *pool, char **out_json);
  * 6.11); props are "property=value" assignments stored as local values. */
 UZFS_API int uzfs_volume_create_ex(uzfs_pool_t *pool, const char *name, uint64_t volsize, uint32_t volblocksize,
                                    int sparse, const char *const *props, size_t nprops);
+
+/*
+ * Cache: ARC, prefetch and cache devices (cache_api.cpp; doc/design/cache.md).
+ * Tunables have the names and meanings of the ZFS module parameters
+ * (zfs_arc_max, zfs_arc_min, zfs_arc_meta_balance, zfs_arc_sys_free,
+ * zfs_prefetch_disable, l2arc_write_max, ...); 0 means automatic where it
+ * does in ZFS.
+ */
+UZFS_API int uzfs_tunable_get(const char *name, uint64_t *value);
+/* Applies at once (a lower zfs_arc_max evicts before returning). */
+UZFS_API int uzfs_tunable_set(const char *name, uint64_t value);
+/* {"tunables":[{"name","value","effective","default","min","max","size","description"}]} */
+UZFS_API int uzfs_tunables(char **out_json);
+/* {"arcstats":{hits, misses, demand_data_hits, ..., c, p, size, ...},
+ *  "zfetchstats":{hits, misses, ...}} */
+UZFS_API int uzfs_arc_stats(char **out_json);
+/* Drops every cached buffer of every pool (testing, like zinject -a). */
+UZFS_API int uzfs_arc_flush(void);
+/* zpool add POOL cache DEV...: cache devices (L2ARC) of a writable pool,
+ * recorded in the MOS l2cache list with auxiliary labels and written in the
+ * persistent L2ARC format (spec S27), so they come back at import.
+ * force != 0 takes a device that carries another pool's label. */
+UZFS_API int uzfs_pool_cache_add(uzfs_pool_t *pool, const char *const *devices, size_t n, int force);
+/* zpool remove POOL DEV for a cache device. */
+UZFS_API int uzfs_pool_cache_remove(uzfs_pool_t *pool, const char *device);
+/* {"cache":[{"path","state","size","allocated","entries","hits","misses",...}]} */
+UZFS_API int uzfs_pool_cache_devices(uzfs_pool_t *pool, char **out_json);
+
+/*
+ * Filesystems (fs_api.cpp; specs S33-S38).  Objects are named by their
+ * object number ("ino"); uzfs_fs_root() gives the root directory.  Every
+ * modifying call is one operation in the pool's open transaction group;
+ * uzfs_fs_sync() makes everything durable (no intent log is written).
+ * Snapshots (fs@snap) open read-only.  Names are UTF-8, without '/'.
+ */
+typedef struct uzfs_fs uzfs_fs_t;
+
+/* zfs create [-p] [-o prop=value]... pool/fs (normalization, utf8only and
+ * casesensitivity included). */
+UZFS_API int uzfs_fs_create(uzfs_pool_t *pool, const char *name, const char *const *props, size_t nprops, int parents);
+/* zfs destroy of a filesystem or volume without snapshots or children. */
+UZFS_API int uzfs_dataset_destroy(uzfs_pool_t *pool, const char *name);
+/* Opens a filesystem (readonly != 0, or a snapshot, gives a read-only handle). */
+UZFS_API int uzfs_fs_open(uzfs_pool_t *pool, const char *name, int readonly, uzfs_fs_t **out);
+UZFS_API void uzfs_fs_close(uzfs_fs_t *fs);
+UZFS_API uint64_t uzfs_fs_root(uzfs_fs_t *fs);
+/* {"version","root","casesensitivity","normalization","utf8only","readonly","xattr","recordsize",...} */
+UZFS_API int uzfs_fs_info(uzfs_fs_t *fs, char **out_json);
+
+typedef struct uzfs_timespec { int64_t sec; uint32_t nsec; } uzfs_timespec_t;
+
+typedef struct uzfs_fs_attr {
+    uint32_t size;              /* sizeof(uzfs_fs_attr_t), set by the caller */
+    uint64_t ino, gen, mode, nlink, uid, gid, bytes, used, rdev, flags, projid, parent, xattr_dir;
+    uint32_t blksize;
+    uzfs_timespec_t atime, mtime, ctime, crtime;
+} uzfs_fs_attr_t;
+
+/* Lookup flags. */
+enum { UZFS_LOOKUP_CASE_INSENSITIVE = 1, UZFS_LOOKUP_EXACT_CASE = 2 };
+/* stored (optional) receives the name as stored, NUL-terminated. */
+UZFS_API int uzfs_fs_lookup(uzfs_fs_t *fs, uint64_t dir, const char *name, int flags, uint64_t *ino,
+                            char *stored, size_t stored_cap);
+/* A '/'-separated path relative to the root (no symbolic links followed). */
+UZFS_API int uzfs_fs_resolve(uzfs_fs_t *fs, const char *path, int flags, uint64_t *ino);
+UZFS_API int uzfs_fs_getattr(uzfs_fs_t *fs, uint64_t ino, uzfs_fs_attr_t *out);
+/* Return non-zero from the callback to stop.  type: S35 entry type (mode >> 12). */
+typedef int (*uzfs_fs_dirent_cb)(void *ctx, const char *name, uint64_t ino, uint32_t type, uint64_t cookie);
+UZFS_API int uzfs_fs_readdir(uzfs_fs_t *fs, uint64_t dir, uint64_t cookie, uzfs_fs_dirent_cb cb, void *ctx);
+UZFS_API int uzfs_fs_read(uzfs_fs_t *fs, uint64_t ino, uint64_t offset, void *buf, size_t len, size_t *got);
+UZFS_API int uzfs_fs_write(uzfs_fs_t *fs, uint64_t ino, uint64_t offset, const void *buf, size_t len, size_t *written);
+UZFS_API int uzfs_fs_truncate(uzfs_fs_t *fs, uint64_t ino, uint64_t size);
+UZFS_API int uzfs_fs_punch(uzfs_fs_t *fs, uint64_t ino, uint64_t offset, uint64_t len);
+UZFS_API int uzfs_fs_readlink(uzfs_fs_t *fs, uint64_t ino, char *buf, size_t cap, size_t *len);
+
+typedef struct uzfs_ace { uint16_t type, flags; uint32_t mask; uint64_t who; } uzfs_ace_t;
+
+typedef struct uzfs_fs_create_args {
+    uint32_t size;              /* sizeof(uzfs_fs_create_args_t) */
+    uint64_t mode;              /* file type and permissions, e.g. 0100644, 040755, 0120777 */
+    uint32_t uid, gid;
+    uint64_t rdev;
+    const char *target;         /* symbolic links */
+    const uzfs_ace_t *aces;     /* supplied ACL (NULL: inherited) */
+    size_t naces;
+    uint64_t acl_flags;         /* protected/defaulted/auto-inherit of a supplied ACL (S36 3.4) */
+    uint64_t dos_flags;         /* ZPL_FLAGS bits 32-46 (S34 4.4) */
+    int has_crtime;
+    uzfs_timespec_t crtime;
+} uzfs_fs_create_args_t;
+UZFS_API int uzfs_fs_create_node(uzfs_fs_t *fs, uint64_t dir, const char *name, const uzfs_fs_create_args_t *args,
+                                 uint64_t *ino);
+UZFS_API int uzfs_fs_unlink(uzfs_fs_t *fs, uint64_t dir, const char *name, int flags);
+UZFS_API int uzfs_fs_rmdir(uzfs_fs_t *fs, uint64_t dir, const char *name, int flags);
+enum { UZFS_RENAME_NOREPLACE = 0x100 };   /* combined with the UZFS_LOOKUP_* flags */
+UZFS_API int uzfs_fs_rename(uzfs_fs_t *fs, uint64_t sdir, const char *sname, uint64_t tdir, const char *tname,
+                            int flags);
+UZFS_API int uzfs_fs_link(uzfs_fs_t *fs, uint64_t dir, const char *name, uint64_t ino);
+
+enum {
+    UZFS_SET_MODE = 1, UZFS_SET_UID = 2, UZFS_SET_GID = 4, UZFS_SET_SIZE = 8, UZFS_SET_ATIME = 16,
+    UZFS_SET_MTIME = 32, UZFS_SET_CTIME = 64, UZFS_SET_CRTIME = 128, UZFS_SET_FLAGS = 256, UZFS_SET_PROJID = 512
+};
+typedef struct uzfs_fs_setattr {
+    uint32_t size;              /* sizeof(uzfs_fs_setattr_t) */
+    uint32_t mask;              /* UZFS_SET_* */
+    uint64_t mode, uid, gid, bytes, flags, projid;
+    uzfs_timespec_t atime, mtime, ctime, crtime;
+} uzfs_fs_setattr_t;
+UZFS_API int uzfs_fs_setattr(uzfs_fs_t *fs, uint64_t ino, const uzfs_fs_setattr_t *set);
+
+/* Extended attributes: names as stored (S38 4.5: bare names; a "user." name
+ * is also found by its bare form).  *names: NUL-separated, freed with
+ * uzfs_free; *value likewise.  setxattr flags: 1 create only, 2 replace only. */
+UZFS_API int uzfs_fs_listxattr(uzfs_fs_t *fs, uint64_t ino, char **names, size_t *len);
+UZFS_API int uzfs_fs_getxattr(uzfs_fs_t *fs, uint64_t ino, const char *name, void **value, size_t *len);
+UZFS_API int uzfs_fs_setxattr(uzfs_fs_t *fs, uint64_t ino, const char *name, const void *value, size_t len, int flags);
+UZFS_API int uzfs_fs_removexattr(uzfs_fs_t *fs, uint64_t ino, const char *name);
+
+/* ACLs (S36): *count receives the number of entries (fill up to cap). */
+UZFS_API int uzfs_fs_getacl(uzfs_fs_t *fs, uint64_t ino, uzfs_ace_t *out, size_t cap, size_t *count, uint64_t *acl_flags);
+/* acl_flags < 0 keeps the object's protected/defaulted/auto-inherit bits. */
+UZFS_API int uzfs_fs_setacl(uzfs_fs_t *fs, uint64_t ino, const uzfs_ace_t *aces, size_t n, int64_t acl_flags);
+/* FUID domains (S36 5.2): index >= 1 <-> domain string (a SID prefix). */
+UZFS_API int uzfs_fs_fuid_domain(uzfs_fs_t *fs, uint32_t index, char *buf, size_t cap);
+UZFS_API int uzfs_fs_fuid_index(uzfs_fs_t *fs, const char *domain, int create, uint32_t *index);
+
+/* Commits everything written so far (fsync). */
+UZFS_API int uzfs_fs_sync(uzfs_fs_t *fs);
+UZFS_API int uzfs_fs_statfs(uzfs_fs_t *fs, uint64_t *used, uint64_t *available, uint64_t *referenced);
+/* Checks the filesystem's invariants: {"problems":[...], "objects":n, ...}. */
+UZFS_API int uzfs_fs_check(uzfs_fs_t *fs, char **out_json);
 
 #ifdef __cplusplus
 }

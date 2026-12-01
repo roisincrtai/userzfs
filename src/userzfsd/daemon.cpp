@@ -71,6 +71,7 @@ bool Daemon::start(int controlFd) {
         return false;
     }
     m_engineUp = true;
+    if (!applyTunables()) return false;   // tunables: of userzfs.yaml
 
     for (const RamDiskSection& r : m_config.ramdisks) {
         rc = uzfs_ramdisk_create(r.name.c_str(), r.size, r.sectorSize);
@@ -96,10 +97,9 @@ bool Daemon::start(int controlFd) {
     if (!m_nbd->start(m_config.nbd))
         logError("nbd", "NBD service did not start: " + m_nbd->status().error);
     // SMB shares of filesystem datasets open through the filesystem engine
-    // once it exists; "mem:" shares are served by smbfs itself.
-    m_config.smb.openVfs = [](const smb::ShareSpec&, std::string& err) -> std::shared_ptr<smb::Vfs> {
-        err = "filesystem datasets are not available yet";
-        return nullptr;
+    // (pools_fs.cpp); "mem:" shares are served by smbfs itself.
+    m_config.smb.openVfs = [this](const smb::ShareSpec& sh, std::string& err) -> std::shared_ptr<smb::Vfs> {
+        return m_pools->openFilesystem(sh.dataset, sh.readOnly, err);
     };
     m_smb = std::make_unique<smb::SmbService>(sink);
     if (!m_smb->start(m_config.smb))
@@ -214,6 +214,8 @@ Value Daemon::handle(const Value& request) {
         requestStop("shutdown requested over the control socket");
         return control::makeOk();
     }
+    if (cmd.rfind("tunable.", 0) == 0) return cmdTunable(cmd.substr(8), args);
+    if (cmd.rfind("arc.", 0) == 0) return cmdArc(cmd.substr(4));
     if (cmd.rfind("ramdisk.", 0) == 0) return cmdRamDisk(cmd.substr(8), args);
     if (cmd.rfind("device.", 0) == 0) return cmdDevice(cmd.substr(7), args);
     if (cmd == "iscsi.status") return control::makeOk(cmdIscsiStatus());
@@ -245,6 +247,7 @@ Value Daemon::cmdStatus() const {
     r.set("control_socket", m_config.daemon.controlSocket);
     r.set("log_level", Logger::levelName(Logger::instance().level()));
     r.set("engine", m_engineUp ? "running" : "down");
+    if (m_engineUp) r.set("cache", cacheSummary());
 
     Value pools = Value::array();
     for (const PoolSection& p : m_config.pools) {

@@ -133,9 +133,26 @@ struct NbdService::Impl {
     std::thread acceptThread;
     std::mutex connMutex;
     std::list<std::thread> connThreads;
+    std::vector<std::thread::id> connDone;   // finished connection threads, joined by the accept loop
     std::list<int> connFds;
     std::atomic<uint32_t> connections{0};
     std::atomic<uint64_t> bytesRead{0}, bytesWritten{0}, readOps{0}, writeOps{0};
+
+    // Joins the connection threads that have finished: a joinable thread
+    // keeps its stack until it is joined, so a long-running server that
+    // never reaped them would grow by one stack per connection.
+    void reapLocked() {
+        if (connDone.empty()) return;
+        for (auto it = connThreads.begin(); it != connThreads.end();) {
+            if (std::find(connDone.begin(), connDone.end(), it->get_id()) != connDone.end()) {
+                it->join();
+                it = connThreads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        connDone.clear();
+    }
 
     void log(int level, const std::string& msg) {
         if (sink) sink(level, "nbd", msg);
@@ -239,6 +256,7 @@ struct NbdService::Impl {
                 ::setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
                 std::lock_guard<std::mutex> lock(connMutex);
+                reapLocked();
                 connFds.push_back(c);
                 connThreads.emplace_back([this, c] {
                     connections.fetch_add(1);
@@ -247,6 +265,7 @@ struct NbdService::Impl {
                     std::lock_guard<std::mutex> l(connMutex);
                     connFds.remove(c);
                     ::close(c);
+                    connDone.push_back(std::this_thread::get_id());
                 });
             }
         }

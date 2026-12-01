@@ -32,26 +32,13 @@
 
 ## Buffer cache
 
-The cache design is our own and does not follow other implementations.
-
-- **Keys:** (object set id, object, level, block id). Values: `Buffer` with
-  data in a pooled allocation.
-- **Sharding:** many shards, each with its own lock, chosen by key hash.
-- **Eviction:** an admission-filtered segmented LRU (W-TinyLFU style). A small
-  window LRU sits in front of a main area of probation and protected segments,
-  with a frequency sketch deciding admission. It resists scans (scrub, send,
-  sequential volume reads) without per-workload tuning.
-- **Sizes:** buffers are logical (decompressed, decrypted) and sized by block
-  size. A secondary **compressed cache** (optional, M12) keeps on-disk-form
-  blocks to multiply effective capacity.
-- **Pinning:** referenced and dirty buffers are never evicted. Metadata
-  priority is a weight in the admission policy.
-- **Prefetch:** a per-dnode stream detector (sequential and strided). On
-  volumes it prefetches data and indirect blocks; for traversal it prefetches
-  indirect levels ahead.
-- **Cache vdevs (L2):** optional, M12. A ring buffer on the cache device fed
-  from blocks about to be evicted. The persistent header and log-block format
-  follow spec S27, so contents survive re-import.
+Verified blocks are cached below the object layer by the ARC
+([cache.md](cache.md)): a process-wide adaptive replacement cache keyed by
+DVA and checked against birth and checksum, with MRU/MFU and ghost lists,
+metadata/data balance, predictive prefetch per object and cache devices
+(L2ARC). Object sets keep only their indirect blocks and dirty buffers
+themselves; the dataset properties `primarycache`, `secondarycache` and
+`prefetch` travel with each object set to the reads it makes.
 
 ## Dirty data and copy-on-write
 

@@ -2,6 +2,8 @@
 
 #include "userzfs.h"
 
+#include "../cache/arc.h"
+#include "../cache/tunables.h"
 #include "../platform/device.h"
 
 #include <atomic>
@@ -63,6 +65,7 @@ int uzfs_init(const uzfs_init_opts_t* opts) {
         g_opts = *opts;
     }
     g_initialized.store(true);
+    userzfs::cache::setMemoryLimit(g_opts.memory_limit);   // bounds zfs_arc_max when automatic
     logMessage(UZFS_LOG_INFO, "core",
                std::string("libuserzfs ") + USERZFS_VERSION_STRING + " initialised");
     return UZFS_OK;
@@ -72,6 +75,9 @@ void uzfs_fini(void) {
     std::lock_guard<std::mutex> lock(g_initMutex);
     if (!g_initialized.load()) return;
     userzfs::platform::DeviceRegistry::instance().clear();
+    userzfs::cache::flushAll();
+    userzfs::cache::resetTunables();
+    userzfs::cache::setMemoryLimit(0);
     logMessage(UZFS_LOG_INFO, "core", "libuserzfs shut down");
     g_initialized.store(false);
     g_opts = uzfs_init_opts_t{};
@@ -102,6 +108,13 @@ const char* uzfs_strerror(int code) {
     case UZFS_ESTATE: return "invalid state";
     case UZFS_EFEATURE: return "unsupported pool feature";
     case UZFS_ECORRUPT: return "corrupt on-disk structure";
+    case UZFS_ENOTDIR: return "not a directory";
+    case UZFS_EISDIR: return "is a directory";
+    case UZFS_ENOTEMPTY: return "directory not empty";
+    case UZFS_ENAMETOOLONG: return "name too long";
+    case UZFS_EXDEV: return "cross-device link";
+    case UZFS_EILSEQ: return "illegal byte sequence";
+    case UZFS_EDQUOT: return "quota exceeded";
     default: return "unknown error";
     }
 }

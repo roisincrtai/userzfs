@@ -96,7 +96,7 @@ void Sha256::update(const void* data, size_t len) {
         p += 64;
         len -= 64;
     }
-    std::memcpy(m_buf, p, len);
+    if (len) std::memcpy(m_buf, p, len);
     m_bufLen = len;
 }
 
@@ -156,7 +156,7 @@ void Sha512_256::update(const void* data, size_t len) {
         p += 128;
         len -= 128;
     }
-    std::memcpy(m_buf, p, len);
+    if (len) std::memcpy(m_buf, p, len);
     m_bufLen = len;
 }
 

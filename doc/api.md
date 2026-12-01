@@ -183,6 +183,24 @@ namespace userzfs {
 }
 ```
 
+## Cache
+
+The ARC, prefetch and cache devices ([design/cache.md](design/cache.md)).
+
+```c
+int uzfs_tunable_get(const char *name, uint64_t *value);   /* zfs_arc_max, l2arc_write_max, ... */
+int uzfs_tunable_set(const char *name, uint64_t value);    /* applies at once */
+int uzfs_tunables(char **out_json);                         /* name, value, effective, default, range, description */
+int uzfs_arc_stats(char **out_json);                        /* {"arcstats":{...}, "zfetchstats":{...}} */
+int uzfs_arc_flush(void);                                   /* drop every cached buffer */
+int uzfs_pool_cache_add(uzfs_pool_t *, const char *const *devices, size_t n, int force);
+int uzfs_pool_cache_remove(uzfs_pool_t *, const char *device);
+int uzfs_pool_cache_devices(uzfs_pool_t *, char **out_json);
+```
+
+`uzfs_init_opts_t.memory_limit` bounds an automatic `zfs_arc_max`;
+`uzfs_fini()` drops the cache and restores the tunables' defaults.
+
 ## Administration
 
 The engine API is used by userzfsd. Administrators use `userzfs_cli`, which

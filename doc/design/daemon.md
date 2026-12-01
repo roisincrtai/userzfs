@@ -77,7 +77,8 @@ Unknown keys are errors, so typos are caught.
 | Section | Keys |
 |---|---|
 | `daemon` | `control_socket`, `pid_file`, `log_file` (empty: stderr or syslog), `log_level` (trace, debug, info, warn, error), `state_dir` |
-| `engine` | `memory_limit` (size; 0 = automatic), `io_threads`, `cpu_threads` |
+| `engine` | `memory_limit` (size; 0 = automatic; also bounds an automatic `zfs_arc_max`), `io_threads`, `cpu_threads` |
+| `tunables` | cache tunables by their ZFS names, `name: value` (numbers or sizes): `zfs_arc_max`, `zfs_arc_min`, `zfs_arc_meta_balance`, `zfs_arc_sys_free`, `zfs_arc_evict_batch_limit`, `zfs_prefetch_disable`, `zfs_compressed_arc_enabled`, `zfetch_*`, `l2arc_*` ([cache.md](cache.md)). Applied after the engine starts; an unknown name or a value out of range stops the start with the file and line |
 | `ramdisks[]` | `name`, `size` (≥ 64M), `sector_size` (512 or 4096): RAM disks created at startup for quick tests |
 | `scan[]` | device paths and folders of vdev files that the device scan may examine (nothing else is scanned) |
 | `pools[]` | `name`, `devices` (files, raw disks under `/dev`, or `ram:NAME`), `import` (at startup), `readonly` |
@@ -113,10 +114,15 @@ served concurrently, one thread per connection.
 |---|---|---|
 | `daemon.ping` | — | `{pong: true}` |
 | `daemon.version` | — | daemon, library and ABI versions, pool version |
-| `daemon.status` | — | pid, uptime, mode, config, pools, service states |
+| `daemon.status` | — | pid, uptime, mode, config, pools, service states, `cache` (ARC size, c, c_min, c_max, p, hits, misses, hit_ratio, data/metadata/MRU/MFU/ghost sizes, L2ARC size and hits) |
 | `daemon.stats` | — | cumulative I/O counters (operations, bytes) for iSCSI, NBD and devices, plus `objects`: one entry per device, pool, dataset, target, LUN, export, share and service (`id` = `kind:name`, see [ui.md](ui.md)); with a timestamp; clients derive rates |
 | `daemon.log_level` | `level` (optional) | current level |
 | `daemon.shutdown` | — | stops the daemon after replying |
+| `tunable.list` | — | every tunable: name, value, effective (resolved automatic) value, default, min, max, description |
+| `tunable.get` | `name` | `{name, value, effective, default, description}` |
+| `tunable.set` | `name`, `value` (number, or a size string such as `"4G"`) | applies at once (a lower `zfs_arc_max` evicts before the reply); the new state as for `tunable.get` |
+| `arc.stats` | — | `{arcstats: {...}, zfetchstats: {...}, cache_devices: [...]}` with the arcstats names ([cache.md](cache.md)) |
+| `arc.flush` | — | drops every cached buffer of every pool |
 | `ramdisk.create` / `ramdisk.destroy` / `ramdisk.list` | `name`, `size`, `sector_size` | RAM disks of the daemon |
 | `device.probe` | `spec` | size, sectors, kind, I/O counters of a device |
 | `device.mkfile` | `path`, `size` | creates a sparse file vdev |
@@ -141,7 +147,9 @@ Served today (milestones M1–M3; `userzfsd/pools.cpp`):
 | `zpool destroy` | `-f`, `pool` | writable pools; the labels are marked destroyed; refused while volumes are served |
 | `zpool sync` | `pool`… | commits a txg now (writable pools also sync every 5 s) |
 | `zpool list` | `-H`, `-p`, `-o` | SIZE, ALLOC, FREE (writable pools), HEALTH, READONLY |
-| `zpool status` | `pool`… | vdev tree with health (ONLINE / DEGRADED / UNAVAIL from the open devices and the redundancy) |
+| `zpool status` | `pool`… | vdev tree with health (ONLINE / DEGRADED / UNAVAIL from the open devices and the redundancy), then the `cache` devices |
+| `zpool add` | `[-f] pool cache device…` | cache devices (L2ARC) of a writable pool, recorded in the MOS `l2cache` list with auxiliary labels and written in the persistent format of spec S27 (the index is rebuilt at import); a device with a pool member label needs `-f`. Other vdev kinds: `ENOTSUP` |
+| `zpool remove` | `pool device…` | cache devices (by path or last path component); other vdevs: `ENOTSUP` |
 | `zpool get` | `prop,…\|all` | size, health, guid, version, readonly, txg |
 | `zfs list` | `-H`, `-p`, `-r`, `-d`, `-t`, `-o` | name, type, used, refer, volsize, volblocksize, origin, guid, creation, … |
 | `zfs get` | `prop,…\|all`, `-H`, `-p`, `-r` | the properties M1 can report; source `-` |
@@ -178,6 +186,8 @@ userzfs_cli [-s socket | -c config] [--json] <group> <command> [args...]
 | `device` | `probe SPEC`, `scan [PATH…]` |
 | `mkfile` | `SIZE PATH`: sparse file for a file vdev |
 | `smb` | `status` (share management comes with M8) |
+| `tunable` | `list`, `get NAME`, `set NAME VALUE` (VALUE may carry `K`/`M`/`G`/`T`): cache tunables, e.g. `userzfs_cli tunable set zfs_arc_max 4G` |
+| `arcstat` | `[-f field,…] [interval [count]]` arcstat-style lines (first line: totals since start, then rates per interval); `-v` lists the fields; `-a` prints every arcstats and zfetchstats counter and the cache devices; `flush` drops every cached buffer |
 
 Socket lookup: `-s`, then `daemon.control_socket` from `-c config`, then
 `$USERZFS_SOCKET`, then the default config file, then

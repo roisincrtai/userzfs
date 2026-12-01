@@ -102,16 +102,14 @@ private:
 };
 
 // The S11 name hash (salted CRC-64, §5.1.2), untruncated (H_raw), over the
-// name's hashed form for `normFlags`.  Returns 0 when that form cannot be
-// computed here (see zapHashChecked).
+// name's hashed form for `normFlags` (S35 §5.2 text preparation for
+// non-ASCII names).  Returns 0 for invalid flags (see zapHashChecked).
 uint64_t zapHash(const std::string& name, uint64_t salt, uint64_t normFlags = 0);
 
-// As zapHash, but reports UZFS_ENOTSUP when the name needs text preparation
-// this library does not implement yet (non-ASCII names with non-zero
-// normalisation flags), and UZFS_EINVAL for invalid flag combinations.
+// As zapHash, but reports UZFS_EINVAL for invalid flag combinations.
 Result<uint64_t> zapHashChecked(std::string_view name, uint64_t salt, uint64_t normFlags);
 
-// The hashed form of a string key (S11 §5.2), with the same limits.
+// The hashed form of a string key (S11 §5.2, S35 §5.2).
 Result<std::string> zapPrepareName(std::string_view name, uint64_t normFlags);
 
 // H_raw of a binary key (S11 §5.1.3), or the first word for pre-hashed ZAPs

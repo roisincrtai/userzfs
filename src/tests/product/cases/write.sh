@@ -51,7 +51,7 @@ expect "zfs create -V -b 8K" 0 c zfs create -V 16M -b 8K wm/vol
 expect "zfs create -V -o volblocksize=128K" 0 c zfs create -V 32M -o volblocksize=128K wr/vol
 expect "zfs create -V with a size that is not a multiple of the block" 1 c zfs create -V 1000 ws/odd
 expect "zfs create -V of an existing name" 1 c zfs create -V 32M ws/vol
-expect "zfs create of a filesystem (not yet)" 1 c zfs create ws/fs
+expect "zfs create of a filesystem" 0 c zfs create ws/fs
 expect "zfs list volumes" 0 c zfs list -H -p -o name,type,volsize,volblocksize -t volume
 contains "ws/vol 32 MiB" $'ws/vol\tvolume\t33554432\t16384'
 contains "wm/vol 8K blocks" $'wm/vol\tvolume\t16777216\t8192'

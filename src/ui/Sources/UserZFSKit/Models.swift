@@ -57,6 +57,28 @@ public struct DaemonStatus: Decodable, Sendable, Equatable {
     public let engine: String
     public let pools: [Pool]
     public let services: Services
+    public let cache: Cache?
+
+    /// The ARC summary of daemon.status ("cache"; arcstats names).
+    public struct Cache: Decodable, Sendable, Equatable {
+        public let size: Int64
+        public let c: Int64
+        public let cMin: Int64?
+        public let cMax: Int64
+        public let p: Int64?
+        public let hits: Int64
+        public let misses: Int64
+        public let hitRatio: Double
+        public let dataSize: Int64?
+        public let metadataSize: Int64?
+        public let mruSize: Int64?
+        public let mfuSize: Int64?
+        public let demandHitPredictivePrefetch: Int64?
+        public let evictions: Int64?
+        public let l2Asize: Int64?
+        public let l2Hits: Int64?
+        public let l2Misses: Int64?
+    }
 }
 
 public struct IscsiStatus: Decodable, Sendable, Equatable {

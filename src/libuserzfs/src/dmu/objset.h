@@ -67,6 +67,9 @@ public:
     // One block of the tree: level 0 = data block `blockId`.  A hole yields a
     // zero-filled block of the right size with `order` = the dnode's order.
     Result<BlockData> block(int level, uint64_t blockId);
+    // The block pointer of block (level, blockId); a hole when the block
+    // reads as zeros (hole on the path, beyond max block id).
+    Result<format::BlockPointer> blockPointer(int level, uint64_t blockId);
 
 private:
     friend class ObjectSet;
@@ -93,6 +96,10 @@ public:
     uint64_t type() const { return m_type; }            // object-set type (S09)
     const DnodeInfo& metaDnode() const { return m_meta.info(); }
     BlockReader& reader() { return m_reader; }
+    // The dataset's cache policies (primarycache, secondarycache, prefetch)
+    // applied to every read of this object set.
+    void setCacheHints(const cache::CacheHints& hints) { m_hints = hints; }
+    const cache::CacheHints& cacheHints() const { return m_hints; }
 
     // Object `object`; UZFS_ENOENT when it is free.
     Result<Dnode> dnode(uint64_t object);
@@ -120,6 +127,7 @@ private:
     uint32_t slotsPerBlock() const { return uint32_t(m_meta.info().dataBlockSize / kDnodeSlotSize); }
 
     BlockReader& m_reader;
+    cache::CacheHints m_hints;
     uint64_t m_type = 0;
     Dnode m_meta;
     uint64_t m_flags = 0;

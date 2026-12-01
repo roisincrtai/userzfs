@@ -2,6 +2,7 @@
 
 #include "device.h"
 
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <algorithm>

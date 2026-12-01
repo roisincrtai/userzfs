@@ -139,7 +139,7 @@ void Fletcher2::update(std::span<const uint8_t> data) {
         p += 16;
         n -= 16;
     }
-    std::memcpy(m_pending, p, n);
+    if (n) std::memcpy(m_pending, p, n);   // p may be null for an empty input
     m_pendingLen = n;
 }
 
@@ -169,7 +169,7 @@ void Fletcher4::update(std::span<const uint8_t> data) {
         p += 4;
         n -= 4;
     }
-    std::memcpy(m_pending, p, n);
+    if (n) std::memcpy(m_pending, p, n);   // p may be null for an empty input
     m_pendingLen = n;
 }
 

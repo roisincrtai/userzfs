@@ -32,6 +32,10 @@ add_executable(userzfs_unit_tests
     unit/test_smb_crypto.cpp
     unit/test_smb_proto.cpp
     unit/test_rename_promote.cpp
+    unit/test_zpl.cpp
+    unit/test_zpl_golden.cpp
+    unit/test_cache.cpp
+    unit/test_corruption.cpp
     ${PROJECT_SOURCE_DIR}/src/userzfsd/config.cpp
 )
 target_include_directories(userzfs_unit_tests PRIVATE
@@ -67,10 +71,21 @@ add_test(NAME product
          COMMAND ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/product/run.sh
                  $<TARGET_FILE:userzfsd> $<TARGET_FILE:userzfs_cli>)
 set_tests_properties(product PROPERTIES TIMEOUT 300
-    ENVIRONMENT "NBD_PROBE=$<TARGET_FILE:nbd_probe>;UI_PROBE=${CMAKE_BINARY_DIR}/tests/userzfs-ui-probe;GOLDEN_UNPACK=$<TARGET_FILE:golden_unpack>;GOLDEN_POOLS=${CMAKE_CURRENT_SOURCE_DIR}/golden/pools")
+    ENVIRONMENT "NBD_PROBE=$<TARGET_FILE:nbd_probe>;UI_PROBE=${CMAKE_BINARY_DIR}/tests/userzfs-ui-probe;GOLDEN_UNPACK=$<TARGET_FILE:golden_unpack>;GOLDEN_POOLS=${PROJECT_SOURCE_DIR}/testdata/golden/pools")
 
 # mkpool: pools written by libuserzfs, for the native-ZFS check (tests/golden/check-written.sh).
-add_executable(mkpool tools/mkpool.cpp)
+add_executable(mkpool tools/mkpool.cpp tools/mkpool_fs.cpp)
 target_include_directories(mkpool PRIVATE ${PROJECT_SOURCE_DIR}/src/libuserzfs/src)
 target_link_libraries(mkpool PRIVATE userzfs_engine)
 set_target_properties(mkpool PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+
+# libFuzzer targets (-DUSERZFS_FUZZ=ON, clang only).
+if(USERZFS_FUZZ)
+    add_subdirectory(fuzz)
+endif()
+
+# arc_bench: volume read throughput with and without the ARC (cache/).
+add_executable(arc_bench tools/arc_bench.cpp)
+target_include_directories(arc_bench PRIVATE ${PROJECT_SOURCE_DIR}/src/libuserzfs/src)
+target_link_libraries(arc_bench PRIVATE userzfs_engine)
+set_target_properties(arc_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)

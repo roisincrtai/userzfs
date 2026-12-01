@@ -169,7 +169,7 @@ Result<void> encodeDnode(const DnodeInfo& d, std::span<uint8_t> out, ByteOrder o
 Result<BlockData> Dnode::indirect(int level, uint64_t id, const BlockPointer& bp) {
     CachedIndirect& c = m_indirect[size_t(level)];
     if (c.valid && c.id == id) return c.data;
-    auto data = m_os->reader().read(bp);
+    auto data = m_os->reader().read(bp, m_os->m_hints);
     if (!data) return data.error();
     if (data->size() != (uint64_t(1) << m_info.indirectShift))
         return corrupt("object " + std::to_string(m_info.object) + ": indirect block size differs from the indirect shift");
@@ -179,12 +179,26 @@ Result<BlockData> Dnode::indirect(int level, uint64_t id, const BlockPointer& bp
 
 Result<BlockData> Dnode::block(int level, uint64_t blockId) {
     const DnodeInfo& d = m_info;
+    const uint64_t size = level == 0 ? d.dataBlockSize : (uint64_t(1) << d.indirectShift);
+    auto located = blockPointer(level, blockId);
+    if (!located) return located.error();
+    const BlockPointer& bp = *located;
+    if (bp.isHole()) return m_os->zeroBlock(size, d.order);
+    if (level > 0) return indirect(level, blockId, bp);
+    auto data = m_os->reader().read(bp, m_os->m_hints);
+    if (!data) return data.error();
+    if (data->size() != size)
+        return corrupt("object " + std::to_string(d.object) + ": data block lsize differs from the data block size");
+    return data;
+}
+
+Result<BlockPointer> Dnode::blockPointer(int level, uint64_t blockId) {
+    const DnodeInfo& d = m_info;
     if (!d.allocated()) return makeError(UZFS_ENOENT, "object " + std::to_string(d.object) + " is free");
     if (level < 0 || level >= d.levels) return makeError(UZFS_EINVAL, "block level out of range");
 
-    const uint64_t size = level == 0 ? d.dataBlockSize : (uint64_t(1) << d.indirectShift);
     const unsigned e = d.indirectShift - kBpShift;   // log2(block pointers per indirect block)
-    const auto zeros = [&] { return m_os->zeroBlock(size, d.order); };
+    const auto zeros = [] { return Result<BlockPointer>(format::holeBlockPointer()); };
     const std::string where = "object " + std::to_string(d.object) + ": ";
 
     // Blocks wholly beyond max block id read as zeros (S10 §4.3).
@@ -213,11 +227,7 @@ Result<BlockData> Dnode::block(int level, uint64_t blockId) {
     if (bp.isHole()) return zeros();
     if (bp.level != level) return corrupt(where + "block pointer level " + std::to_string(bp.level) + " where " + std::to_string(level) + " expected");
     if (bp.type != d.type) return corrupt(where + "block pointer type differs from the object's type");
-    if (level > 0) return indirect(level, blockId, bp);
-    auto data = m_os->reader().read(bp);
-    if (!data) return data.error();
-    if (data->size() != size) return corrupt(where + "data block lsize differs from the data block size");
-    return data;
+    return bp;
 }
 
 Result<void> Dnode::read(uint64_t offset, std::span<uint8_t> out) {
@@ -241,6 +251,13 @@ Result<void> Dnode::read(uint64_t offset, std::span<uint8_t> out) {
         std::memcpy(out.data() + done, blk->data() + inBlock, n);
         done += n;
         pos += n;
+    }
+    // Predictive prefetch of what follows a sequential read (cache/prefetch.h).
+    if (!out.empty() && m_os->reader().cache()) {
+        const uint64_t first = offset / D, last = (offset + out.size() - 1) / D;
+        m_os->reader().noteRead(reinterpret_cast<uintptr_t>(m_os), d.object, first, last - first + 1, D, d.maxBlockId,
+                                format::objectTypeInfo(d.type).metadata, m_os->m_hints,
+                                [this](uint64_t id) { return blockPointer(0, id); });
     }
     return {};
 }

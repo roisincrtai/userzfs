@@ -37,6 +37,27 @@ final class UserZFSKitTests: XCTestCase {
         XCTAssertEqual(s.services.smb.stateText, "not running: not implemented")
     }
 
+    func testDecodeDaemonStatusCache() throws {
+        let json: [String: Any] = [
+            "ok": true,
+            "result": [
+                "pid": 1, "uptime_seconds": 1, "mode": "subprocess", "config": "c", "control_socket": "s",
+                "log_level": "info", "engine": "running", "pools": [],
+                "services": [
+                    "iscsi": ["enabled": false, "running": false],
+                    "smb": ["enabled": false, "running": false],
+                ],
+                "cache": ["size": 1048576, "c": 4194304, "c_min": 1048576, "c_max": 8388608, "p": 2097152,
+                          "hits": 90, "misses": 10, "hit_ratio": 90.0, "mru_size": 524288, "mfu_size": 524288,
+                          "l2_asize": 0, "l2_hits": 0, "l2_misses": 0],
+            ],
+        ]
+        let s = try ControlClient.decodeResult(json, as: DaemonStatus.self)
+        XCTAssertEqual(s.cache?.cMax, 8388608)
+        XCTAssertEqual(s.cache?.hitRatio, 90.0)
+        XCTAssertEqual(s.cache?.mfuSize, 524288)
+    }
+
     func testDaemonErrorIsThrown() {
         let json: [String: Any] = ["ok": false, "error": "zpool create: not implemented yet", "code": -7]
         XCTAssertThrowsError(try ControlClient.decodeResult(json, as: Ping.self)) { error in

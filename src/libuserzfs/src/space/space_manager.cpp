@@ -418,6 +418,7 @@ public:
     Result<std::array<format::Dva, 3>> allocate(uint64_t psize, int copies, uint64_t txg) override;
     Result<std::array<format::Dva, 3>> allocateLocked(uint64_t psize, int copies, uint64_t txg);
     void free(const format::Dva& dva, uint64_t txg, bool immediate) override;
+    Result<void> claim(const format::Dva& dva, uint64_t txg) override;
     Result<bool> syncTxg(uint64_t txg, write::ObjectWriter& mos) override;
 
     void txgDone(uint64_t txg) override {
@@ -481,7 +482,8 @@ public:
             Metaslab& ms = t.ms[s >> t.shift];
             RangeSet back;
             back.add(s, e);
-            for (const auto& [a, b] : ms.allocated.intersection(s, e).ranges()) back.remove(a, b);
+            const RangeSet taken = ms.allocated.intersection(s, e);   // outlives the loop
+            for (const auto& [a, b] : taken.ranges()) back.remove(a, b);
             for (const auto& [a, b] : back.ranges()) ms.free.add(a, b);
         }
     }
@@ -636,7 +638,9 @@ private:
         // have allocated a deferred range).
         RangeSet back;
         back.add(d.start, d.end);
-        for (const auto& [s, e] : ms.allocated.intersection(d.start, d.end).ranges()) back.remove(s, e);
+        // The intersection must outlive the loop: ranges() refers into it.
+        const RangeSet taken = ms.allocated.intersection(d.start, d.end);
+        for (const auto& [s, e] : taken.ranges()) back.remove(s, e);
         for (const auto& [s, e] : back.ranges()) {
             ms.free.add(s, e);
             if (m_collect && m_released.size() < kMaxReleased) m_released.push_back({t.id, s, e});
@@ -748,6 +752,22 @@ Result<std::array<format::Dva, 3>> Manager::allocateLocked(uint64_t psize, int c
         }
     }
     return out;
+}
+
+Result<void> Manager::claim(const format::Dva& dva, uint64_t) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_index.find(dva.vdev);
+    if (it == m_index.end()) return makeError(UZFS_EINVAL, "claim on vdev " + std::to_string(dva.vdev) + " without metaslabs");
+    TopLevel& t = m_tops[it->second];
+    if (dva.gang) return makeError(UZFS_ENOTSUP, "claim of a gang DVA");
+    const uint64_t k = dva.offset >> t.shift;
+    if (dva.asize == 0 || k >= t.ms.size()) return makeError(UZFS_EINVAL, "claim outside the metaslabs");
+    Metaslab& ms = t.ms[k];
+    const uint64_t s = dva.offset, e = dva.offset + dva.asize;
+    if (e > ms.start + ms.size) return makeError(UZFS_EINVAL, "claim across a metaslab boundary");
+    if (!ms.free.contains(s, e)) return makeError(UZFS_EEXIST, "claimed range is not free");
+    recordAlloc(ms, s, e);
+    return {};
 }
 
 void Manager::free(const format::Dva& dva, uint64_t txg, bool immediate) {

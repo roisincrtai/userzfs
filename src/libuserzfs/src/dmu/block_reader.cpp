@@ -9,6 +9,7 @@
 // The checksum is the only judge of good data: vdevs never see it.
 #include "block_reader.h"
 
+#include "../cache/arc.h"
 #include "../codec/compress.h"
 #include "../format/objtype.h"
 
@@ -137,7 +138,10 @@ Result<std::vector<uint8_t>> VerifiedRead::normalCopy(const BlockPointer& bp, co
         if (!r) {
             if (r.error().code == UZFS_ENOENT) break;   // no more ways to produce this copy
             last = r.error();
-            if (r.error().code == UZFS_EIO) continue;   // this way needs a missing device
+            if (r.error().code == UZFS_EIO) {           // this way needs a missing or failing device
+                ++m_stats.ioErrors;
+                continue;
+            }
             break;
         }
         auto v = verify(bp, std::span<const uint8_t>(buf.data(), bp.psize));
@@ -210,7 +214,10 @@ Result<std::vector<uint8_t>> VerifiedRead::gangCopy(const BlockPointer& bp, cons
         if (!r) {
             if (r.error().code == UZFS_ENOENT) break;
             last = r.error();
-            if (r.error().code == UZFS_EIO) continue;
+            if (r.error().code == UZFS_EIO) {
+                ++m_stats.ioErrors;
+                continue;
+            }
             break;
         }
         for (uint64_t s : sizes) {
@@ -252,7 +259,8 @@ Result<std::vector<uint8_t>> VerifiedRead::physical(const BlockPointer& bp, int 
 
 } // namespace
 
-Result<BlockData> readVerifiedBlock(DvaSource& source, const BlockPointer& bp, ReadStats& stats, ConfigTrust trust) {
+Result<BlockData> readVerifiedBlock(DvaSource& source, const BlockPointer& bp, ReadStats& stats, ConfigTrust trust,
+                                    std::vector<uint8_t>* physical) {
     if (bp.embedded) {
         if (bp.encrypted) return makeError(UZFS_ENOTSUP, "embedded block pointer with the crypt bit set");
         auto payload = format::embeddedPayload(bp);
@@ -275,6 +283,7 @@ Result<BlockData> readVerifiedBlock(DvaSource& source, const BlockPointer& bp, R
         if (bp.psize != bp.lsize) return makeError(UZFS_ECORRUPT, "uncompressed block with psize != lsize");
         logical = std::move(*phys);   // no copy
     } else {
+        if (physical) *physical = *phys;
         logical.resize(bp.lsize);
         auto r = codec::decompress(bp.compression, *phys, logical);
         if (!r) {
@@ -324,8 +333,33 @@ std::unique_ptr<DvaSource> makePoolDvaSource(pool::PoolReader& pool) { return st
 BlockReader::BlockReader(pool::PoolReader& pool)
     : m_pool(&pool), m_ownSource(makePoolDvaSource(pool)), m_source(m_ownSource.get()) {}
 
-Result<BlockData> BlockReader::read(const format::BlockPointer& bp) {
-    return readVerifiedBlock(*m_source, bp, m_stats, m_trust);
+BlockReader::BlockReader(DvaSource& source) : m_source(&source) {}
+BlockReader::~BlockReader() = default;
+
+void BlockReader::enableCache(uint64_t poolGuid, const std::string& poolName) {
+    if (!m_cache) m_cache = std::make_unique<cache::Domain>(*m_source, poolGuid, poolName);
+}
+
+void BlockReader::noteRead(uint64_t objset, uint64_t object, uint64_t first, uint64_t n, uint64_t blockSize,
+                           uint64_t maxBlockId, bool metadataObject, const cache::CacheHints& hints,
+                           const std::function<Result<format::BlockPointer>(uint64_t)>& bpOf) {
+    if (m_cache) m_cache->noteRead(objset, object, first, n, blockSize, maxBlockId, metadataObject, hints, bpOf);
+}
+
+Result<BlockData> BlockReader::read(const format::BlockPointer& bp, const cache::CacheHints& hints) {
+    if (!m_cache) return readDisk(bp, nullptr);
+    return m_cache->read(bp, hints, false, [&](std::vector<uint8_t>* physical) { return readDisk(bp, physical); });
+}
+
+Result<BlockData> BlockReader::readDisk(const format::BlockPointer& bp, std::vector<uint8_t>* physical) {
+    if (!m_damage) return readVerifiedBlock(*m_source, bp, m_stats, m_trust, physical);
+    const uint64_t checksumErrors = m_stats.checksumErrors, ioErrors = m_stats.ioErrors;
+    auto r = readVerifiedBlock(*m_source, bp, m_stats, m_trust, physical);
+    const bool checksumSeen = m_stats.checksumErrors != checksumErrors;
+    if (checksumSeen || m_stats.ioErrors != ioErrors ||
+        (!r && (r.error().code == UZFS_ECKSUM || r.error().code == UZFS_EIO)))
+        m_damage(bp, r.ok(), checksumSeen);
+    return r;
 }
 
 } // namespace userzfs::dmu

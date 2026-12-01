@@ -10,6 +10,9 @@ add_library(userzfsd_runtime SHARED
     pools.cpp
     pools_scan.cpp
     pools_props.cpp
+    pools_fs.cpp
+    zfs_vfs.cpp
+    cache_cmds.cpp
     control_server.cpp
     logger.cpp
 )

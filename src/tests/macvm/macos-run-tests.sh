@@ -5,7 +5,7 @@
 #   macos-run-tests.sh STAGE OUT
 #
 # STAGE (made by stage-macos.sh on the build machine) holds bin/, lib/,
-# tests/ and src/ (share/ and src/tests/ of the project).  Results go to
+# tests/ and src/ (share/, testdata/ and src/tests/ of the project).  Results go to
 # OUT/unit.txt and OUT/product.txt; the last line printed is the summary.
 set -uo pipefail
 STAGE=${1:?usage: macos-run-tests.sh STAGE OUT}
@@ -14,11 +14,11 @@ OUT=${2:?usage: macos-run-tests.sh STAGE OUT}
 W=$(mktemp -d /tmp/uzstage.XXXXXX)
 trap 'rm -rf "$W"' EXIT
 cp -R "$STAGE/bin" "$STAGE/lib" "$STAGE/tests" "$STAGE/UserZFS.app" "$W/"
-cp -R "$STAGE/src" "$W/src"            # project root: share/, src/tests/
+cp -R "$STAGE/src" "$W/src"            # project root: share/, testdata/, src/tests/
 export DYLD_LIBRARY_PATH="$W/lib"
 export USERZFS_SOURCE_DIR="$W/src"
 export NBD_PROBE="$W/tests/nbd_probe" UI_PROBE="$W/tests/userzfs-ui-probe"
-export GOLDEN_UNPACK="$W/tests/golden_unpack" GOLDEN_POOLS="$W/src/src/tests/golden/pools"
+export GOLDEN_UNPACK="$W/tests/golden_unpack" GOLDEN_POOLS="$W/src/testdata/golden/pools"
 mkdir -p "$OUT"
 { sw_vers; uname -m; id -un; } > "$OUT/system.txt"
 (cd "$W" && "$W/tests/userzfs_unit_tests" > "$OUT/unit.txt" 2>&1); u=$?

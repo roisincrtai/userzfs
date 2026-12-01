@@ -8,6 +8,7 @@
 //   count (S07 §4.4, §4.5; S16 §5.4).
 #include "object_writer.h"
 
+#include "../cache/arc.h"
 #include "../codec/compress.h"
 #include "../format/objtype.h"
 
@@ -228,7 +229,9 @@ Result<BlockPointer> BlockWriter::write(std::span<const uint8_t> logical, const 
     bp.fill = prep->fill;
     bp.cksum = prep->cksum;
     noteBorn(prep->checksum, prep->compression, prep->lsize);
-    return format::finishBlockPointer(bp, p.order);
+    auto done = format::finishBlockPointer(bp, p.order);
+    if (done && m_cache) m_cache->written(*done, logical, prep->physical(), p.primaryCache);   // writes populate the ARC
+    return done;
 }
 
 Result<BlockWriter::Rewrite> BlockWriter::rewrite(const BlockPointer& old, std::span<const uint8_t> logical,
@@ -256,6 +259,10 @@ Result<BlockWriter::Rewrite> BlockWriter::rewrite(const BlockPointer& old, std::
         auto done = format::finishBlockPointer(bp, p.order);
         if (!done) return done.error();
         noteBorn(prep->checksum, prep->compression, prep->lsize);
+        if (m_cache) {   // same DVA, new contents: the old buffer must go
+            m_cache->freed(old);
+            m_cache->written(*done, logical, prep->physical(), p.primaryCache);
+        }
         return Rewrite{*done, true};
     }
     auto bp = write(logical, p, txg);
@@ -271,6 +278,7 @@ void BlockWriter::free(const BlockPointer& bp, uint64_t txg) {
         ++m_unfreed;
         return;
     }
+    if (m_cache) m_cache->freed(bp);
     // S16 §5.5.2 / §5.6: a block allocated in the freeing txg is free at once.
     const uint64_t allocBirth = bp.rewrite ? bp.effectivePhysicalBirth() : bp.logicalBirth;
     for (int d = 0; d < bp.dvaSlots(); ++d)

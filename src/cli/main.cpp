@@ -9,6 +9,7 @@
 //   iscsi       status
 //   smb         status
 
+#include "cache_cli.h"
 #include "control_protocol.h"
 #include "json.h"
 #include "zfs_format.h"
@@ -48,6 +49,11 @@ void usage(FILE* out) {
         "                             (default: the scan list of userzfs.yaml; /dev is never swept)\n"
         "  mkfile SIZE PATH           sparse file for a file vdev\n"
         "  smb status\n"
+        "  tunable list | get NAME | set NAME VALUE\n"
+        "                             cache tunables (zfs_arc_max, zfs_prefetch_disable, ...)\n"
+        "  arcstat [-a | -v] [-f field,...] [interval [count]]\n"
+        "                             ARC statistics like arcstat; -a prints every counter\n"
+        "  arcstat flush              drop every cached buffer\n"
         "\n"
         "options:\n"
         "  -s socket   control socket of userzfsd\n"
@@ -241,6 +247,8 @@ int main(int argc, char** argv) {
 
     // Build the request.
     const std::string& group = args[0];
+    if (group == "tunable" || group == "arcstat")
+        return cli::runCacheCommand(socketPath, group, std::vector<std::string>(args.begin() + 1, args.end()), jsonOut);
     std::string sub = args.size() > 1 ? args[1] : "";
     Value request;
     std::string kind;  // how to print the result

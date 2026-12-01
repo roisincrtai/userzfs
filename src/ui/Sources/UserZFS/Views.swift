@@ -203,6 +203,22 @@ struct OverviewView: View {
                     LabeledContent("Uptime", value: Format.duration(s.uptimeSeconds))
                     LabeledContent("Engine", value: s.engine)
                 }
+                if let c = s.cache {
+                    Section("Cache (ARC)") {
+                        LabeledContent("Size", value: "\(Format.bytes(c.size)) of \(Format.bytes(c.c)) target, \(Format.bytes(c.cMax)) max")
+                        ProgressView(value: Double(c.size), total: Double(max(c.cMax, 1)))
+                        LabeledContent("Hit ratio", value: String(format: "%.1f%% (%lld hits, %lld misses)", c.hitRatio, c.hits, c.misses))
+                        if let mru = c.mruSize, let mfu = c.mfuSize {
+                            LabeledContent("Recently / frequently used", value: "\(Format.bytes(mru)) / \(Format.bytes(mfu))")
+                        }
+                        if let d = c.dataSize, let m = c.metadataSize {
+                            LabeledContent("Data / metadata", value: "\(Format.bytes(d)) / \(Format.bytes(m))")
+                        }
+                        if let l2 = c.l2Asize, l2 > 0 {
+                            LabeledContent("Cache devices", value: "\(Format.bytes(l2)), \(c.l2Hits ?? 0) hits")
+                        }
+                    }
+                }
                 Section("Services") {
                     ServiceRow(name: "iSCSI", service: s.services.iscsi)
                     if let nbd = s.services.nbd { ServiceRow(name: "NBD", service: nbd) }

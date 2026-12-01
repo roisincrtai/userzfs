@@ -8,6 +8,7 @@
 #include "../zap/zap_writer.h"
 #include "dsl_records.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 

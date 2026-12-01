@@ -1,0 +1,7 @@
+# libFuzzer's own RSS-limit thread is never joined (macOS LeakSanitizer).
+leak:fuzzer::StartRssThread
+# The sanitizer runtime's symbolizer, when libFuzzer prints new coverage.
+leak:__sanitizer::Symbolizer
+leak:fuzzer::PrintPC
+# macOS system libraries re-initialising in the child after fork() (daemon mode).
+leak:libSystem_atfork_child

@@ -105,6 +105,10 @@ NvList placeholderTopLevel(const char* type, uint64_t id) {
     return v;
 }
 
+// Bound on top-level vdev ids and counts read from labels (corrupt values
+// would otherwise make assembly build billions of placeholders).
+constexpr uint64_t kMaxTopLevelVdevs = 1 << 16;
+
 // S05 §8.4 for one pool's members.
 PoolCandidate assemble(uint64_t poolGuid, const std::vector<Member>& members) {
     PoolCandidate cand;
@@ -148,6 +152,10 @@ PoolCandidate assemble(uint64_t poolGuid, const std::vector<Member>& members) {
             continue;
         }
         const uint64_t id = tree->getUint64("id").value_or(0);
+        if (id >= kMaxTopLevelVdevs) {
+            cand.problems.push_back("top-level vdev id " + std::to_string(id) + " is implausible, ignored");
+            continue;
+        }
         auto it = trees.find(id);
         if (it != trees.end()) {
             cand.problems.push_back("two top-level vdevs claim id " + std::to_string(id));
@@ -160,6 +168,12 @@ PoolCandidate assemble(uint64_t poolGuid, const std::vector<Member>& members) {
         children = *vc;
     } else {
         for (const auto& [id, t] : trees) children = std::max(children, id + 1);   // pools before version 19
+    }
+    if (children > kMaxTopLevelVdevs) {
+        // A label whose checksum verified but whose count is absurd: a
+        // corrupt configuration must not make the importer loop for ever.
+        cand.problems.push_back("vdev_children " + std::to_string(children) + " is implausible");
+        children = trees.empty() ? 0 : trees.rbegin()->first + 1;
     }
     if (!trees.empty() && trees.rbegin()->first >= children) {
         cand.problems.push_back("top-level vdev id beyond vdev_children");
@@ -220,6 +234,10 @@ std::vector<PoolCandidate> findPools(const std::vector<DeviceLabelInfo>& devices
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
         return a.name != b.name ? a.name < b.name : a.guid < b.guid;
     });
+    std::vector<std::string> searched;
+    for (const auto& dev : devices)
+        if (dev.readable) searched.push_back(dev.path);
+    for (auto& c : out) c.searched = searched;
     return out;
 }
 

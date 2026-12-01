@@ -51,6 +51,11 @@ private:
     json::Value cmdRamDisk(const std::string& sub, const json::Value& args);
     json::Value cmdDevice(const std::string& sub, const json::Value& args);
     json::Value poolDevices(const PoolSection& p) const;
+    // Cache (cache_cmds.cpp): tunables from the config, tunable.* and arc.*.
+    bool applyTunables();
+    json::Value cmdTunable(const std::string& sub, const json::Value& args);
+    json::Value cmdArc(const std::string& sub);
+    json::Value cacheSummary() const;
 
     Config m_config;
     std::string m_mode;

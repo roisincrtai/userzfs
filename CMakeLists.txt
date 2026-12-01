@@ -2,6 +2,30 @@ cmake_minimum_required(VERSION 3.20)
 
 project(userzfs VERSION 0.1.0 LANGUAGES C CXX)
 
+# Build trees never live inside sources: not in this checkout, and not under
+# the src/ folder of a superproject that includes this one as a submodule
+# (its build tree is <superproject>/build, see scripts/macos/build.sh).
+get_filename_component(_uz_bin "${CMAKE_BINARY_DIR}" REALPATH)
+get_filename_component(_uz_dir "${PROJECT_SOURCE_DIR}" REALPATH)
+string(FIND "${_uz_bin}/" "${_uz_dir}/" _uz_pos)
+if(_uz_pos EQUAL 0)
+    message(FATAL_ERROR "build directory ${_uz_bin} is inside the source tree; use <superproject>/build/userzfs or a folder outside the sources (scripts/macos/build.sh does this)")
+endif()
+while(NOT _uz_dir STREQUAL "/" AND NOT _uz_dir STREQUAL "")
+    get_filename_component(_uz_name "${_uz_dir}" NAME)
+    get_filename_component(_uz_parent "${_uz_dir}" DIRECTORY)
+    if(_uz_name STREQUAL "src" AND (EXISTS "${_uz_parent}/.git" OR EXISTS "${_uz_parent}/.gitmodules"))
+        string(FIND "${_uz_bin}/" "${_uz_dir}/" _uz_pos)
+        if(_uz_pos EQUAL 0)
+            message(FATAL_ERROR "build directory ${_uz_bin} is under ${_uz_dir}; build trees belong in ${_uz_parent}/build")
+        endif()
+    endif()
+    if(_uz_parent STREQUAL _uz_dir)
+        break()
+    endif()
+    set(_uz_dir "${_uz_parent}")
+endwhile()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -32,6 +56,22 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_compile_options(-Wall -Wextra)
+endif()
+
+# Sanitizer builds (doc/testing.md): e.g. -DUSERZFS_SANITIZE=address,undefined
+# (AddressSanitizer with LeakSanitizer, and UBSan) for the whole tree.
+set(USERZFS_SANITIZE "" CACHE STRING "Comma-separated -fsanitize= list for every target (empty: none)")
+# libFuzzer targets in src/tests/fuzz (clang); coverage instrumentation for all code.
+option(USERZFS_FUZZ "Build the libFuzzer targets (clang only)" OFF)
+if(USERZFS_SANITIZE)
+    add_compile_options(-fsanitize=${USERZFS_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+    add_link_options(-fsanitize=${USERZFS_SANITIZE})
+endif()
+if(USERZFS_FUZZ)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "USERZFS_FUZZ needs clang (libFuzzer)")
+    endif()
+    add_compile_options(-fsanitize=fuzzer-no-link)
 endif()
 
 find_package(Threads REQUIRED)

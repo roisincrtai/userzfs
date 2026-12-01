@@ -23,6 +23,7 @@ The ZFS engine and the SMB server are clean-room implementations. See
 | [design/io.md](design/io.md) | Devices, vdev tree, block I/O engine, scheduling, self-healing |
 | [design/space.md](design/space.md) | Metaslabs, space maps, allocator, allocation classes, frees |
 | [design/objects.md](design/objects.md) | Object sets, dnodes, block trees, buffer cache, ZAP |
+| [design/cache.md](design/cache.md) | ARC, prefetch, cache devices (L2ARC), tunables, arcstats |
 | [design/txg.md](design/txg.md) | Transaction groups, sync, write throttle, durability, intent log |
 | [design/pool.md](design/pool.md) | Pool lifecycle, labels, configuration, features, background jobs |
 | [design/datasets.md](design/datasets.md) | Dataset tree, snapshots, clones, properties, space, destroy, encryption |

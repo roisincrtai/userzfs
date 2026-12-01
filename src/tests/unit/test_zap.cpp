@@ -319,10 +319,13 @@ TEST(zap_hash_normalised_and_binary_vectors) {
     CHECK_EQ(MUST(zapPrepareName("ABC-def_9", 0x04)), std::string("abc-def_9"));
     CHECK_EQ(MUST(zapPrepareName("SnAp1", 0x54)), std::string("snap1"));
     CHECK_EQ(MUST(zapHashChecked("SNAP1", 1, 0x04)), zapHash("snap1", 1));
-    // Not implemented: non-ASCII with normalisation (S35).  0x02 with 0x04
-    // is invalid (S11 §4.5).
-    CHECK_EQ(zapHashChecked("caf\xc3\xa9", 1, 0x02).error().code, UZFS_ENOTSUP);
-    CHECK_EQ(zapHashChecked("caf\xc3\xa9", 1, 0x04).error().code, UZFS_ENOTSUP);
+    // Non-ASCII with normalisation (S35 §5.2): case folding and forms.
+    // 0x02 with 0x04 is invalid (S11 §4.5).
+    CHECK_EQ(MUST(zapPrepareName("caf\xc3\xa9", 0x02)), std::string("CAF\xc3\x89"));
+    CHECK_EQ(MUST(zapPrepareName("CAF\xc3\x89", 0x04)), std::string("caf\xc3\xa9"));
+    CHECK_EQ(MUST(zapPrepareName("caf\xc3\xa9", 0x10)), std::string("cafe\xcc\x81"));
+    CHECK_EQ(MUST(zapPrepareName("cafe\xcc\x81", 0x50)), std::string("caf\xc3\xa9"));
+    CHECK_EQ(MUST(zapHashChecked("caf\xc3\xa9", 1, 0x02)), zapHash("CAF\xc3\x89", 1));
     CHECK_EQ(zapHashChecked("abc", 1, 0x06).error().code, UZFS_EINVAL);
     CHECK_EQ(MUST(zapHashChecked("caf\xc3\xa9", 1, 0)), zapHash("caf\xc3\xa9", 1));
 
@@ -429,10 +432,9 @@ TEST(zap_micro_normalised_lookup) {
     MUST(z.verify());
 }
 
-TEST(zap_micro_iteration_needs_hashes) {
-    // A non-ASCII name under normalisation has no computable hash here, so
-    // the S11 §5.6 order is unknown: iteration and verify refuse, exact
-    // lookups still work.
+TEST(zap_micro_iteration_normalised_non_ascii) {
+    // A non-ASCII name under normalisation hashes via S35 text preparation,
+    // so the S11 §5.6 order is known: iteration, verify and lookups work.
     BlockStore s;
     s.blockSize = 512;
     RawBlock& b = s.make(0, ByteOrder::Little);
@@ -441,8 +443,10 @@ TEST(zap_micro_iteration_needs_hashes) {
     microEntry(b, 2, "plain", 2, 0);
     Zap z = s.open();
     CHECK_EQ(MUST(z.lookupUint64("caf\xc3\xa9")), uint64_t(1));
-    CHECK_EQ(z.forEach([](const ZapEntry&) { return true; }).error().code, UZFS_ENOTSUP);
-    CHECK_EQ(z.verify().error().code, UZFS_ENOTSUP);
+    CHECK_EQ(MUST(z.lookup("CAF\xc3\x89", MatchMode::Normalised)).values[0], uint64_t(1));
+    size_t seen = 0;
+    MUST(z.forEach([&](const ZapEntry&) { ++seen; return true; }));
+    CHECK_EQ(seen, size_t(2));
     CHECK_EQ(MUST(z.count()), uint64_t(2));
 }
 
@@ -740,8 +744,8 @@ TEST(zap_fat_normalised_unsorted_chain) {
         CHECK_EQ(MUST(z.lookup("snap", MatchMode::Normalised)).values[0], uint64_t(10));
         CHECK_EQ(MUST(z.lookup("SNAP", MatchMode::NormalisedCaseSensitive)).values[0], uint64_t(20));
         CHECK_EQ(MUST(z.lookup("OTHER", MatchMode::Normalised)).name, std::string("other"));
-        // Non-ASCII queries need S35's tables.
-        CHECK_EQ(z.lookup("sn\xc3\xa4p").error().code, UZFS_ENOTSUP);
+        // Non-ASCII queries are prepared per S35 (absent here).
+        CHECK_EQ(z.lookup("sn\xc3\xa4p", MatchMode::Normalised).error().code, UZFS_ENOENT);
         auto entries = all(z);
         CHECK_EQ(entries.size(), size_t(3));
     }

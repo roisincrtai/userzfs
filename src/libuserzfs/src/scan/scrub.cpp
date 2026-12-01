@@ -18,6 +18,7 @@
 #include "../zap/zap.h"
 #include "../zap/zap_writer.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
@@ -442,10 +443,18 @@ Result<void> ScanEngine::flushErrorsLocked() {
         std::lock_guard<std::mutex> l(m_mu);
         pending.swap(m_pendingErrors);
     }
+    return appendErrorsLocked("errlog_scrub", pending);
+}
+
+// Adds `pending` to the log named by directory entry `entry` (errlog_scrub
+// or errlog_last), creating it when needed, and writes both entries (S22
+// §5.12 rule 1).
+Result<void> ScanEngine::appendErrorsLocked(const char* entry, const std::vector<ErrorBookmark>& pending) {
     if (pending.empty()) return {};
     write::ObjectWriter& mos = *m_pool.m_mos;
     zap::ZapWriter od(mos, kObjDir);
-    uint64_t scrubLog = dirValue(mos, "errlog_scrub");
+    const bool toScrubLog = std::string(entry) == "errlog_scrub";
+    uint64_t scrubLog = dirValue(mos, entry);
     if (!scrubLog) {
         auto z = zap::ZapWriter::create(mos, kTypeErrorLog);
         if (!z) return z.error();
@@ -473,8 +482,12 @@ Result<void> ScanEngine::flushErrorsLocked() {
         if (auto r = zap::ZapWriter(mos, perDs).setString(name, ""); !r) return r;
     }
     // S22 §5.12 rule 1: both entries in the same txg.
-    if (auto r = od.setUint64("errlog_scrub", scrubLog); !r) return r;
-    return od.setUint64("errlog_last", dirValue(mos, "errlog_last"));
+    if (toScrubLog) {
+        if (auto r = od.setUint64("errlog_scrub", scrubLog); !r) return r;
+        return od.setUint64("errlog_last", dirValue(mos, "errlog_last"));
+    }
+    if (auto r = od.setUint64("errlog_last", scrubLog); !r) return r;
+    return od.setUint64("errlog_scrub", dirValue(mos, "errlog_scrub"));
 }
 
 Result<void> ScanEngine::destroyErrorLogLocked(uint64_t obj) {
@@ -546,6 +559,7 @@ void ScanEngine::errlogEntriesLocked(std::vector<ErrorBookmark>& out) {
     }
     {
         std::lock_guard<std::mutex> l(m_mu);
+        for (const auto& e : m_pendingReadErrors) seen.insert(perDataset ? ErrorBookmark{e.head, e.object, e.level, e.blkid, e.birth, e.head} : ErrorBookmark{e.objset, e.object, e.level, e.blkid, 0, 0});
         for (const auto& e : m_pendingErrors) seen.insert(perDataset ? ErrorBookmark{e.head, e.object, e.level, e.blkid, e.birth, e.head} : ErrorBookmark{e.objset, e.object, e.level, e.blkid, 0, 0});
     }
     out.assign(seen.begin(), seen.end());

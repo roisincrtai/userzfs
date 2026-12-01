@@ -14,6 +14,7 @@
 #include "../zap/zap_writer.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <random>
 #include <set>
 
@@ -146,6 +147,7 @@ props::PoolContext WritablePool::propContext() {
     uint64_t rootUsed = 0;
     if (auto r = dir(m_rootDir)) rootUsed = r->used;
     pc.adjustedPoolSize = availableBytes() + rootUsed;
+    pc.zplValue = [this](uint64_t dsObj, const std::string& prop) { return zplPropertyLocked(dsObj, prop); };   // writable_fs.cpp
     return pc;
 }
 
@@ -432,6 +434,13 @@ Result<void> WritablePool::applyDatasetPolicy(Dataset& d) {
     auto rm = get("redundant_metadata");
     if (!rm) return rm.error();
     auto p = d.os->policy();
+    // primarycache / secondarycache / prefetch (S20): the cache policies.
+    for (auto [name, field] : {std::pair{"primarycache", &p.cache.primary}, std::pair{"secondarycache", &p.cache.secondary},
+                               std::pair{"prefetch", &p.cache.prefetch}}) {
+        auto v = get(name);
+        if (!v) return v.error();
+        *field = cache::policyFromValue(*v);
+    }
     const uint8_t onAlgo = uint8_t(codec::resolveCompressOn(featureEnabled("lz4_compress")));
     // checksum: on = fletcher4; algorithms this writer cannot compute or
     // whose feature is not enabled fall back to fletcher4 (S03 §10.3).
@@ -462,8 +471,22 @@ Result<void> WritablePool::applyDatasetPolicy(Dataset& d) {
     return {};
 }
 
+// The effective numeric value of a dataset property (S20 §6.1); index and
+// number properties only.  Used by the file layer (writable_fs.cpp).
+Result<uint64_t> WritablePool::propertyNumberLocked(Dataset& d, const std::string& name) {
+    PropMos mos(*this);
+    auto pc = propContext();
+    props::DatasetRef ref = propRef(d);
+    auto L = props::lookupProperty(mos, pc, ref, name, true);
+    if (!L) return L.error();
+    const auto* def = props::find(name);
+    if (L->value.isString) return def ? def->defNum : uint64_t(0);
+    return L->value.num;
+}
+
 Result<void> WritablePool::refreshPolicies() {
     m_limitCache.clear();
+    ++m_propGeneration;   // filesystems re-read their properties (writable_fs.cpp)
     if (m_mos) {
         auto p = m_mos->policy();
         p.holeBirth = featureActive("hole_birth");
@@ -578,9 +601,24 @@ Result<std::vector<PropValue>> WritablePool::getProperties(const std::string& da
     std::lock_guard<std::mutex> lock(m_mutex);
     Dataset* d = findDataset(dataset);
     if (!d) return makeError(UZFS_ENOENT, "dataset does not exist: " + dataset);
+    // S37 names (userquota@…, userused@…) are answered by the file layer.
+    std::vector<std::string> rest;
+    std::vector<props::PropValue> quotaValues;
+    for (const auto& n : names) {
+        if (auto q = quotaPropertyGetLocked(*d, n)) {
+            if (!*q) return q->error();
+            quotaValues.push_back(**q);
+        } else {
+            rest.push_back(n);
+        }
+    }
+    if (rest.empty() && !names.empty()) return quotaValues;
     PropMos mos(*this);
     auto ref = propRef(*d);
-    return props::getDatasetProperties(mos, propContext(), ref, names);
+    auto out = props::getDatasetProperties(mos, propContext(), ref, rest);
+    if (!out) return out;
+    out->insert(out->end(), quotaValues.begin(), quotaValues.end());
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -867,7 +905,18 @@ Result<void> WritablePool::setProperties(const std::string& dataset, const std::
     if (!d) return makeError(UZFS_ENOENT, "dataset does not exist: " + dataset);
     if (values.empty()) return makeError(UZFS_EINVAL, "no property given");
     if (auto r = syncLocked(); !r) return r;
-    return setPropertiesLocked(*d, values);
+    std::vector<std::pair<std::string, std::string>> rest;
+    bool quotas = false;
+    for (const auto& [n, v] : values) {
+        if (auto q = quotaPropertySetLocked(*d, n, v)) {   // S37 §2.4 (writable_fs.cpp)
+            if (!*q) return q->error();
+            quotas = true;
+        } else {
+            rest.emplace_back(n, v);
+        }
+    }
+    if (rest.empty()) return quotas ? syncLocked() : Result<void>{};
+    return setPropertiesLocked(*d, rest);
 }
 
 // ---------------------------------------------------------------------------

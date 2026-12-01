@@ -7,6 +7,7 @@
 #include "control_protocol.h"
 #include "logger.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <set>
 
@@ -121,9 +122,11 @@ std::optional<Value> PoolManager::zfsProps(const std::string& sub, const std::ve
             if (found.count(want)) continue;
             // Named with a type that is filtered out is not an error.
             bool exists = false;
-            for (const auto& pool : imported())
-                for (const Value& d : datasets(pool).items())
+            for (const auto& pool : imported()) {
+                const Value list = datasets(pool);   // items() refers into it: keep it alive
+                for (const Value& d : list.items())
                     if (d.get("name").asString() == want) exists = true;
+            }
             if (!exists) return control::makeError("cannot open '" + want + "': dataset does not exist", UZFS_ENOENT);
         }
         Value r = Value::object();

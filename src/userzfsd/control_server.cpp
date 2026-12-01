@@ -5,6 +5,7 @@
 #include "control_protocol.h"
 #include "logger.h"
 
+#include <algorithm>
 #include <mutex>
 #include <cerrno>
 #include <cstring>
@@ -81,6 +82,18 @@ void ControlServer::acceptLoop() {
         ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
         std::lock_guard<std::mutex> lock(m_mutex);
+        // Join finished clients first: an unjoined thread keeps its stack.
+        if (!m_done.empty()) {
+            for (auto it = m_clients.begin(); it != m_clients.end();) {
+                if (std::find(m_done.begin(), m_done.end(), it->get_id()) != m_done.end()) {
+                    it->join();
+                    it = m_clients.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            m_done.clear();
+        }
         m_clientFds.push_back(fd);
         m_clients.emplace_back([this, fd] { serveClient(fd); });
     }
@@ -102,6 +115,7 @@ void ControlServer::serveClient(int fd) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_clientFds.remove(fd);
     ::close(fd);
+    m_done.push_back(std::this_thread::get_id());
 }
 
 } // namespace userzfs::daemon

@@ -113,6 +113,26 @@ public:
     // Called by the read paths of the pool for errors found outside a scan.
     void countError(uint64_t guid, bool checksum);
 
+    // --- self-healing of ordinary reads (selfheal.cpp; S22 §5.6 last rule) ---
+    // Where the current ordinary read comes from, for the error-log entry of
+    // a block found unrecoverable (S22 §3.8): set by the volume read path
+    // through ReadOriginScope.  objset 0 = the MOS.
+    struct ReadOrigin {
+        uint64_t objset = 0, dirObj = 0, object = 0, blkid = 0;   // blkid of the first level-0 block read
+    };
+    // The pool's block reader calls this under the pool lock after a read
+    // met a damaged or unreadable copy: every copy of `bp` is verified again
+    // (verify.cpp), bad copies are rewritten in place from a good one, and
+    // the per-vdev READ / CKSUM counters count the errors.  A block without
+    // a good copy goes to the error log: the scrub log while a scrub runs,
+    // else the last log, written by flushReadErrorsLocked.
+    void healAfterReadLocked(const format::BlockPointer& bp, bool recovered, bool checksumSeen);
+    // Sync path, open txg: errors found by ordinary reads into `errlog_last`
+    // (S22 §5.12 rule 1).  Takes nothing when there is nothing pending.
+    Result<void> flushReadErrorsLocked();
+    // Bytes rewritten by self-healing reads since import (in memory only).
+    uint64_t selfHealedBytes() const;
+
     // After import: loads the record and resumes a running scrub.
     Result<void> resumeAfterImport();
     // Export: stops the thread and records a valid resume point.
@@ -121,6 +141,7 @@ public:
     void setBlockDelayForTesting(uint64_t us) { m_blockDelayUs = us; }
 
 private:
+    friend class ReadOriginScope;
     struct Pass;
     void threadMain();
     void startThread();
@@ -153,6 +174,32 @@ private:
     std::map<uint64_t, VdevCounters> m_counters;
     std::vector<ErrorBookmark> m_pendingErrors;   // found, not yet in the scrub log
     std::map<ErrorBookmark, bool> m_seenErrors;   // this scan
+    // Self-healing reads (under the pool lock, except the counters).
+    Result<void> appendErrorsLocked(const char* entry, const std::vector<ErrorBookmark>& errors);
+    ReadOrigin m_origin;
+    bool m_healing = false;
+    std::vector<ErrorBookmark> m_pendingReadErrors;   // for the last log (guarded by m_mu)
+    uint64_t m_selfHealed = 0;                        // guarded by m_mu
+};
+
+// Sets the origin of ordinary reads for one scope (under the pool lock).
+class ReadOriginScope {
+public:
+    ReadOriginScope(ScanEngine* engine, const ScanEngine::ReadOrigin& origin) : m_engine(engine) {
+        if (m_engine) {
+            m_prev = m_engine->m_origin;
+            m_engine->m_origin = origin;
+        }
+    }
+    ~ReadOriginScope() {
+        if (m_engine) m_engine->m_origin = m_prev;
+    }
+    ReadOriginScope(const ReadOriginScope&) = delete;
+    ReadOriginScope& operator=(const ReadOriginScope&) = delete;
+
+private:
+    ScanEngine* m_engine;
+    ScanEngine::ReadOrigin m_prev;
 };
 
 } // namespace userzfs::scan

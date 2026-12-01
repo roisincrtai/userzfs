@@ -6,6 +6,7 @@
 #include "json.h"
 #include "userzfs.h"
 #include "volume_io.h"
+#include "smbfs/vfs.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -35,6 +36,9 @@ public:
     // Opens a volume for the iSCSI and NBD services (VolumeOpener).  Volumes
     // of pools imported read-write are served writable unless readOnly.
     bool openVolume(const std::string& name, bool readOnly, VolumeIo& out, std::string& error);
+    // Opens a filesystem dataset (or a filesystem snapshot, read-only) for
+    // the SMB service (pools_fs.cpp).  Counts as served like a volume.
+    std::shared_ptr<smb::Vfs> openFilesystem(const std::string& dataset, bool readOnly, std::string& error);
 
     // Names of the imported pools (daemon.status).
     std::vector<std::string> imported() const;
@@ -44,6 +48,8 @@ public:
     // the history of the pool it acts on (pools_scan.cpp).
     void logHistory(const std::string& group, const std::string& sub, const std::vector<std::string>& argv,
                     const json::Value& result);
+    // Cache devices of every imported pool, each with its "pool".
+    json::Value cacheDevices() const;
     // Why a configured pool is not imported (empty if it is or was not tried).
     std::string importError(const std::string& pool) const;
 
@@ -67,6 +73,9 @@ private:
     // zfs get / set / inherit and zpool get / set / upgrade (pools_props.cpp).
     std::optional<json::Value> zpoolProps(const std::string& sub, const std::vector<std::string>& argv);
     std::optional<json::Value> zfsProps(const std::string& sub, const std::vector<std::string>& argv);
+    // zpool add/remove of cache devices (cache_cmds.cpp).
+    std::optional<json::Value> zpoolCache(const std::string& sub, const std::vector<std::string>& argv);
+    json::Value cacheDevicesOf(uzfs_pool_t* pool) const;   // caller holds m_mutex
 
     const Config& m_config;
     mutable std::mutex m_mutex;

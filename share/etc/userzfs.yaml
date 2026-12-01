@@ -15,6 +15,18 @@ engine:
   io_threads: 0           # 0 = automatic
   cpu_threads: 0          # 0 = automatic
 
+# Cache tunables, with the names and meanings of the ZFS module parameters
+# (doc/design/cache.md; `userzfs_cli tunable list` shows all of them).
+# Sizes accept K, M, G.  Unknown names stop the daemon at startup.
+tunables: {}
+#  zfs_arc_max: 4G            # 0 = automatic: half of RAM, at most memory_limit
+#  zfs_arc_min: 0
+#  zfs_arc_meta_balance: 500
+#  zfs_arc_sys_free: 0
+#  zfs_prefetch_disable: 0
+#  zfs_arc_evict_batch_limit: 10
+#  l2arc_write_max: 8M
+
 # RAM disks created at startup (lost when the daemon stops), for quick tests.
 # Use them as pool devices with "ram:NAME".
 ramdisks: []

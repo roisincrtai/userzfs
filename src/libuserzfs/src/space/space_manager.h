@@ -133,6 +133,14 @@ public:
     // same txg (S16: no deferral needed).
     virtual void free(const format::Dva& dva, uint64_t txg, bool immediate) = 0;
 
+    // Records a DVA another writer already wrote as allocated in txg `txg`
+    // (intent-log claim, S17 §5.4).  UZFS_EEXIST when any of the range is
+    // not free (the claim fails).
+    virtual Result<void> claim(const format::Dva& dva, uint64_t txg) {
+        (void)dva, (void)txg;
+        return makeError(UZFS_ENOTSUP, "claim not supported by this space manager");
+    }
+
     // Writes the space-map changes of txg `txg` (creating the metaslab
     // arrays and space map objects on first use) through `mos`.  May be
     // called several times per txg (sync passes); returns true when it

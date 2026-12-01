@@ -49,6 +49,12 @@ Result<NewTree> buildNewTree(const std::vector<TopLevelSpec>& tops, uint32_t ash
 // create_txg).  Each device is flushed.
 Result<void> writeLabels(vdev::Vdev& root, const NvList& poolConfig, uint64_t txg);
 
+// Writes the four labels of an auxiliary device, a cache device (S05 §5.2,
+// S27 §3.2): an all-zero boot-environment block, `auxConfig` in the nvlist
+// area, and an uberblock ring holding `ubTemplate` (its txg should be 0) in
+// slot 0 and zeros elsewhere.  The device is flushed.
+Result<void> writeAuxLabels(platform::Device& dev, const NvList& auxConfig, const Uberblock& ubTemplate, uint32_t ashift);
+
 // Commits txg `ub.txg` with the order of S06 §6.1 / S16 §5.7:
 //   1. flush every leaf (the txg's blocks are durable);
 //   2. with `newConfig`: nvlist areas of labels 0 and 2 of every leaf, flush;

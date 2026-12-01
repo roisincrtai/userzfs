@@ -5,6 +5,7 @@
 #include "codec/byteorder.h"
 #include "codec/compress.h"
 
+#include <algorithm>
 #include <cstring>
 #include <random>
 #include <string>

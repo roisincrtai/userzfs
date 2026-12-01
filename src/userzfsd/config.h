@@ -24,6 +24,14 @@ struct EngineSection {
     unsigned cpuThreads = 0;
 };
 
+// One entry of `tunables:` (cache tunables with their ZFS names, applied
+// at startup through uzfs_tunable_set; unknown names stop the start).
+struct TunableSetting {
+    std::string name;
+    unsigned long long value = 0;
+    int line = 0;
+};
+
 struct RamDiskSection {
     std::string name;
     unsigned long long size = 0;
@@ -42,6 +50,7 @@ struct Config {
     std::string path;  // file the config was loaded from
     DaemonSection daemon;
     EngineSection engine;
+    std::vector<TunableSetting> tunables;
     std::vector<RamDiskSection> ramdisks;
     std::vector<std::string> scan;   // device paths and folders the device scan may look at
     std::vector<PoolSection> pools;

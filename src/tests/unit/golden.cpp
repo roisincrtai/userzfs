@@ -19,7 +19,7 @@ namespace fs = std::filesystem;
 
 namespace uzt {
 
-static std::string poolsDir() { return uzt::sourceDir() + "/src/tests/golden/pools"; }
+static std::string poolsDir() { return uzt::sourceDir() + "/testdata/golden/pools"; }
 
 std::vector<std::string> goldenPools() {
     std::vector<std::string> out;
@@ -80,15 +80,36 @@ static void loadDevice(const std::string& file, const std::string& ramName) {
     gzclose(f);
 }
 
-const GoldenPool& loadGolden(const std::string& name) {
+// A collection's folder: <repo>/testdata/golden/<collection> (binary
+// fixtures live outside src/).
+static std::string collectionDir(const std::string& collection) {
+    return uzt::sourceDir() + "/testdata/golden/" + collection;
+}
+
+std::vector<std::string> loadGoldenCopy(const std::string& name, const std::string& tag, const std::string& collection) {
+    const std::string dir = collectionDir(collection) + "/" + name;
+    std::vector<std::string> files, out;
+    for (const auto& e : fs::directory_iterator(dir + "/vdevs"))
+        if (e.path().extension() == ".uzs") files.push_back(e.path().string());
+    std::sort(files.begin(), files.end());
+    for (const auto& file : files) {
+        std::string ram = "golden-copy-" + tag + "-" + fs::path(file).stem().string();
+        (void)userzfs::platform::DeviceRegistry::instance().destroyRamDisk(ram);
+        loadDevice(file, ram);
+        out.push_back(std::string(userzfs::platform::kRamPrefix) + ram);
+    }
+    return out;
+}
+
+const GoldenPool& loadGolden(const std::string& name, const std::string& collection) {
     static std::mutex mu;
     static std::map<std::string, GoldenPool> cache;
     std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(name);
+    auto it = cache.find(collection + "/" + name);
     if (it != cache.end()) return it->second;
     GoldenPool g;
     g.name = name;
-    g.dir = poolsDir() + "/" + name;
+    g.dir = collectionDir(collection) + "/" + name;
     if (!fs::is_directory(g.dir)) fail(__FILE__, __LINE__, "no golden pool " + name);
     std::vector<std::string> files;
     for (const auto& e : fs::directory_iterator(g.dir + "/vdevs"))
@@ -112,7 +133,7 @@ const GoldenPool& loadGolden(const std::string& name) {
         g.zfsList.push_back(row);
     }
     g.zdbConfig = readText(g.dir + "/zdb-config.txt");
-    return cache.emplace(name, std::move(g)).first->second;
+    return cache.emplace(collection + "/" + name, std::move(g)).first->second;
 }
 
 std::string sha256Hex(const void* data, size_t size) {

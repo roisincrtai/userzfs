@@ -388,6 +388,24 @@ Result<void> writeLabels(vdev::Vdev& root, const NvList& poolConfig, uint64_t tx
     return {};
 }
 
+Result<void> writeAuxLabels(platform::Device& dev, const NvList& auxConfig, const Uberblock& ubTemplate, uint32_t ashift) {
+    std::vector<uint8_t> region(vdev::kLabelSize - kBootEnvOffset);
+    const std::span<uint8_t> area(region.data() + (vdev::kLabelNvOffset - kBootEnvOffset), vdev::kLabelNvSize);
+    const uint64_t slotSize = uint64_t(1) << vdev::uberblockSlotShift(ashift);
+    const uint64_t aligned = vdev::alignedDeviceSize(dev.info().size);
+    for (int l = 0; l < vdev::kLabelCount; ++l) {
+        const uint64_t labelStart = vdev::labelOffset(l, aligned);
+        std::fill(region.begin(), region.end(), 0);
+        if (auto r = fillNvArea(area, auxConfig, labelStart + vdev::kLabelNvOffset); !r) return r;
+        const uint64_t ringStart = labelStart + vdev::kLabelRingOffset;
+        const auto slot = encodeUberblockSlot(ubTemplate, slotSize, ringStart);
+        std::memcpy(region.data() + (vdev::kLabelRingOffset - kBootEnvOffset), slot.data(), slot.size());
+        if (auto r = vdev::writeDeviceBytes(dev, labelStart + kBootEnvOffset, region); !r)
+            return makeError(r.error().code, dev.info().name + ": label " + std::to_string(l) + ": " + r.error().message);
+    }
+    return dev.flush();
+}
+
 // ---------------------------------------------------------------------------
 // Uberblocks and commits
 

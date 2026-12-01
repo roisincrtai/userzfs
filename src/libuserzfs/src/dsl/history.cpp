@@ -209,7 +209,11 @@ Result<void> WritablePool::logInternalLocked(const std::string& operation, const
         r.addString(history::kDsName, dsname);
         r.addUint64(history::kDsId, dsid);
     }
-    return historyAppendLocked(r);
+    // The history is advisory: a log whose blocks cannot be read (no good
+    // copy) loses the record instead of stopping the operation it records.
+    auto a = historyAppendLocked(r);
+    if (!a && (a.error().code == UZFS_ECKSUM || a.error().code == UZFS_EIO || a.error().code == UZFS_ECORRUPT)) return {};
+    return a;
 }
 
 Result<void> WritablePool::logInternal(const std::string& operation, const std::string& detail,

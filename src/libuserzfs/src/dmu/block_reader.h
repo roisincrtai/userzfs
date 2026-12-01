@@ -7,14 +7,19 @@
 // until M13.
 #pragma once
 
+#include "../cache/policy.h"
 #include "../format/blkptr.h"
 #include "../pool/pool_reader.h"
 #include "../util/result.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
+
+namespace userzfs::cache { class Domain; }   // cache/arc.h
 
 namespace userzfs::dmu {
 
@@ -28,6 +33,7 @@ struct BlockData {
 
 struct ReadStats {
     uint64_t blocks = 0, bytes = 0, checksumErrors = 0, repairsNeeded = 0, gangBlocks = 0, embedded = 0;
+    uint64_t ioErrors = 0;     // variants that failed with UZFS_EIO (a device read failed or is missing)
 };
 
 // Where the bytes of DVA copies come from.  The pool's top-level vdevs in
@@ -62,8 +68,11 @@ enum class ConfigTrust {
 };
 
 // Reads, verifies and decompresses one block from `source` (S07 §4.2–4.8).
+// With `physical`, a compressed block's verified stored bytes are copied
+// there too (the compressed ARC keeps them).
 Result<BlockData> readVerifiedBlock(DvaSource& source, const format::BlockPointer& bp, ReadStats& stats,
-                                    ConfigTrust trust = ConfigTrust::Trusted);
+                                    ConfigTrust trust = ConfigTrust::Trusted,
+                                    std::vector<uint8_t>* physical = nullptr);
 
 // The pool's top-level vdevs as a DvaSource.
 std::unique_ptr<DvaSource> makePoolDvaSource(pool::PoolReader& pool);
@@ -72,22 +81,47 @@ class BlockReader {
 public:
     explicit BlockReader(pool::PoolReader& pool);
     // A reader over any DvaSource (tests, tools).  pool() must not be called on it.
-    explicit BlockReader(DvaSource& source) : m_source(&source) {}
+    explicit BlockReader(DvaSource& source);
+    ~BlockReader();
 
     // Reads and verifies one block.  UZFS_ECKSUM when no copy verifies.
-    Result<BlockData> read(const format::BlockPointer& bp);
+    // With the cache enabled, through the ARC and cache devices; `hints`
+    // are the dataset's primarycache / secondarycache / prefetch values.
+    Result<BlockData> read(const format::BlockPointer& bp, const cache::CacheHints& hints = {});
+
+    // Puts the process-wide ARC in front of this reader (cache/arc.h):
+    // pool readers enable it, scrub and tools read uncached.  The cache
+    // domain lives as long as the reader; its buffers go with it.
+    void enableCache(uint64_t poolGuid, const std::string& poolName);
+    cache::Domain* cache() const { return m_cache.get(); }
+    // Predictive prefetch: a demand read of blocks [first, first + n) of an
+    // object; `bpOf` gives a level-0 block pointer by block id.  No-op
+    // without the cache.
+    void noteRead(uint64_t objset, uint64_t object, uint64_t first, uint64_t n, uint64_t blockSize,
+                  uint64_t maxBlockId, bool metadataObject, const cache::CacheHints& hints,
+                  const std::function<Result<format::BlockPointer>(uint64_t)>& bpOf);
 
     const ReadStats& stats() const { return m_stats; }
     pool::PoolReader& pool() { return *m_pool; }
     void setConfigTrust(ConfigTrust trust) { m_trust = trust; }
     ConfigTrust configTrust() const { return m_trust; }
 
+    // Self-healing hook (S22 §5.6, last rule): called after a read that met
+    // a copy failing its checksum or a failed device read, or found no good
+    // copy at all.  `recovered`: the read returned good data;
+    // `checksumSeen`: some copy failed its checksum (not only I/O errors).
+    using DamageHandler = std::function<void(const format::BlockPointer& bp, bool recovered, bool checksumSeen)>;
+    void setDamageHandler(DamageHandler handler) { m_damage = std::move(handler); }
+
 private:
     pool::PoolReader* m_pool = nullptr;
     std::unique_ptr<DvaSource> m_ownSource;   // for pool-backed readers
     DvaSource* m_source = nullptr;
+    std::unique_ptr<cache::Domain> m_cache;   // destroyed before the source it reads
+    Result<BlockData> readDisk(const format::BlockPointer& bp, std::vector<uint8_t>* physical);
     ReadStats m_stats;
     ConfigTrust m_trust = ConfigTrust::Trusted;
+    DamageHandler m_damage;
 };
 
 } // namespace userzfs::dmu

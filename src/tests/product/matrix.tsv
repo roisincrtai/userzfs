@@ -65,6 +65,12 @@ ZPOO-039	zpool	add cache devices (L2), persistent cache rebuild	M12	-
 ZPOO-040	zpool	add special and dedup vdevs (allocation classes)	M12	-
 ZPOO-041	zpool	ddtprune	M12	-
 ZPOO-042	zpool	prefetch (-t ddt)	M12	-
+CACH-001	cache	ARC: adaptive replacement cache (MRU/MFU and ghost lists) in front of every pool read path, eviction under zfs_arc_max, writes populate	M12	cache.sh
+CACH-002	cache	cache tunables with ZFS names: userzfs.yaml tunables:, userzfs_cli tunable get/set/list, engine.memory_limit bound	M12	cache.sh
+CACH-003	cache	arcstat statistics: userzfs_cli arcstat (fields, interval/count, -a, flush), cache section of daemon status	M12	cache.sh
+CACH-004	cache	predictive prefetch (sequential streams), zfs_prefetch_disable	M12	cache.sh
+CACH-005	cache	cache devices: zpool add/remove cache, MOS l2cache list and auxiliary labels (S27), feed from ARC eviction, reads verified by the block checksum, zpool status	M12	cache.sh
+CACH-006	cache	persistent cache devices (S27): device header, log blocks, index rebuild at import	M12	cache.sh
 ZPOO-043	zpool	upgrade (-v, -a) and compatibility files	M12	-
 ZPOO-044	zpool	create draid1/2/3 with distributed spares and failure domains	M14	-
 ZPOO-045	zpool	remove (top-level device removal, -s cancel)	M14	-
@@ -90,9 +96,9 @@ ZFS-015	zfs	set/inherit (-r, -S received) for all dataset properties	M6	-
 ZFS-016	zfs	user properties (module:name)	M6	props.sh
 ZFS-017	zfs	diff (-F, -H, -t, -h)	M6	-
 ZFS-018	zfs	wait (-t deleteq)	M6	-
-ZFS-019	zfs	create (filesystems), -o casesensitivity/normalization/utf8only	M7	-
-ZFS-020	zfs	mount/unmount semantics (dataset available to services)	M7	-
-ZFS-021	zfs	share/unshare (SMB shares)	M7	-
+ZFS-019	zfs	create (filesystems), -o casesensitivity/normalization/utf8only	M7	zpl.sh
+ZFS-020	zfs	mount/unmount semantics (dataset available to services)	M7	zpl.sh
+ZFS-021	zfs	share/unshare (SMB shares)	M7	zpl.sh
 ZFS-022	zfs	userspace/groupspace/projectspace (-n, -H, -p, -o, -s, -t, -i)	M7	-
 ZFS-023	zfs	project (-d, -r, -C, -c, -p, -s)	M7	-
 ZFS-024	zfs	upgrade (-v, -a, -r, -V filesystem versions)	M7	-
@@ -203,9 +209,9 @@ PROP-021	property	dataset property aclmode: set, inherit, effect	M7	-
 PROP-022	property	dataset property aclinherit: set, inherit, effect	M7	-
 PROP-023	property	dataset property acltype: set, inherit, effect	M7	-
 PROP-024	property	dataset property xattr: set, inherit, effect	M7	-
-PROP-025	property	dataset property casesensitivity: set, inherit, effect	M7	-
-PROP-026	property	dataset property normalization: set, inherit, effect	M7	-
-PROP-027	property	dataset property utf8only: set, inherit, effect	M7	-
+PROP-025	property	dataset property casesensitivity: set, inherit, effect	M7	zpl.sh
+PROP-026	property	dataset property normalization: set, inherit, effect	M7	zpl.sh
+PROP-027	property	dataset property utf8only: set, inherit, effect	M7	zpl.sh
 PROP-028	property	dataset property mountpoint: set, inherit, effect	M6	-
 PROP-029	property	dataset property canmount: set, inherit, effect	M6	-
 PROP-030	property	dataset property exec: set, inherit, effect	M7	-
@@ -225,11 +231,11 @@ PROP-043	property	dataset property overlay: set, inherit, effect	M6	-
 PROP-044	property	dataset property prefetch: set, inherit, effect	M6	-
 PROP-045	property	dataset property direct: set, inherit, effect	M6	-
 PROP-046	property	dataset property longname: set, inherit, effect	M7	-
-PROP-047	property	dataset property userquota@: set, inherit, effect	M7	-
+PROP-047	property	dataset property userquota@: set, inherit, effect	M7	zpl.sh
 PROP-048	property	dataset property groupquota@: set, inherit, effect	M7	-
 PROP-049	property	dataset property projectquota@: set, inherit, effect	M7	-
 PROP-050	property	dataset property userobjquota@: set, inherit, effect	M7	-
-PROP-051	property	dataset property groupobjquota@: set, inherit, effect	M7	-
+PROP-051	property	dataset property groupobjquota@: set, inherit, effect	M7	zpl.sh
 PROP-052	property	dataset property projectobjquota@: set, inherit, effect	M7	-
 PROP-053	property	dataset property vscan: set, inherit, effect	M7	-
 PROP-054	property	dataset property nbmand: set, inherit, effect	M7	-
@@ -252,11 +258,11 @@ PROP-070	property	pool property readonly: set, effect	M3	-
 PROP-071	property	pool property altroot: set, effect	M3	-
 PROP-072	property	pool property dedup_table_quota: set, effect	M12	-
 PROP-073	property	read-only pool properties (size, free, allocated, capacity, health, guid, load_guid, fragmentation, expandsize, freeing, leaked, checkpoint, bcloneused, bclonesaved, dedupratio, ...)	M3	props.sh
-FILE-001	filesystem	files: create, read, write, append, truncate, sparse files, SEEK_DATA/SEEK_HOLE	M7	-
-FILE-002	filesystem	large files and recordsize changes	M7	-
-FILE-003	filesystem	directories: create, remove, large directories (fat ZAP), readdir cookies	M7	-
-FILE-004	filesystem	rename semantics (overwrite, directories, across directories, RENAME_EXCHANGE/NOREPLACE)	M7	-
-FILE-005	filesystem	hard links, symlinks, device nodes, FIFOs, sockets	M7	-
+FILE-001	filesystem	files: create, read, write, append, truncate, sparse files, SEEK_DATA/SEEK_HOLE	M7	zpl.sh
+FILE-002	filesystem	large files and recordsize changes	M7	zpl.sh
+FILE-003	filesystem	directories: create, remove, large directories (fat ZAP), readdir cookies	M7	zpl.sh
+FILE-004	filesystem	rename semantics (overwrite, directories, across directories, RENAME_EXCHANGE/NOREPLACE)	M7	zpl.sh
+FILE-005	filesystem	hard links, symlinks, device nodes, FIFOs, sockets	M7	zpl.sh
 FILE-006	filesystem	permissions and ownership, setuid/setgid/sticky	M7	-
 FILE-007	filesystem	NFSv4 ACL evaluation, inheritance, aclmode/aclinherit	M7	-
 FILE-008	filesystem	extended attributes: directory-based and xattr=sa	M7	-
@@ -280,7 +286,7 @@ SMB-007	smb	byte-range locks	M8	smb.sh
 SMB-008	smb	change notify	M8	smb.sh
 SMB-009	smb	durable handles v1/v2 reconnect	M8	-
 SMB-010	smb	IPC$: srvsvc share enumeration, wkssvc	M8	smb.sh
-SMB-011	smb	security descriptors ↔ NFSv4 ACL round trip	M8	-
+SMB-011	smb	security descriptors ↔ NFSv4 ACL round trip	M8	zpl.sh
 SMB-012	smb	clients: Windows, macOS, Linux	M8	-
 SMB-013	smb	SMB1 (NT LM 0.12) and multi-protocol negotiate	M11	-
 SMB-014	smb	Kerberos authentication	M11	-
@@ -310,7 +316,9 @@ CRAS-002	crash	power loss during pool configuration changes (labels)	M4	-
 CRAS-003	crash	power loss during dataset operations (snapshot, clone, destroy, rename)	M6	-
 CRAS-004	crash	power loss during filesystem metadata operations	M7	-
 CRAS-005	crash	power loss during scrub, resilver, removal, expansion	M9	-
-FAUL-001	fault	device errors and slow devices; degraded operation; missing device at import	M9	-
+FAUL-001	fault	device errors and slow devices; degraded operation; missing device at import	M9	corruption.sh
+FAUL-002	fault	checksum corruption of a served device: correct reads, self-healing reads, CKSUM counts, scrub repair, clear	M9	corruption.sh
+FAUL-003	fault	raidz device missing at import: DEGRADED pool, volume intact over NBD, device returned	M9	corruption.sh
 SCAL-001	scale	1M files, 100k snapshots, many datasets; memory limit adherence	M12	-
 SCAL-002	scale	throughput and latency baselines (files, raw disks, iSCSI, SMB)	M12	-
 NBD-001	nbd	fixed newstyle handshake; LIST, INFO, GO, EXPORT_NAME, ABORT	M0	nbd.sh

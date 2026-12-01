@@ -27,6 +27,10 @@ add_library(userzfs_engine STATIC
     src/vdev/raidz.cpp
     src/pool/uberblock.cpp
     src/dmu/block_reader.cpp
+    src/cache/arc.cpp
+    src/cache/tunables.cpp
+    src/cache/prefetch.cpp
+    src/cache/l2arc.cpp
     src/dmu/objset.cpp
     src/zap/zap.cpp
     src/zap/zap_core.cpp
@@ -38,11 +42,15 @@ add_library(userzfs_engine STATIC
     src/dsl/property_writer.cpp
     src/dsl/rename_promote.cpp
     src/dsl/history.cpp
+    src/dsl/l2cache.cpp
+    src/dsl/writable_fs.cpp
+    src/dsl/intent_log.cpp
     src/scan/scrub.cpp
     src/scan/verify.cpp
     src/scan/trim.cpp
     src/scan/events.cpp
     src/scan/background.cpp
+    src/scan/selfheal.cpp
     src/dsl/deadlist.cpp
     src/space/space_manager.cpp
     src/pool/pool_writer.cpp
@@ -52,9 +60,32 @@ add_library(userzfs_engine STATIC
     src/zap/zap_verify.cpp
     src/zap/zap_leaf_edit.cpp
     src/zap/zap_fat_edit.cpp
+    src/zap/text_prep.cpp
+    src/zpl/sa.cpp
+    src/zpl/acl.cpp
+    src/zpl/filesystem.cpp
+    src/zpl/fs_write.cpp
+    src/zpl/fs_check.cpp
+    src/zpl/objects_ro.cpp
+    src/zpl/zil.cpp
 )
 target_include_directories(userzfs_engine
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# Unicode 5.0.0 tables of the ZAP text preparation (S35 §5.2), generated in
+# the build tree from third_party/unicode-5.0.0.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(USERZFS_UCD_DIR ${PROJECT_SOURCE_DIR}/third_party/unicode-5.0.0)
+set(USERZFS_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+add_custom_command(
+    OUTPUT ${USERZFS_GEN_DIR}/unicode_tables.inc
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${USERZFS_GEN_DIR}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/zap/gen_unicode_tables.py ${USERZFS_UCD_DIR}
+            > ${USERZFS_GEN_DIR}/unicode_tables.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/zap/gen_unicode_tables.py ${USERZFS_UCD_DIR}/UnicodeData.txt
+            ${USERZFS_UCD_DIR}/CompositionExclusions.txt
+    COMMENT "Generating the Unicode 5.0.0 tables")
+target_sources(userzfs_engine PRIVATE ${USERZFS_GEN_DIR}/unicode_tables.inc)
+target_include_directories(userzfs_engine PRIVATE ${USERZFS_GEN_DIR})
 target_link_libraries(userzfs_engine PUBLIC ZLIB::ZLIB Threads::Threads)
 if(ZSTD_INCLUDE_DIR AND ZSTD_STATIC_LIBRARY)
     target_include_directories(userzfs_engine PRIVATE ${ZSTD_INCLUDE_DIR})
@@ -78,6 +109,8 @@ add_library(userzfs SHARED
     src/api/pool_api.cpp
     src/api/props_api.cpp
     src/api/scan_api.cpp
+    src/api/fs_api.cpp
+    src/api/cache_api.cpp
 )
 
 target_include_directories(userzfs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
