@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M3 (creation rules: §3.1, §5.2, §5.3); M6 (everything else) |
 
@@ -14,7 +14,7 @@ DSL dataset (head or snapshot) has exactly one deadlist (S18 3.3, offset 64).
 A **livelist** records the blocks born in a clone since it was created, so
 that the clone can be destroyed without walking its block tree. A **bptree**
 (background destroy tree) queues the block trees of destroyed datasets whose
-blocks are freed in later txgs.
+blocks are freed afterwards (from the destroy txg on, §5.10.2).
 
 This document covers:
 
@@ -41,8 +41,10 @@ Left to other documents:
 - bookmark records (whose creation txgs can be deadlist keys): S18 3.5;
 - remap deadlists and the obsolete bpobj (device removal): S30. A remap
   deadlist uses the deadlist object format of §3.1;
-- clone promotion, rollback and receive (which exchange deadlist objects
-  between datasets): S18 and S24, later revisions;
+- rollback (S18 §6.14); clone promotion and receive (which exchange
+  deadlist objects between datasets): S18 and S24, later revisions;
+- the other record changes of snapshot creation, snapshot destroy, user holds
+  and `free_bpobj` processing: S18 §6.10, §6.12, §6.13;
 - feature mechanics: S03.
 
 ## 2. Conventions
@@ -392,7 +394,7 @@ Creating snapshot S of head H in txg t (all in t; S.creation = t, or 1 for
 
 After step 5, H's keys are K_chain(H) (= keys of S ∪ {p}). Nothing is
 inserted into any deadlist and no space moves between deadlists. (Other
-record changes at snapshot creation are in S18, later revision.)
+record changes at snapshot creation are in S18 §6.10.)
 
 ### 5.6 Snapshot destroy
 
@@ -414,7 +416,8 @@ ZAP-form path (N's deadlist in the ZAP form):
    (used through breakdown[1], propagated by S16 5.9.6).
 4. Move the entries of dl(N) with keys ≥ p into `free_bpobj` (§5.4 op 5).
    `$FREE`: used, compressed, uncompressed += F, breakdown[0] += F.used
-   (S16 5.9.4). The blocks are freed later (S16 5.5.4).
+   (S16 5.9.4). The blocks are freed by `free_bpobj` processing, in pass 1
+   of t after this destroy or in a later txg (S18 §6.13).
 5. Merge dl(S) into dl(N) (§5.4 op 6), then free dl(S) (§5.4 op 7). Because
    both deadlists now have keys K_chain(P) below p, entries merge one to one.
 6. Feature `bookmark_written`: bookmarks of H between p and c have their
@@ -434,7 +437,7 @@ ZAP-form path (N's deadlist in the ZAP form):
    R_P = P.referenced, or 0 if P = 0. If H's effective refreservation R > u₀
    (u₀ = H.unique before), directory breakdown[4] and used decrease by
    min(H.unique − u₀, R − u₀).
-10. Free the dataset's own objects and records (S18).
+10. Free the dataset's own objects and records (S18 §6.12.3).
 
 After the destroy, keys of dl(N) are K_chain(N) and keys of dl(H) and of
 the clone heads are again K_chain of each (§5.1).
@@ -580,10 +583,12 @@ In later txgs, for some livelist L in the queue:
 4. D: used, compressed, uncompressed −= (u, k, x) through breakdown[0];
    `$FREE`: += (u, k, x), breakdown[0] += u.
 
-#### 5.10.2 Processing (later txgs)
+#### 5.10.2 Processing (the destroy txg or later txgs)
 
-In each txg the pool processes, in this order: `free_bpobj` (S16 5.5.4),
-then, if `async_destroy` is active, the bptree from entry `begin`:
+In pass 1 of each txg, after the txg's administrative changes (so possibly
+in the queueing txg itself), the pool processes, in this order: `free_bpobj`
+(S18 §6.13, S16 5.5.4), then, if `async_destroy` is active, the bptree from
+entry `begin`:
 
 - For an entry, every block pointer reachable from its root with a(b) > its
   birth txg is visited, children before parents (post-order); a block with
@@ -757,4 +762,11 @@ clone destroy. Each with the pool image and offset.
 | Q5 | §5.10.3 resume order: the meta-dnode mapping uses s₀, the meta-dnode's indirect block shift, and "dnodes per data block" = data block size / 512. Confirm that blocks of the object-set root's other dnodes (user/group/project accounting objects, S09) are ordered after all regular objects and are covered by the same rule. | open |
 | Q6 | Livelist entries record a(b) through the stored block pointer (S16 3.2). Remapped blocks (device removal) produce a free entry for the old form and an alloc entry for the new form; the exact rules are left to S30. | open (S30) |
 | Q7 | §5.9.4 charges `$FREE` with L's header but subtracts C's whole uncompressed value from C; when embedded blocks exist, `$FREE` uncompressed and C's ancestors' uncompressed totals therefore drift relative to each other until processing ends. Confirm this on a golden pool and whether checkers must tolerate it. | open |
-| Q8 | Promotion, rollback and receive exchange whole deadlist objects between datasets and adjust unique values; specify them with S18's later revision. | open (S18) |
+| Q8 | Promotion, rollback and receive exchange whole deadlist objects between datasets and adjust unique values; specify them with S18's later revision. | partly answered: rollback in S18 §6.14 (revision 4); promotion open (S18 Q9), receive open (S24) |
+
+## 9. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | 2026-12-01 | initial draft |
+| 2 | 2026-12-01 | cross-references to S18 revision 4 (§1, §5.5, §5.6 steps 4 and 10); §5.10.2: processing runs in pass 1 after the administrative changes, so it can start in the queueing txg; Q8 partly answered |

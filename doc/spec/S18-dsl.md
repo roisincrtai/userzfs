@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 3 |
+| Revision | 4 |
 | Status | draft |
 | Needed by | M1 (reading); M6 (writing) |
 
@@ -37,6 +37,12 @@ remain for a later revision.
 
 Revision 3 corrects the deadlist contents written by pool creation and by
 dataset creation from `$ORIGIN@$ORIGIN` (§6.5, §6.6; rules in S19 §5.3).
+
+Revision 4 adds snapshot creation (§6.10), the effect of a head's writes
+after a snapshot (§6.11), snapshot destroy with user holds and deferred
+destroy (§6.12), `free_bpobj` processing (§6.13), rollback (§6.14), clone
+creation (§6.15) and worked examples (§6.17). Promotion and rename remain
+open (§6.16, Q3, Q9).
 
 Not covered here:
 
@@ -767,8 +773,614 @@ snapshot txg `s`):
 - `unique` of a head dataset is maintained this way only while flag bit 2 is
   set; a writer of a pool of version ≥ 9 always sets it at creation.
 - The used breakdown is maintained only in directories with flags bit 0.
-- Snapshot creation, snapshot destroy and clone promotion move space between
-  records in other ways; they are specified in a later revision (Q3, S19).
+- Snapshot creation (§6.10), snapshot destroy (§6.12), rollback (§6.14) and
+  clone creation (§6.15) move space between records in other ways; clone
+  promotion is not yet specified (§6.16, Q9).
+
+### 6.10 Snapshot creation
+
+Creating snapshot `D@s` of head dataset H, whose directory is D, in txg t.
+Rules for the deadlists are in S19 §5.5; this section gives every record
+change. It is written for a pool of version 5000 with no features enabled;
+§6.10.10 lists what features change. Below, P = H.previous snapshot and
+p = H.previous snapshot txg, both taken before the change.
+
+#### 6.10.1 Preconditions
+
+| Rule | Detail |
+|---|---|
+| H is a head dataset | `children` = 0 (§3.3) |
+| name | `s` is non-empty and consists only of the characters `A–Z a–z 0–9 - _ . :` and space; the full name `D@s` is at most 255 bytes (§4.1). Names beginning with `$` cannot be given (`$ORIGIN` is created only by pool creation, §6.5). |
+| unique name | `s` is not already a key of H's snapshot map. The comparison is exact, or case-insensitive (the map's normalisation, S11) when H's flags bit 16 is set (§4.3). |
+| one snapshot per head per txg | p < t. A second snapshot of H in the same txg is not possible; it is made in a later txg. |
+| consistent head | H's flags bit 0 (inconsistent) is clear, except for the snapshot that a receive creates as it completes (S24). |
+| H not created in t | H.creation txg < t (a dataset created in t is first written in a later pass of t, S16 §5.6 rule 7, so it cannot be snapshotted in t). |
+| refreservation room | if H has an effective `refreservation` R > 0 (S20): min(H.unique, R) must not exceed the space available to D (quota and pool free space rules of S20). The snapshot raises D's used by that amount (§6.10.6). |
+| pool version | ≥ 1; snapshot properties (§6.10.6) need version ≥ 12; at version < 27 the head's intent log must be empty (all-zero log header) when the snapshot is taken (S17). |
+
+#### 6.10.2 Order within the txg
+
+1. In pass 1 of t, H's object set is written for t (if H has changes in t),
+   and H's block accounting of t (§6.9, S16 §5.9) is applied to H, D and the
+   ancestors, before the snapshot is created.
+2. The snapshot is then created, still in pass 1 of t (an administrative
+   change, S16 §5.6 rule 1). Every block of H with allocation birth ≤ t is
+   therefore in the snapshot.
+3. After the snapshot, no block is born in H's tree in t. Changes to H that
+   arrive later go into a later txg, where they have allocation birth > t =
+   H's new previous snapshot txg (S16 §5.4).
+
+#### 6.10.3 The new snapshot dataset S
+
+A new MOS object (type 16, bonus type 16, bonus length 320). Its record:
+
+| Field | Value |
+|---|---|
+| directory | D |
+| previous snapshot | P (H's value before the change; may be a snapshot in another directory, the origin, or 0) |
+| previous snapshot txg | p |
+| next snapshot | H |
+| snapshot map | 0 |
+| children | 1 |
+| creation time | current time; the same value for all snapshots created by one request (§6.10.7) |
+| creation txg | t (1 only for `$ORIGIN@$ORIGIN`, §6.5) |
+| deadlist | H's deadlist object as it was before the change (it moves to S unchanged, S19 §5.5 step 1) |
+| referenced, compressed, uncompressed | H's values (after step 1 of §6.10.2) |
+| unique | 0 |
+| fsid GUID | a new identifier of at most 56 bits, unique in the pool |
+| GUID | 64 random bits |
+| flags | H's flags, all bits copied (bit 2 is therefore normally set) |
+| root block pointer | H's root block pointer, copied unchanged (same DVAs, births and checksum) |
+| next clones | 0 |
+| snapshot properties | 0, unless properties are given (§6.10.6) |
+| user holds | 0 |
+| reserved | 0 |
+
+Notes:
+
+- `unique` = 0 is the value of the snapshot-unique identity (S19 §6) at
+  creation: S.next = H and H's new deadlist holds no blocks.
+- The object set is shared: S's root block pointer references the same
+  object-set root as H. At pool version ≥ 27 that root may carry a non-zero
+  intent-log header copied from H; a snapshot's intent log is never claimed
+  or replayed, and readers and checkers ignore it (S17, Q13).
+- S has the kind (filesystem or volume) of H (§4.5).
+
+#### 6.10.4 Changes to the head H
+
+| Field | New value |
+|---|---|
+| previous snapshot | S |
+| previous snapshot txg | t |
+| unique | 0 |
+| deadlist | a new deadlist: the clone, with m = ∞, of the old one (an empty entry for each of its keys), plus key p (S19 §5.2, §5.5 steps 2–3) |
+| flags | bit 2 set (pool version ≥ 9); other bits unchanged |
+| snapshot map | gains the entry `s` → S (uint64), added with the name exactly as given |
+
+All other fields of H are unchanged: referenced, compressed, uncompressed,
+root block pointer, creation time and txg, GUIDs.
+
+#### 6.10.5 Changes to the previous snapshot P (if P ≠ 0)
+
+- If P.next snapshot = H (P is a snapshot of D): P.next snapshot = S.
+- Otherwise (P is in another directory: D is a clone, or a filesystem or
+  volume whose previous snapshot is still `$ORIGIN@$ORIGIN`): if P.next
+  clones ≠ 0 (pool version ≥ 11), the hex key of H is removed from P's
+  next-clones ZAP and the hex key of S is added. The ZAP keeps listing the
+  oldest dataset of each clone (§3.3), which is now S.
+- P.children, P.unique, P.referenced and the clones ZAP of P's directory
+  (which lists head datasets, §3.2) are unchanged.
+
+Example: after the first snapshot of a filesystem in a pool of version ≥ 11,
+the next-clones ZAP of `$ORIGIN@$ORIGIN` names that snapshot instead of the
+filesystem's head.
+
+#### 6.10.6 Directory, properties and accounting
+
+- **No space moves at creation.** D.used, compressed, uncompressed and the
+  breakdown indices 0–3 are unchanged; nothing moves into `usedbysnapshots`
+  (breakdown[1]) when a snapshot is created. Space moves into breakdown[1]
+  only later, when H kills blocks the snapshot still holds (§6.11).
+- **Refreservation.** If H's effective refreservation R > 0: let
+  δ = min(u₀, R), u₀ = H.unique before the change. D.breakdown[4] += δ and
+  D.used += δ; propagate (δ, 0, 0) to the ancestors (S16 5.9.6). This keeps
+  breakdown[4] = max(R − H.unique, 0) now that H.unique = 0.
+- **Snapshot properties.** If properties are given with the request (only
+  user properties, names containing `:`, S20), S.snapshot properties = a new
+  properties ZAP (type 15) and each property is stored in it as a local value
+  (§5.2), in txg t.
+- D's record is otherwise unchanged (no field of §3.2 records snapshots;
+  the snapshots of D are found through H's snapshot map).
+- No block is written, freed or queued by the creation itself; the MOS blocks
+  rewritten to hold the new and changed records are charged to `$MOS` as
+  usual (S16 5.9.5).
+
+#### 6.10.7 Several snapshots in one txg
+
+A request may name several snapshots (`zfs snapshot -r`, or several names).
+
+- At most one snapshot per head dataset per request and per txg; all names
+  in the pool of the request.
+- All are created in the same txg t, in pass 1, each by §6.10.2–§6.10.6
+  applied to its own head, all after every head's writes of t (§6.10.2
+  step 1). They share one creation time.
+- The reference writer checks every snapshot of the request first and
+  creates none if any check fails. For the refreservation check, the
+  amounts δ of the snapshots already admitted in the same txg count as used.
+- The order in which they are applied does not change the result except for
+  the object numbers chosen and the `snapshots_changed` times (§6.10.10). The
+  operations touch distinct heads; where two of them touch the same record
+  (a clone's snapshot and a snapshot of the clone origin's head both change
+  the origin snapshot P: one its next-clones ZAP, the other its next
+  snapshot field), they change different fields.
+
+#### 6.10.8 Volumes
+
+A snapshot of a volume follows the same rules; the DSL records do not depend
+on the dataset kind. Differences seen in practice come only from properties:
+a non-sparse volume normally has a `refreservation` (S20, §6.6 step 7), so
+the precondition and the breakdown[4] change of §6.10.6 normally apply. The
+volume's object set (S12) is shared as is; `volsize` is in the shared volume
+ZAP and so is the snapshot's own size.
+
+#### 6.10.9 History
+
+In txg t the reference writer appends one internal history record (S08 3.6)
+per snapshot: `internal_name` = `snapshot`, `dsname` = the full snapshot
+name, `dsid` = S's object number, `history txg` = t, `history internal str`
+= a single space, plus `history time` and `history hostname`. Each property
+stored by §6.10.6 adds a record with `internal_name` = `set` and detail
+text `name=value`. The command record of the requesting tool is written
+separately (S08). Readers must not depend on internal records.
+
+#### 6.10.10 With features enabled
+
+| Feature | Change to snapshot creation |
+|---|---|
+| `extensible_dataset` | (1) D is extended if needed (§6.8) and its entry `com.ixsystems:snapshots_changed` is set to the current time (seconds, nanoseconds), on every snapshot creation while the feature is enabled; the first such entry makes the feature active. (2) For every per-dataset feature entry of H (§3.4), S is extended and gets the same entry and value; each adds 1 to that feature's refcount (and the extension adds 1 to `extensible_dataset`). (3) If D is encrypted and `bookmark_v2` is enabled, S gets `com.datto:ivset_guid` = a new random 64-bit value (S28). |
+| `bookmarks`, `bookmark_v2` | No bookmark record changes at snapshot creation. (With `bookmark_written`, H's new deadlist also gets a key for each distinct creation txg > p of H's bookmarks whose flags bit 0 is set, S19 §5.5 step 4.) |
+| `filesystem_limits` | Precondition: for D and every ancestor with a `snapshot_limit` (S20), its `com.joyent:snapshot_count` plus the number of snapshots of the request at or below it must not exceed the limit. Change: if D is extended and has `com.joyent:snapshot_count`, that entry += 1 in D and in each ancestor upwards, stopping at the first one without the entry. |
+| `empty_bpobj` | Every empty entry of H's new deadlist references the shared empty bpobj: its refcount increases by the number of keys of the new deadlist (S19 §5.2); the shared object is created if the refcount was 0 (S16 3.5). |
+| `livelist` | No change. A clone's livelist is not affected by snapshots of the clone. |
+| `async_destroy` | No change. |
+
+### 6.11 Writes to a head after a snapshot
+
+After §6.10, H.previous snapshot txg = t and every block of H has allocation
+birth ≤ t. The kill rules of S16 5.9.3 then apply; this section confirms
+them for the snapshot case and lists every record they touch. For a block b
+(sizes U, C, X) killed in H in txg t' > t, with a = a(b), P = H.previous
+snapshot, s = H.previous snapshot txg, o = creation txg of D's origin if D
+is a clone, else 0:
+
+| Case | Deadlist | H | P | D breakdown | D used, compressed, uncompressed |
+|---|---|---|---|---|---|
+| a > s (born after the snapshot) | none; b is freed, or queued to `free_bpobj` and charged to `$FREE` (S16 5.9.4) | referenced, compressed, uncompressed, unique −= U, C, X, U | unchanged | [0] −= U; [4] adjusted (S16 5.9.2 inverse) | −= Δ, C, X, propagated |
+| a ≤ s | b appended to dl(H), entry with the largest key < a (S19 §5.1, §5.4 op 1); dl(H) header += U, C, X | referenced, compressed, uncompressed −= U, C, X; unique unchanged | unique += U if P.next = H and a > P.previous snapshot txg; else unchanged | if a > o: [0] −= U, [1] += U; else unchanged | unchanged |
+
+Consequences and additions:
+
+- A block born in txg t itself (the snapshot txg) is in S; when killed it goes
+  to the entry of key p (S's previous snapshot txg) and adds to S.unique,
+  since t > p.
+- Only the case a ≤ s moves space into `usedbysnapshots`. For a clone head
+  without snapshots of its own (P = the origin), P.next ≠ H, so P.unique is
+  unchanged; blocks with a ≤ o stay charged to the origin's directory and
+  move no breakdown.
+- After any sequence of such kills, H.unique = H.referenced − (P.referenced −
+  dl(H).used) and P.unique = used of space(dl(H); keys ≥ P.previous snapshot
+  txg) (S19 §6). In a non-clone directory D.breakdown[0] = H.referenced and
+  D.breakdown[1] = Σ over the datasets of D of their deadlist header used.
+- If H has a refreservation, the a ≤ s case changes neither H.unique nor
+  breakdown[4]; the a > s case changes them as in S16 5.9.3 case A.
+- With `bookmark_written`, bookmarks of H with creation txg ≥ s and flags
+  bit 0 set, and with a ≤ their creation txg, have words 8–10 (S18 3.5)
+  increased by U, C, X, written in the same txg.
+- With `livelist`, a clone's livelist gets a free entry for every killed
+  non-embedded block with a > o, in both cases (S19 §5.9.2).
+
+### 6.12 Snapshot destroy
+
+Destroying snapshot S of directory D (head H) in txg t. The deadlist,
+unique and space changes are S19 §5.6; this section adds the preconditions,
+holds and deferred destroy, the removal from the name space, and the freeing
+of S's objects. Pool of version 5000, no features; §6.12.6 lists feature
+effects.
+
+#### 6.12.1 Preconditions
+
+- S is a snapshot (`children` ≥ 1).
+- S.children = 1: no clone has S as its origin (a snapshot with clones,
+  `children` > 1, is a branch point and cannot be destroyed).
+- S has no user holds: its user-hold ZAP is absent (field 0) or empty.
+- The object set of S is not in use (reference writer: not mounted, not being
+  sent).
+
+A destroy request for a snapshot that does not exist is treated as already
+done.
+
+#### 6.12.2 Deferred destroy (pool version ≥ 18)
+
+A destroy request may ask for deferral (`zfs destroy -d`).
+
+- If deferral is asked and S has a user hold, or S.children > 1, or S is in
+  use: S's flags bit 3 (deferred destroy) is set in txg t, and nothing else
+  changes. History: `internal_name` `defer_destroy`, detail a single space.
+- Otherwise the deferred request destroys S at once as in §6.12.3.
+
+A snapshot with flags bit 3 set is destroyed (§6.12.3) as soon as it has no
+user hold and `children` = 1:
+
+- in the txg that releases its last user hold (§6.12.5), after the release;
+- in the txg that destroys its last clone's head (S19 §5.7): the clone is
+  destroyed first, then S, in the same txg;
+- otherwise, by the reference writer, when the pool is imported or when S
+  stops being in use.
+
+Flags bit 3 is never cleared other than by destroying S.
+
+#### 6.12.3 Record changes, in order (all in txg t)
+
+1. History record: `internal_name` `destroy`, `dsname` = the full name of S
+   (written before the name is removed), `dsid` = S's object, detail a single
+   space.
+2. Per-dataset feature entries of S are removed, each decrementing the
+   feature's refcount (§6.8).
+3. S19 §5.6 steps 1–9 (previous snapshot's next snapshot or next-clones ZAP,
+   N's previous snapshot fields, unique values, the move of the blocks born
+   only in S into `free_bpobj` with the `$FREE` charge, the deadlist merge,
+   removal of key c from the head and clone heads, N.unique or H.unique), and
+   dl(S) is freed (S19 §5.4 op 7); S's deadlist field is set to 0.
+4. **Name.** The entry of S is removed from H's snapshot map (exact match,
+   or the map's case-insensitive match when H's flags bit 16 is set).
+5. **Boot dataset.** If the pool property `bootfs` (S08) names S's object,
+   the `bootfs` entry is removed from the pool properties object.
+6. **S's own objects are freed:** its next-clones ZAP if non-zero (it has no
+   entries at this point: S had no clone), its snapshot properties ZAP if
+   non-zero, its user-hold ZAP if non-zero (empty), and finally the dataset
+   object itself (S19 already freed dl(S)). S's object set is not walked:
+   the blocks referenced only by S are exactly those moved in step 3; all
+   other blocks of S are still referenced by N or by P.
+
+After the destroy no record refers to S's object number: not H's snapshot
+map, P's next snapshot or next-clones ZAP, N's previous snapshot, nor any
+clones ZAP (S had no clones).
+
+#### 6.12.4 Several destroys
+
+The reference writer applies each snapshot of a multi-snapshot request
+(`zfs destroy D@a,b`, ranges `D@a%b`) as a separate operation in its own
+txg, stopping at the first failure. A writer may apply several in one txg,
+each applied completely, in sequence, to the state the previous one left,
+with its preconditions checked against that state (Q14).
+
+#### 6.12.5 User holds
+
+| Event | Changes (one txg) |
+|---|---|
+| place hold `tag` on snapshot S (pool version ≥ 18) | precondition: S is a snapshot, `tag` is at most 255 bytes and not already in S's user-hold ZAP. If S.user holds = 0, a new user-hold ZAP (type 41, micro ZAP) is created and its object stored there. Entry `tag` → uint64 current time (seconds). Temporary hold (released when the requesting process ends): also the entry `<hex(S)>-<tag>` → same time in the pool's `tmp_userrefs` ZAP (S08 4.3), created with its directory entry if absent. History: `hold`, detail `tag=<tag> temp=<0 or 1> refs=<holds now>`. |
+| release hold `tag` | entry `tag` removed from S's user-hold ZAP (the ZAP itself stays, possibly empty, until S is destroyed); the `tmp_userrefs` entry removed if present. History: `release`, detail `tag=<tag> refs=<holds now>`. Then, if S has flags bit 3, no hold left and `children` = 1: S is destroyed in the same txg (§6.12.3). |
+| import | the reference writer releases every temporary hold listed in `tmp_userrefs` (with the effects above) |
+
+The property `userrefs` is the number of entries of S's user-hold ZAP.
+
+#### 6.12.6 With features enabled
+
+| Feature | Change to snapshot destroy |
+|---|---|
+| `extensible_dataset` | D's `com.ixsystems:snapshots_changed` is set to the current time when the name is removed (§6.12.3 step 4; D extended if needed). If S was extended, freeing it decrements the `extensible_dataset` refcount. Per-dataset feature entries of S: §6.12.3 step 2. |
+| `bookmarks`, `bookmark_v2` | Bookmarks are not removed with the snapshot they were made from. With `bookmark_written`, the bookmark adjustments of S19 §5.6 step 6 apply (words 8–10 of bookmarks between S's previous snapshot txg and S's creation txg, flags bit 1 of bookmarks at S's creation txg, and the kept key). |
+| `filesystem_limits` | If D is extended and has `com.joyent:snapshot_count`: −1 in D and in each ancestor upwards, stopping at the first without the entry. |
+| `empty_bpobj` | Entries merged, removed or freed by S19 §5.4 decrement the shared empty bpobj refcount as stated there. |
+| `livelist` | No change. |
+| `async_destroy` | No change: a snapshot destroy always queues its blocks in `free_bpobj` (S19 §5.6 step 4), never in the bptree. |
+
+### 6.13 Processing `free_bpobj`
+
+`free_bpobj` (S16 3.4) exists in every pool of version ≥ 26, with or without
+`async_destroy`; that feature only adds the bptree (S19 §5.10). Blocks reach
+`free_bpobj` from snapshot destroys (S19 §5.6 step 4, as sub-bpobjs or
+appended entries, S16 5.8.2) and from head kills that need extra work to free
+(S16 5.9.4). Processing frees them:
+
+1. **When.** In pass 1 of a txg, after the txg's administrative changes
+   (snapshot destroys included). Blocks queued in txg t may therefore be
+   freed in t itself, or in any later txg (Q11). Processing comes before the
+   bptree's (S19 §5.10.2). A writer may process any number of blocks in a
+   txg, including none; the reference writer stops after a time budget.
+2. **Which entries.** Only from the end. A bpobj's valid entries are always
+   indices [0, n) and its valid sub-bpobjs the first m of its list (S16 3.1,
+   3.3), so a processing step removes entries from the end of an entry array
+   and removes a sub-bpobj only when it is the last listed one and is empty.
+   The reference order: `free_bpobj`'s own entries from the last to the first;
+   then its last listed sub-bpobj, processed the same way (its own entries
+   last to first, then its sub-bpobjs last to first, depth first); then the
+   next-to-last; and so on (S16 5.8.3).
+3. **Per freed block b** (sizes U, C, X; never a freed-flag entry here):
+   - b is freed in this txg (S16 5.5.1 case 2, space maps of this txg,
+     deferral 5.5.2). A block with D = 1 decrements its dedup table entry and
+     is freed only when that count reaches 0 (S25); a block that may be in
+     the block-reference table decrements it (S26); a gang block frees its
+     gang header and members (S07 4.8).
+   - The bpobj holding the entry: entries −= 1; bytes, comp, uncomp −= U, C,
+     X, in it and in every ancestor bpobj up to `free_bpobj` (S16 5.8.3).
+   - `$FREE`: used −= U, compressed −= C, uncompressed −= X, breakdown[0]
+     −= U, propagated to the root directory (S16 5.9.4, 5.9.6). The full U is
+     subtracted even when a dedup or cloned block frees no space.
+4. **Emptied sub-bpobjs** (no entries, sub-object count 0) are freed in the
+   same txg together with their sub-object list objects; the parent's
+   sub-object count −= 1 (its list entry may be zeroed). `free_bpobj` itself
+   is never freed: it is left with entries 0, totals 0 and sub-object count 0
+   (its sub-object list field may stay non-zero, S16 3.3).
+5. **Data truncation.** The parts of a bpobj's entry array beyond the new
+   entry count may be freed (made holes) in the same txg; those are MOS
+   blocks (S16 5.9.5).
+6. **End.** When `free_bpobj` is empty, the bptree absent and the livelist
+   delete queue absent, `$FREE` should be zero; if it is not (blocks that
+   could not be read), the reference writer moves the remainder to `$LEAK`
+   (S16 5.5.4).
+
+Every intermediate state, committed at the end of any txg, satisfies
+`$FREE` = totals of `free_bpobj` + bptree header + queued livelist space
+(S16 §6, S19 §6).
+
+### 6.14 Rollback
+
+Rolling head H of directory D back to its newest snapshot S = H.previous
+snapshot, in txg t (`zfs rollback D@s`). Pool of version 5000, no features;
+§6.14.5 lists feature effects. Notation: r, k, x = H.referenced, compressed,
+uncompressed before; d = dl(H) header (used, comp, uncomp) before;
+u = H.unique before (= r − (S.referenced − d.used), S19 §6); R = H's
+effective refreservation; o = creation txg of D's origin if D is a clone,
+else 0; e = used of space(dl(H); keys ≥ o) before (= d.used when D is not a
+clone).
+
+#### 6.14.1 Preconditions
+
+- H is a head; S = H.previous snapshot and H.previous snapshot txg ≥ 4
+  (`$ORIGIN@$ORIGIN`, txg 1, is not a rollback target).
+- If the request names a target, it must be S. Rolling back to an older
+  snapshot is done by destroying the newer snapshots first (§6.12, each a
+  separate operation; `zfs rollback -r`), and with `-R` also their clones.
+- S.creation txg < t (no rollback to a snapshot created in the same txg).
+- H's object set is not in use.
+- If H has a `refquota` (S20): S.referenced ≤ refquota.
+- If R > 0: min(R, u) must not exceed the space available to D (the change
+  of breakdown[4] below).
+- S may be outside D only when D is a clone without snapshots of its own
+  (S = the origin); the CLI cannot name such a target. See Q10.
+
+#### 6.14.2 Result (normative)
+
+All in txg t. Blocks are not copied; H takes over S's object-set root.
+
+| Record | Change |
+|---|---|
+| H.root block pointer | S's root block pointer (then possibly rewritten, below) |
+| H.referenced, compressed, uncompressed | S's values |
+| H.unique | 0 |
+| H.deadlist | a new deadlist with an empty entry for each key of the old dl(H) (all keys are < S.creation txg; S19 §5.2 clone up to S.creation txg) |
+| H's old deadlist | freed (S19 §5.4 op 7); the blocks it listed are not freed (they are still referenced by S or older snapshots) |
+| H's per-dataset feature entries | become exactly S's: entries of features active on S and not on H are added (+1 each), entries active on H and not on S are removed (−1 each) |
+| H.previous snapshot, previous snapshot txg, flags, GUIDs, creation fields, snapshot map | unchanged |
+| S.unique | if S.next = H (S in D): 0. If S is outside D: unchanged (Q10). |
+| S.children, S.next snapshot | unchanged |
+| H's blocks with a(b) > S.creation txg | released (killed with no further reference): total (u, k − (S.compressed − d.comp), x − (S.uncompressed − d.uncomp)) = the head's unique space. Pool with no `async_destroy`: each is freed in t, or queued to `free_bpobj` and charged to `$FREE` (gang, dedup, block-reference table: S16 5.9.4). |
+| H's old intent log | its blocks are freed in t, without accounting (S17) |
+| D.used | −= u, then += min(R, u) |
+| D.compressed, D.uncompressed | −= the compressed and uncompressed parts of the released space |
+| D.breakdown[0] | −= u, += e (blocks of the old dl(H) born after o are referenced by H again) |
+| D.breakdown[1] | −= e |
+| D.breakdown[4] | += min(R, u) (H.unique is now 0) |
+| D's ancestors | change by the net (used, compressed, uncompressed) change of D, propagated by S16 5.9.6 |
+
+Then, if S's object-set root has a non-zero intent-log header, H's object
+set root is rewritten in t with an all-zero log header (S17): the new root
+(birth t) is born in H and the old root (birth ≤ S.creation txg) is killed in
+H, both by §6.9 (the old root takes the a ≤ s case of §6.11: it goes to
+dl(H), S.unique += U if S.next = H and its birth > S.previous snapshot txg,
+breakdown[0] → [1]).
+
+Checks: afterwards H.unique = H.referenced − (S.referenced − dl(H).used) =
+0 (before any root rewrite), and in a non-clone directory D.breakdown[0] =
+H.referenced (S16 5.9.7).
+
+#### 6.14.3 How the reference writer does it (informative)
+
+The reference writer reaches the result of 6.14.2 in one txg through a
+temporary clone:
+
+1. It creates a hidden child directory `%rollback` of D and a clone head K in
+   it with origin S (§6.15), without the intent-log reset of §6.15.
+2. It exchanges the contents of H and K: root block pointers, referenced,
+   compressed, uncompressed, unique and deadlist objects, and per-dataset
+   feature entries; recomputes S.unique as used of space(dl(H) after the
+   exchange; keys ≥ S.previous snapshot txg); moves (S.referenced −
+   r − d.used) between D's breakdown[0] and the temporary directory (child,
+   breakdown[2] of D), then e from breakdown[1] to breakdown[0] of D, and
+   adds min(R, u) to breakdown[4].
+3. It resets H's intent-log header as in 6.14.2.
+4. It destroys K as a head (S19 §5.7, §5.8: K's blocks born after S's
+   creation are exactly H's old unique blocks), then the `%rollback`
+   directory.
+
+Visible side effects of this method, which a writer need not reproduce and
+readers must accept:
+
+- S's next-clones ZAP and the clones ZAP of S's directory are created if they
+  were 0, and are left empty;
+- MOS object numbers are consumed by the temporary objects;
+- history records: `clone swap` with `dsname` = `D/%rollback`, `dsid` = K's
+  object, detail `parent=<last component of D's name>`; then `destroy` for K
+  with detail `(synchronous, mintxg=<S.creation txg>)` (or `(bptree,
+  mintxg=…)`, §6.14.5);
+- if S has flags bit 3, no user hold and no other clone, S is destroyed in
+  the same txg after K (§6.12.2), as when a last clone is destroyed.
+
+#### 6.14.4 Volumes
+
+Same rules. A volume normally has a refreservation, so breakdown[4] and used
+of D grow by min(R, u).
+
+#### 6.14.5 With features enabled
+
+| Feature | Change to rollback |
+|---|---|
+| `extensible_dataset` | H's per-dataset feature entries as in 6.14.2. No `snapshots_changed` update (no snapshot is created or destroyed, unless the deferred destroy of 6.14.3 applies). |
+| `bookmarks` | Precondition: H has no bookmark with creation txg > S.creation txg. With `bookmark_written`: bookmarks of H at S.creation txg with flags bit 0 set get words 5–10 recomputed for S with S.next = H after the rollback (referenced, compressed, uncompressed = S's; freed-before-next words = 0). |
+| `bookmark_v2` | No change. |
+| `filesystem_limits` | No net change (the reference writer's temporary directory adds and removes 1 in `com.joyent:filesystem_count` of D and its ancestors in the same txg). |
+| `empty_bpobj` | The new dl(H)'s empty entries reference the shared empty bpobj (+1 per key); freeing the old dl(H) decrements it for each of its entries that referenced it. |
+| `livelist` | If D is a clone with `com.delphix:livelist`, the livelist is removed: freed (S19 §5.4 op 7), entry removed, `livelist` refcount −1. (The reference writer's temporary clone also gets a livelist that is removed in the same txg.) |
+| `async_destroy` | The released blocks are not freed in t: a bptree entry is appended (S19 §5.10.1) with root = H's old root block pointer, birth txg = S.creation txg, and amounts (u, compressed and uncompressed parts) added to the bptree header and to `$FREE` (breakdown[0]); D changes exactly as in 6.14.2. If `async_destroy` was not active it becomes active and the bptree is created. Processing: S19 §5.10.2. |
+
+### 6.15 Clone creation
+
+Creating clone `P/n` of snapshot O (directory D_O, head H_O) in txg t
+(`zfs clone`). It is a dataset creation with an origin: §6.5 "Using an
+origin" and §6.6 apply, with the additions here.
+
+#### 6.15.1 Preconditions
+
+- O is a snapshot (`children` ≥ 1) of the same pool. A head dataset cannot be
+  cloned.
+- `P` exists and is a filesystem; `n` is not in P's child map; `n` is a valid
+  component (S20), not beginning with `$` or `%`; the full name has no `@`
+  and is at most 255 bytes.
+- O may carry flags bit 3 (deferred destroy): the clone keeps it alive
+  (§6.12.2).
+
+#### 6.15.2 Records
+
+| Record | Value |
+|---|---|
+| new directory E | common form (§6.5) with parent P; P's child map gets `n` → E; E.origin = O |
+| new head K in E | common form with origin O: previous snapshot O, previous snapshot txg = O.creation txg; referenced, compressed, uncompressed = O's; unique 0; root block pointer = O's; creation txg t; snapshot map new and empty |
+| K.flags | 0x4 \| (O.flags & (0x1 \| 0x10000)); bits 1 and 3 are not copied |
+| K.deadlist | an empty entry for every key of dl(H_O) below O.creation txg (S19 §5.3); these keys are K_chain(K) plus bookmark keys |
+| K's per-dataset features | those active on O (+1 refcount each, §6.8) |
+| O | children += 1; hex(K) added to O's next-clones ZAP (created, type 37, if 0); O.unique unchanged |
+| D_O | hex(K) added to D_O's clones ZAP (created, type 52, if 0) |
+| E.used, compressed, uncompressed, breakdown | 0 at creation (O's blocks stay charged to D_O), except for the root rewrite below |
+| encryption | an encrypted origin: E shares O's key material (S28) |
+
+**Intent-log reset.** If O's object-set root has a non-zero intent-log
+header, K's object set root is rewritten in t with an all-zero log header
+(S17). The new root (birth t) is born in K: K.referenced, compressed,
+uncompressed and unique += its U, C, X, U, and E and its ancestors change by
+§6.9. O's root (birth ≤ O.creation txg = K.previous snapshot txg) is killed
+in K by the a ≤ s case of §6.11: appended to dl(K); K.referenced,
+compressed, uncompressed −= its U, C, X; O.unique unchanged (O.next ≠ K);
+no breakdown transfer (its birth ≤ o). So E.used = U of the new root. Otherwise nothing is
+written in K's object set at creation and K's root block pointer stays equal
+to O's.
+
+**Properties** given with the request are stored in E's properties ZAP by
+the reference writer in a later txg (S20, Q8).
+
+**History:** `internal_name` `clone`, `dsname` = the clone's name, `dsid` =
+K's object, detail `origin=<full name of O> (<O's object number in
+decimal>)`.
+
+A clone of a volume snapshot is a volume (the kind comes from the shared
+object-set root, §4.5).
+
+#### 6.15.3 With features enabled
+
+| Feature | Change to clone creation |
+|---|---|
+| `extensible_dataset` | K extended with O's per-dataset feature entries (6.15.2). E is extended when another feature below adds an entry. |
+| `filesystem_limits` | Precondition: `filesystem_limit` of P and its ancestors (S20). Change: `com.joyent:filesystem_count` += 1 in P and ancestors that have it (§6.6 step 2); if the feature is active, E gets both counts = 0. |
+| `livelist` | E is extended and gets `com.delphix:livelist` → a new empty livelist; `livelist` refcount +1 (S19 §5.9.1). |
+| `empty_bpobj` | K's empty deadlist entries reference the shared empty bpobj (+1 each). |
+| `bookmarks`, `bookmark_v2`, `async_destroy` | No change. |
+
+### 6.16 Clone promotion
+
+Not specified in this revision (Q9). Promotion moves the snapshots before a
+clone's branch point from the origin's directory to the clone's directory,
+exchanges the origin relation of the two directories, splits and moves
+deadlist contents and the space of those snapshots, and rewrites next-clones
+and clones ZAPs. A writer of this revision must not promote; a reader needs
+nothing beyond §3 and §4 to read a promoted pool.
+
+### 6.17 Worked examples
+
+Single-disk pool, r = 512 so U = asize (S16 5.9.1), version 5000, no
+features. Object numbers are examples (allocator choice). `pool/fs` has head
+H (object 70) in directory D (object 69), created in txg 10:
+H.previous snapshot = S0 = `$ORIGIN@$ORIGIN`, previous snapshot txg 1,
+dl(H) = {0}. No refreservation, no reservations.
+
+**Example 1 (snapshot).** Before txg 100: H.referenced = 10 485 760,
+compressed 10 485 760, uncompressed 20 971 520, unique 10 485 760; D.used =
+breakdown[0] = 10 485 760. `zfs snapshot pool/fs@a` in txg 100 creates S
+(object 80):
+
+- S: directory 69; previous snapshot S0, previous snapshot txg 1; next
+  snapshot 70; children 1; creation txg 100; deadlist = H's old deadlist
+  (keys {0}); referenced 10 485 760, compressed 10 485 760, uncompressed
+  20 971 520; unique 0; flags 0x4; root block pointer = H's.
+- H: previous snapshot 80, previous snapshot txg 100, unique 0, new deadlist
+  with keys {0, 1}; snapshot map gains `a` → 80.
+- S0: S0.next ≠ H, so `46` (hex of 70) is replaced by `50` (hex of 80) in
+  S0's next-clones ZAP; S0.children unchanged.
+- D: unchanged (used = breakdown[0] = 10 485 760, breakdown[1] = 0).
+
+**Example 2 (writes after the snapshot).** In txg 120 H overwrites a block
+born in txg 50 (U = C = X = 131 072) with a new one of the same sizes.
+
+- Kill, a = 50 ≤ 100: appended to entry 1 of dl(H) (largest key < 50);
+  S.unique += 131 072 (S.next = H, 50 > 1); D.breakdown[0] −= 131 072,
+  breakdown[1] += 131 072.
+- Birth: H.referenced, unique += 131 072; D.used, breakdown[0] += 131 072.
+- Result: H.referenced 10 485 760, unique 131 072; S.unique 131 072;
+  dl(H).used 131 072; D.used 10 616 832, breakdown[0] 10 485 760,
+  breakdown[1] 131 072. Check: H.unique = 10 485 760 − (10 485 760 −
+  131 072) = 131 072.
+
+**Example 3 (rollback).** From the state of Example 2, `zfs rollback
+pool/fs@a` in txg 130. u = 131 072, e = d.used = 131 072.
+
+- H: root block pointer = S's; referenced 10 485 760; unique 0; dl(H) = a new
+  deadlist {0, 1}, both empty; the old dl(H) is freed (the a = 50 block stays
+  allocated: S references it).
+- The block born in txg 120 is freed in txg 130.
+- S.unique = 0.
+- D.used = 10 616 832 − 131 072 = 10 485 760; breakdown[0] = 10 485 760 −
+  131 072 + 131 072 = 10 485 760; breakdown[1] = 0.
+
+**Example 4 (snapshot destroy).** From the state of Example 2 instead,
+`zfs destroy pool/fs@a` in txg 140. S19 §5.6: P = S0 (after branch point),
+N = H, p = 1, c = 100.
+
+- F = space(dl(H); keys ≥ 1) = 131 072: entry 1's bpobj is merged into
+  `free_bpobj`; D.used, breakdown[1] −= 131 072; `$FREE` used, breakdown[0]
+  += 131 072.
+- dl(S) (key 0, empty) merges into entry 0 of dl(H); dl(H) = {0}.
+- H.previous snapshot = S0, previous snapshot txg 1; in S0's next-clones ZAP
+  `50` is replaced by `46`. H.unique = 10 485 760 − (0 − 0) = 10 485 760.
+- `a` is removed from H's snapshot map; object 80 is freed.
+- §6.13, in pass 1 of txg 140 (or later): the a = 50 block is freed and
+  `$FREE` returns to 0. Result: D.used = breakdown[0] = 10 485 760,
+  breakdown[1] = 0.
+
+**Example 5 (clone).** From the state of Example 1, `zfs clone pool/fs@a
+pool/c` in txg 150, S's root has an all-zero log header. New directory E
+(object 90) under the root directory, child map entry `c` → 90, E.origin =
+80; head K (object 91): previous snapshot 80, previous snapshot txg 100,
+referenced 10 485 760, compressed 10 485 760, uncompressed 20 971 520,
+unique 0, flags 0x4, root block pointer = S's, deadlist {0, 1} (keys of
+dl(H) below 100), both empty. S.children = 2; S's next-clones ZAP (new) =
+{`5b`}; D's clones ZAP (new) = {`5b`}. E.used = 0. A later `zfs destroy
+pool/fs@a` fails (children 2) unless deferred, which sets S's flags bit 3.
+
+**Example 6 (volume with refreservation).** Volume `pool/vol`, R =
+1 073 741 824, H.unique = 104 857 600, D.breakdown[0] = 104 857 600,
+breakdown[4] = 968 884 224, used = 1 073 741 824. A snapshot in txg 200
+needs 104 857 600 bytes available to D; afterwards D.breakdown[4] =
+1 073 741 824 and D.used = 1 178 599 424; the parent's breakdown[2] and used
+grow by 104 857 600.
 
 ## 7. Invariants
 
@@ -812,6 +1424,26 @@ Write invariants (revision 2):
 - A dataset's ZAP holds a per-dataset feature entry if and only if that
   dataset counts in the feature's pool refcount.
 
+Write invariants (revision 4):
+
+- No two snapshots of one directory have the same creation txg (§6.10.1).
+- For every snapshot O (pool version ≥ 11), O.children = 1 + the number of
+  entries of O's next-clones ZAP, and those entries are exactly the oldest
+  datasets (oldest snapshot, or the head if it has none) of the directories
+  whose origin is O. A next-clones or clones ZAP may exist with no entries.
+- The clones ZAP of a directory D lists exactly the head datasets of the
+  directories whose origin is a snapshot of D (pool version ≥ 26).
+- A snapshot is never destroyed while `children` > 1 or while it has a user
+  hold. A snapshot with flags bit 3, `children` = 1 and no user hold is
+  destroyed by the writer at the latest when the pool is next imported
+  (§6.12.2).
+- Every entry of `tmp_userrefs` mirrors an entry of the named snapshot's
+  user-hold ZAP.
+- `$FREE` used, compressed, uncompressed = totals of `free_bpobj` + bptree
+  header + queued livelist space, at every commit (§6.13).
+- Snapshot creation changes no directory's used, compressed, uncompressed or
+  breakdown[0…3]; only breakdown[4] (refreservation) and used may grow.
+
 ## 8. Examples
 
 To be filled from golden reference pools.
@@ -822,12 +1454,19 @@ To be filled from golden reference pools.
 |---|---|---|
 | Q1 | Is the root block pointer of `$ORIGIN@$ORIGIN` a hole in pools created by current software, or does it reference an empty object set? Readers must accept both; confirm on a golden pool. (Revision 2: the reference writer's creation sequence, §6.5, creates no object set for `$ORIGIN`, so a hole is expected.) | open |
 | Q2 | `fsid GUID`: confirm that the stored value always fits in 56 bits on golden pools (writers generate it so; readers do not depend on it). | open |
-| Q3 | Write rules (space accounting deltas, snapshot and clone creation order, promote, destroy) are deferred to revision 2 for M6. | partly answered in revision 2 (pool creation, filesystem and volume creation, feature activation, block accounting: §6.5–§6.9, S16 §5.9); snapshot and clone creation, rename, promote, rollback, destroy still open (M6) |
+| Q3 | Write rules (space accounting deltas, snapshot and clone creation order, promote, destroy) are deferred to revision 2 for M6. | partly answered in revision 2 (pool creation, filesystem and volume creation, feature activation, block accounting: §6.5–§6.9, S16 §5.9); snapshot and clone creation, rename, promote, rollback, destroy still open (M6). Revision 4: snapshot creation, snapshot destroy, holds, rollback and clone creation answered (§6.10–§6.15); rename and promote still open (Q9) |
 | Q4 | Delegated-permission "who" key format and permission names: to be specified in S20. | open (S20) |
 | Q5 | §6.5: confirm on a golden pool the full DSL contents after pool creation: the children count of `$ORIGIN@$ORIGIN` (2), its next-clones and the `$ORIGIN` clones ZAP holding the root dataset, the `$ORIGIN` head's single deadlist key 0, and the root dataset's single key-0 deadlist entry (revision 3 corrected key 1 and the empty root-dataset deadlist stated in revision 2; S19 Q1). | open |
 | Q6 | §6.5 notes: whether pools created by current tools have any extended DSL object, or `userobj_accounting`/`project_quota` entries on the root dataset, right after creation depends on when the creating software enables features and when it runs the accounting upgrade. Record what golden pools show; readers accept every combination. | open |
 | Q7 | The root dataset never has flag bit 16 set by the reference writer, even for a case-insensitive root filesystem; snapshot lookups in it are then case-sensitive. Confirm on a golden pool created with `casesensitivity=insensitive`. | open |
 | Q8 | §6.6 step 7: properties given at creation are set in a later txg by the reference writer. A writer may set them in the creation txg; confirm that no reader depends on either. | open |
+| Q9 | Clone promotion (§6.16) and snapshot/dataset rename are not specified. Promotion is large (moves snapshots and their deadlist space between directories, exchanges origins, recomputes `usedbysnapshots`, next-clones and clones ZAPs, removes livelists, adjusts bookmarks); to be specified in a later revision before any writer promotes. | open (M6) |
+| Q10 | §6.14: rollback of a clone that has no snapshots of its own goes to the origin O, a snapshot of another directory (possible only through the programmatic interface). The reference writer then recomputes O.unique from the rolled-back head's empty deadlist, setting it to 0, which contradicts the snapshot-unique identity (S19 §6) when O.next is in O's own directory. This spec leaves O.unique unchanged. Confirm on a golden pool; a writer may simply refuse such a rollback. | open |
+| Q11 | §6.13: the reference writer processes `free_bpobj` (and the bptree) in pass 1 of every txg after the administrative changes, so blocks queued by a destroy in txg t can be freed in t. S16 5.5.1 case 3 and 5.5.4 say "a later txg"; they should read "the same or a later txg" (S16 not edited by this revision). Either is valid on disk. | open (S16) |
+| Q12 | §6.14.3: confirm on a golden pool the reference rollback's side effects (empty next-clones ZAP on S and empty clones ZAP on S's directory when they did not exist, history records of the temporary clone), and that readers and checkers accept empty next-clones and clones ZAPs. | open |
+| Q13 | §6.10.3: at pool version ≥ 27 a snapshot keeps the head's intent-log header; the log blocks it names are freed later by the head without any change to the snapshot. Confirm with S17 that readers and checkers ignore a snapshot's log header and do not count those blocks as allocated. | open (S17) |
+| Q14 | §6.12.4: the reference writer destroys the snapshots of one request in separate txgs. Confirm that applying several destroys in sequence within one txg gives the same records (believed so: each step leaves a state satisfying every invariant). | open |
+| Q15 | §6.17 examples are derived from the rules, not read from golden pools (no stock ZFS was available when revision 4 was written). Confirm them on golden pools, including the next-clones replacement of §6.10.5 and the refreservation change of §6.10.6. | open |
 
 ## 10. Revision history
 
@@ -836,3 +1475,4 @@ To be filled from golden reference pools.
 | 1 | — | initial draft (record layouts and reading rules) |
 | 2 | 2026-12-01 | scope note on write rules; new 6.5: pool creation; new 6.6: creating a filesystem or volume; new 6.7: volume object set at creation; new 6.8: extending DSL objects and activating per-dataset features; new 6.9: accounting when blocks are born and freed (equations in S16); write invariants added to 7; Q1 note, Q3 partly answered, Q5–Q8 added |
 | 3 | 2026-12-01 | §6.5: `$ORIGIN` head deadlist entry key is 0, not 1; a dataset created from `$ORIGIN@$ORIGIN` gets one empty entry with key 0, not an empty deadlist (S19 §5.3); notes on own vs shared empty bpobj; §6.6 step 3 states the new dataset's deadlist; Q5 updated |
+| 4 | 2026-12-01 | new 6.10: snapshot creation (record by record, preconditions, order in the txg, several snapshots per txg, volumes, history, feature effects); new 6.11: head writes after a snapshot; new 6.12: snapshot destroy (preconditions, deferred destroy, record changes, freeing S's objects, user holds, features); new 6.13: `free_bpobj` processing; new 6.14: rollback (normative result, reference method, features); new 6.15: clone creation (flags, intent-log reset, accounting, features); 6.16: promotion left open; 6.17: worked examples; 6.9 last note updated; revision-4 write invariants; Q3 updated; Q9–Q15 added |
