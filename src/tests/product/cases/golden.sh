@@ -45,8 +45,17 @@ contains "g-stripe listed" "g-stripe"
 expect "zpool import -d lists importable pools" 0 c zpool import -d "$IMG/g-raidz2"
 contains "candidate g-raidz2" "pool: g-raidz2"
 
-# Read-write imports are refused (M1 is read-only).
-expect "read-write import refused" 1 c zpool import -d "$IMG/g-mirror" -o readonly=off g-mirror
+# Read-write import: allowed when every active feature is supported as a
+# writer (on a separate copy, so the compared images stay as native wrote
+# them); refused with readonly=off when one is not (large_dnode on g-dnode).
+mkdir -p "$WORK/rw"
+"$GOLDEN_UNPACK" "$GOLDEN_POOLS/g-mirror" "$WORK/rw/g-mirror" > /dev/null
+expect "read-write import of a pool with supported features" 0 c zpool import -d "$WORK/rw/g-mirror" -o readonly=off g-mirror
+expect "zpool get readonly is off" 0 c zpool get -H -o value readonly g-mirror
+contains "writable" "off"
+expect "export of the read-write import" 0 c zpool export g-mirror
+expect "read-write import refused for an unsupported active feature" 1 c zpool import -d "$IMG/g-dnode" -o readonly=off g-dnode
+contains "names the feature" "large_dnode"
 
 for d in "$IMG"/g-*; do
     p=$(basename "$d")

@@ -1,5 +1,5 @@
-// space_manager.cpp — metaslabs, allocation, v1 space maps and deferred
-// frees (specs S13, S14, S16 §5.5).
+// space_manager.cpp — metaslabs, allocation, space maps, log space map
+// replay and deferred frees (specs S13, S14, S15, S16 §5.5).
 //
 // State per metaslab (all ranges are DVA offsets of the top-level vdev):
 //   free          allocatable now (excludes allocated and deferred space)
@@ -13,6 +13,14 @@
 // Deferred frees (S16 §5.5.2) are kept per txg outside every metaslab set
 // and return to `free` in txgDone(txg + 2).
 //
+// Log space maps (S15): load() replays them into `allocated`; the changes not
+// yet in the metaslab's own map are kept in the net form of S15 §4.3 as
+//   flushAlloc    UA_m: allocated by applicable log entries, not in the map
+//   flushFree     UF_m: freed by applicable log entries, still in the map
+// leaveLogScheme() writes them as the flush groups (S15 §4.2) and empties
+// them.  `pendingAlloc`/`pendingFree` are relative to the state after the
+// flush, so changes made in memory before the flush stay valid.
+//
 // Allocation policy (our own, doc/design/space.md): a rotor over the normal
 // top-level vdevs, copies of one block on different vdevs when possible;
 // within a vdev the last used metaslab first, then the next ones; first fit
@@ -22,12 +30,15 @@
 #include "../codec/byteorder.h"
 #include "../vdev/raidz.h"
 #include "../write/object_writer.h"
+#include "../zap/zap.h"
+#include "../zap/zap_writer.h"
 
 #include <algorithm>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
+#include <utility>
 
 namespace userzfs::space {
 
@@ -67,6 +78,21 @@ namespace smap {
 
 uint64_t oneWord(uint64_t offset, uint64_t run, bool isFree) {
     return (offset << 16) | (uint64_t(isFree) << 15) | ((run - 1) & 0x7fff);
+}
+
+std::array<uint64_t, 2> twoWord(uint64_t offset, uint64_t run, uint32_t vdev, bool isFree) {
+    const uint64_t w1 = (uint64_t(3) << 62) | (((run - 1) & ((uint64_t(1) << 36) - 1)) << 24) | (vdev & 0xffffff);
+    const uint64_t w2 = (uint64_t(isFree) << 63) | (offset & ~(uint64_t(1) << 63));
+    return {w1, w2};
+}
+
+void addHistogramSegment(std::array<uint64_t, kHistogramBuckets>& h, uint64_t bytes, uint64_t shift) {
+    if (bytes == 0) return;
+    const uint64_t log2 = highBit(bytes) - 1;
+    if (log2 < shift) return;   // smaller than one unit: cannot occur (S14 §4.6)
+    const uint64_t j = log2 - shift;
+    if (j < kHistogramBuckets - 1) ++h[j];
+    else h[kHistogramBuckets - 1] += uint64_t(1) << (j - (kHistogramBuckets - 1));
 }
 
 uint64_t debugWord(uint64_t action, uint64_t syncPass, uint64_t txg) {
@@ -219,6 +245,16 @@ public:
         return fit(m_r.begin(), m_r.end(), 0);
     }
 
+    // This set without the ranges of `other`.
+    RangeSet minus(const RangeSet& other) const {
+        RangeSet out = *this;
+        for (const auto& [s, e] : other.ranges()) {
+            if (out.empty()) break;
+            out.remove(s, e);
+        }
+        return out;
+    }
+
 private:
     std::map<uint64_t, uint64_t> m_r;
     uint64_t m_bytes = 0;
@@ -234,6 +270,9 @@ struct Metaslab {
     uint64_t smObject = 0;          // space map object (S14), 0 = none yet
     uint64_t smLength = 0;          // header `length` (S14 §2.2)
     int64_t smAlloc = 0;            // header `alloc`
+    uint16_t smBonusLength = 0;     // 24 (short header) or 320 (full header, with histogram)
+    uint64_t unflushedTxg = 0;      // U_m (S15 §2.3); 0 after leaveLogScheme()
+    RangeSet flushAlloc, flushFree; // UA_m, UF_m (S15 §4.3 net form)
 };
 
 struct TopLevel {
@@ -244,11 +283,21 @@ struct TopLevel {
     uint64_t ratio = 512;           // S13 §4.6 deflate ratio
     std::vector<Metaslab> ms;
     size_t activeMs = 0;
+    uint64_t unflushedObject = 0;   // `com.delphix:ms_unflushed_phys_txgs` object (S15 §2.3), 0 = none
+};
+
+struct LogMap {                     // one entry of the log index (S15 §2.1)
+    uint64_t txg = 0, object = 0;
 };
 
 struct DeferredRange {
     size_t top;
     uint64_t start, end;
+};
+
+struct RecentFree {                 // a free found on disk, with its txg (S16 §5.5.2, Q4)
+    size_t top;
+    uint64_t start, end, txg;
 };
 
 // Object properties (S13 §2.2, S14 §2.1, §2.5 for a pool without log_spacemap).
@@ -258,6 +307,59 @@ constexpr uint8_t kBonusSpaceMapHeader = 7;
 constexpr uint32_t kArrayBlockSize = 512;
 constexpr uint32_t kSpaceMapBlockSize = 16384;
 constexpr uint8_t kSpaceMapIndirectShift = 14;
+constexpr uint8_t kTypeUint64Metadata = 0xC3;   // S15 §3: unflushed-txg object
+constexpr uint8_t kTypeZapMetadata = 0xC4;      // S15 §3: log index
+constexpr uint64_t kLogShift = 9;               // S15 §2.2
+const char* const kLogIndexEntry = "com.delphix:log_spacemap_zap";
+const char* const kUnflushedEntry = "com.delphix:ms_unflushed_phys_txgs";
+
+// A ZAP read through an object writer (dirty state included).
+Result<zap::Zap> zapOn(write::ObjectWriter& os, uint64_t obj) {
+    auto info = os.info(obj);
+    if (!info) return info.error();
+    if (!info->allocated()) return makeError(UZFS_ECORRUPT, "ZAP object " + std::to_string(obj) + " is not allocated");
+    const uint32_t bs = info->dataBlockSize;
+    const ByteOrder order = info->order;
+    zap::BlockFetcher fetch = [&os, obj, bs, order](uint64_t blockId) -> Result<dmu::BlockData> {
+        auto buf = std::make_shared<std::vector<uint8_t>>(bs);
+        if (auto r = os.read(obj, blockId * bs, *buf); !r) return r.error();
+        dmu::BlockData d;
+        d.bytes = buf;
+        d.order = order;
+        return d;
+    };
+    zap::ZapOpenOptions opts;
+    opts.maxMicroBlock = zap::kMosMicroMaxBlock;
+    return zap::Zap::open(std::move(fetch), bs, opts);
+}
+
+// Looks up a uint64 entry; 0 when the entry does not exist.
+Result<uint64_t> zapOptionalUint64(write::ObjectWriter& os, uint64_t obj, const std::string& name) {
+    auto z = zapOn(os, obj);
+    if (!z) return z.error();
+    auto v = z->lookupUint64(name);
+    if (!v) {
+        if (v.error().code == UZFS_ENOENT) return uint64_t(0);
+        return v.error();
+    }
+    if (*v == 0) return makeError(UZFS_ECORRUPT, name + " names object 0");
+    return *v;
+}
+
+// S11 §5.9: hexadecimal integer names (accepted in either case).
+bool parseHex(const std::string& s, uint64_t& v) {
+    if (s.empty() || s.size() > 16) return false;
+    v = 0;
+    for (char c : s) {
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return false;
+        v = (v << 4) | uint64_t(d);
+    }
+    return true;
+}
 
 class Manager final : public SpaceManager {
 public:
@@ -265,6 +367,7 @@ public:
     static Result<std::unique_ptr<Manager>> fromRoot(vdev::Vdev& root, const std::vector<uint64_t>* shifts) {
         if (root.kind() != vdev::VdevKind::Root) return makeError(UZFS_EINVAL, "space manager needs the root vdev");
         auto m = std::make_unique<Manager>();
+        m->m_root = &root;
         for (size_t i = 0; i < root.children().size(); ++i) {
             vdev::Vdev& v = *root.children()[i];
             if (!v.isConcrete()) continue;             // holes and missing vdevs have no metaslabs (S13 §2.1)
@@ -294,7 +397,8 @@ public:
         return m;
     }
 
-    Result<void> loadMaps(write::ObjectWriter& mos, const std::vector<uint64_t>& arrays, uint64_t lastTxg);
+    Result<void> loadMaps(write::ObjectWriter& mos, const std::vector<uint64_t>& arrays, uint64_t lastTxg,
+                          const LogSpacemapSource* logs);
 
     // ---- SpaceManager ----
     uint64_t metaslabShift(uint32_t id) const override {
@@ -371,6 +475,24 @@ public:
         return (dva.asize / 512) * ratio;
     }
 
+    bool logSchemePending() const override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_logPending;
+    }
+    Result<void> leaveLogScheme(uint64_t txg, write::ObjectWriter& mos, LogSchemeChanges& out, bool deactivate) override;
+    int64_t takeHistogramRefcountDelta() override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return std::exchange(m_histogramDelta, 0);
+    }
+    uint64_t fullHeaderMapCount() const override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        uint64_t n = 0;
+        for (const auto& t : m_tops)
+            for (const auto& ms : t.ms) n += ms.smObject && ms.smBonusLength >= smap::kFullHeaderSize;
+        for (const auto& l : m_logMaps) n += l.bonusLength >= smap::kFullHeaderSize;
+        return n;
+    }
+
     uint64_t refusedFrees() const override {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_refused;
@@ -439,7 +561,15 @@ private:
         m_lastRefusal = std::move(why);
     }
 
+    Result<void> ensureArray(TopLevel& t, write::ObjectWriter& mos, bool& dirty);
+    Result<void> appendGroups(TopLevel& t, size_t k, const RangeSet& allocs, const RangeSet& frees, uint64_t txg,
+                              uint64_t pass, write::ObjectWriter& mos);
+    Result<void> writeHeader(const TopLevel& t, const Metaslab& ms, write::ObjectWriter& mos);
+    Result<void> loadLogs(write::ObjectWriter& mos, const LogSpacemapSource& src, uint64_t lastTxg,
+                          std::vector<RecentFree>& recent, uint64_t& maxTxg);
+
     mutable std::mutex m_mutex;
+    vdev::Vdev* m_root = nullptr;
     std::vector<TopLevel> m_tops;
     std::map<uint32_t, size_t> m_index;   // vdev id -> m_tops index
     size_t m_rotor = 0;
@@ -448,6 +578,15 @@ private:
     uint64_t m_syncTxg = 0, m_syncPass = 0;
     uint64_t m_refused = 0;
     std::string m_lastRefusal;
+    // Log space maps (S15), as found by load(); emptied by leaveLogScheme().
+    struct LoadedLog : LogMap {
+        std::string name;           // index entry name as stored
+        uint16_t bonusLength = 0;
+    };
+    std::vector<LoadedLog> m_logMaps;
+    uint64_t m_logIndex = 0;        // index ZAP object, 0 = none
+    bool m_logPending = false;
+    int64_t m_histogramDelta = 0;   // S14 §4.9, see takeHistogramRefcountDelta()
 };
 
 Result<std::array<format::Dva, 3>> Manager::allocate(uint64_t psize, int copies, uint64_t) {
@@ -523,72 +662,115 @@ void Manager::free(const format::Dva& dva, uint64_t txg, bool immediate) {
     }
 }
 
+Result<void> Manager::ensureArray(TopLevel& t, write::ObjectWriter& mos, bool& dirty) {
+    // S13 §5: the metaslab array exists from the first txg the vdev is synced.
+    if (t.arrayObject != 0) return {};
+    auto obj = mos.createObject(kTypeObjectArray, kArrayBlockSize, 0, 0);
+    if (!obj) return obj.error();
+    t.arrayObject = *obj;
+    std::vector<uint8_t> zeros(t.ms.size() * 8, 0);
+    if (auto r = mos.write(t.arrayObject, 0, zeros); !r) return r.error();
+    dirty = true;
+    return {};
+}
+
+Result<void> Manager::writeHeader(const TopLevel& t, const Metaslab& ms, write::ObjectWriter& mos) {
+    // S14 §2.2, §4.4: object, length, alloc; reserved words 0.
+    const ByteOrder order = mos.order();
+    std::vector<uint8_t> header(std::max<size_t>(ms.smBonusLength, smap::kShortHeaderSize), 0);
+    codec::store64(header.data(), ms.smObject, order);
+    codec::store64(header.data() + 8, ms.smLength, order);
+    codec::store64(header.data() + 16, uint64_t(ms.smAlloc), order);
+    if (header.size() >= smap::kFullHeaderSize) {
+        // S14 §4.6, S03 §10.4.3: recomputed exactly from the free segments
+        // of the metaslab as it is now (deferred frees count as free).  The
+        // map's unit is 2^ashift.
+        std::array<uint64_t, smap::kHistogramBuckets> h{};
+        const uint64_t shift = t.vdev->ashift();
+        uint64_t pos = ms.start;
+        for (const auto& [s, e] : ms.allocated.ranges()) {
+            if (s > pos) smap::addHistogramSegment(h, s - pos, shift);
+            pos = std::max(pos, e);
+        }
+        if (ms.start + ms.size > pos) smap::addHistogramSegment(h, ms.start + ms.size - pos, shift);
+        for (size_t i = 0; i < h.size(); ++i) codec::store64(header.data() + smap::kHistogramOffset + 8 * i, h[i], order);
+    }
+    return mos.setBonus(ms.smObject, header);
+}
+
+Result<void> Manager::appendGroups(TopLevel& t, size_t k, const RangeSet& allocs, const RangeSet& frees, uint64_t txg,
+                                   uint64_t pass, write::ObjectWriter& mos) {
+    if (allocs.empty() && frees.empty()) return {};
+    Metaslab& ms = t.ms[k];
+    const ByteOrder order = mos.order();
+    bool dirty = false;
+    if (auto r = ensureArray(t, mos, dirty); !r) return r.error();
+    // S13 §2.2: the space map is created with its first entries and named in
+    // the array in the same txg.  Short header: allowed whether or not
+    // spacemap_histogram is enabled (S03 §10.4.3), refcount unchanged.
+    if (ms.smObject == 0) {
+        auto obj = mos.createObject(kTypeSpaceMap, kSpaceMapBlockSize, kBonusSpaceMapHeader,
+                                    uint16_t(smap::kShortHeaderSize), kSpaceMapIndirectShift);
+        if (!obj) return obj.error();
+        ms.smObject = *obj;
+        ms.smBonusLength = uint16_t(smap::kShortHeaderSize);
+        ms.smLength = 0;
+        ms.smAlloc = 0;
+        uint8_t entry[8];
+        codec::store64(entry, ms.smObject, order);
+        if (auto r = mos.write(t.arrayObject, 8 * k, entry); !r) return r.error();
+    }
+    // S14 §4.5: the allocation group, then the free group; each a debug
+    // entry and one-word entries in offset order.  One-word entries are valid
+    // in every metaslab map, also after two-word entries (S03 §10.4.4), and
+    // need no padding at block boundaries (S14 §2.5).
+    const uint64_t unit = t.vdev->ashift();
+    std::vector<uint64_t> words;
+    int64_t net = 0;
+    auto group = [&](const RangeSet& set, bool isFree) {
+        if (set.empty()) return;
+        words.push_back(smap::debugWord(isFree ? 1 : 0, pass, txg));
+        for (const auto& [s, e] : set.ranges()) {
+            uint64_t off = (s - ms.start) >> unit, run = (e - s) >> unit;
+            net += (isFree ? -1 : 1) * int64_t(e - s);
+            while (run > 0) {
+                const uint64_t piece = std::min(run, smap::kMaxOneWordRun);
+                words.push_back(smap::oneWord(off, piece, isFree));
+                off += piece;
+                run -= piece;
+            }
+        }
+    };
+    group(allocs, false);
+    group(frees, true);
+    std::vector<uint8_t> bytes(words.size() * 8);
+    for (size_t i = 0; i < words.size(); ++i) codec::store64(bytes.data() + 8 * i, words[i], order);
+    if (auto r = mos.write(ms.smObject, ms.smLength, bytes); !r) return r.error();
+    ms.smLength += bytes.size();
+    ms.smAlloc += net;
+    // S14 §4.5: header in the same txg.
+    return writeHeader(t, ms, mos);
+}
+
 Result<bool> Manager::syncTxg(uint64_t txg, write::ObjectWriter& mos) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // S15 §5: no change of a txg ≥ U_m may reach a metaslab's own map while
+    // U_m ≠ 0, so the log state must be left first (S03 §10.4.5).
+    if (m_logPending)
+        return makeError(UZFS_EINVAL, "space maps cannot be synced before leaveLogScheme() (S15 §4.6)");
     if (txg != m_syncTxg) {
         m_syncTxg = txg;
         m_syncPass = 0;
     }
     const uint64_t pass = ++m_syncPass;
-    const ByteOrder order = mos.order();
     bool dirty = false;
 
     for (auto& t : m_tops) {
-        // S13 §5: the metaslab array exists from the first txg the vdev is synced.
-        if (t.arrayObject == 0) {
-            auto obj = mos.createObject(kTypeObjectArray, kArrayBlockSize, 0, 0);
-            if (!obj) return obj.error();
-            t.arrayObject = *obj;
-            std::vector<uint8_t> zeros(t.ms.size() * 8, 0);
-            if (auto r = mos.write(t.arrayObject, 0, zeros); !r) return r.error();
-            dirty = true;
-        }
-        const uint64_t unit = t.vdev->ashift();
+        if (auto r = ensureArray(t, mos, dirty); !r) return r.error();
         for (size_t k = 0; k < t.ms.size(); ++k) {
             Metaslab& ms = t.ms[k];
             if (ms.pendingAlloc.empty() && ms.pendingFree.empty()) continue;
-            // S13 §2.2: the space map is created with its first entries and
-            // named in the array in the same txg.
-            if (ms.smObject == 0) {
-                auto obj = mos.createObject(kTypeSpaceMap, kSpaceMapBlockSize, kBonusSpaceMapHeader,
-                                            uint16_t(smap::kShortHeaderSize), kSpaceMapIndirectShift);
-                if (!obj) return obj.error();
-                ms.smObject = *obj;
-                uint8_t entry[8];
-                codec::store64(entry, ms.smObject, order);
-                if (auto r = mos.write(t.arrayObject, 8 * k, entry); !r) return r.error();
-            }
-            // S14 §4.5: per pass, the allocation group, then the free group;
-            // each a debug entry and one-word entries in offset order.
-            std::vector<uint64_t> words;
-            int64_t net = 0;
-            auto group = [&](const RangeSet& set, bool isFree) {
-                if (set.empty()) return;
-                words.push_back(smap::debugWord(isFree ? 1 : 0, pass, txg));
-                for (const auto& [s, e] : set.ranges()) {
-                    uint64_t off = (s - ms.start) >> unit, run = (e - s) >> unit;
-                    net += (isFree ? -1 : 1) * int64_t(e - s);
-                    while (run > 0) {
-                        const uint64_t piece = std::min(run, smap::kMaxOneWordRun);
-                        words.push_back(smap::oneWord(off, piece, isFree));
-                        off += piece;
-                        run -= piece;
-                    }
-                }
-            };
-            group(ms.pendingAlloc, false);
-            group(ms.pendingFree, true);
-            std::vector<uint8_t> bytes(words.size() * 8);
-            for (size_t i = 0; i < words.size(); ++i) codec::store64(bytes.data() + 8 * i, words[i], order);
-            if (auto r = mos.write(ms.smObject, ms.smLength, bytes); !r) return r.error();
-            ms.smLength += bytes.size();
-            ms.smAlloc += net;
-            // S14 §2.2, §4.4: header object, length, alloc, in the same txg.
-            uint8_t header[smap::kShortHeaderSize];
-            codec::store64(header, ms.smObject, order);
-            codec::store64(header + 8, ms.smLength, order);
-            codec::store64(header + 16, uint64_t(ms.smAlloc), order);
-            if (auto r = mos.setBonus(ms.smObject, header); !r) return r.error();
+            if (auto r = appendGroups(t, k, ms.pendingAlloc, ms.pendingFree, txg, pass, mos); !r) return r.error();
             ms.pendingAlloc.clear();
             ms.pendingFree.clear();
             dirty = true;
@@ -597,11 +779,216 @@ Result<bool> Manager::syncTxg(uint64_t txg, write::ObjectWriter& mos) {
     return dirty;
 }
 
-Result<void> Manager::loadMaps(write::ObjectWriter& mos, const std::vector<uint64_t>& arrays, uint64_t lastTxg) {
-    struct RecentFree {
-        size_t top;
-        uint64_t start, end, txg;
-    };
+Result<void> Manager::leaveLogScheme(uint64_t txg, write::ObjectWriter& mos, LogSchemeChanges& out, bool deactivate) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    out = {};
+    if (!m_logPending && !(deactivate && m_logIndex)) return {};
+    // S15 §4.6: sync pass 1 of txg F, before any other space map change of F.
+    if (m_syncTxg == txg && m_syncPass > 0)
+        return makeError(UZFS_EINVAL, "leaveLogScheme() must precede the first sync pass of its txg");
+
+    // Step 1 (S15 §4.2): UA_m as the allocation group, UF_m as the free
+    // group, debug entries txg F, pass 1.
+    for (auto& t : m_tops)
+        for (size_t k = 0; k < t.ms.size(); ++k) {
+            Metaslab& ms = t.ms[k];
+            if (ms.flushAlloc.empty() && ms.flushFree.empty()) continue;
+            if (auto r = appendGroups(t, k, ms.flushAlloc, ms.flushFree, txg, 1, mos); !r) return r.error();
+            ms.flushAlloc.clear();
+            ms.flushFree.clear();
+            ++out.flushedMetaslabs;
+        }
+
+    // Step 2: every U_m becomes 0, the records rewritten as 0 (the object and
+    // its vdev ZAP entry are kept).
+    for (auto& t : m_tops) {
+        bool any = false;
+        for (auto& ms : t.ms) {
+            any |= ms.unflushedTxg != 0;
+            ms.unflushedTxg = 0;
+        }
+        if (!any || t.unflushedObject == 0) continue;
+        auto info = mos.info(t.unflushedObject);
+        if (!info) return info.error();
+        const uint64_t bytes = std::min<uint64_t>(t.ms.size() * 8, info->allocated() ? info->logicalSize() : 0) / 8 * 8;
+        if (bytes) {
+            std::vector<uint8_t> zeros(bytes, 0);
+            if (auto r = mos.write(t.unflushedObject, 0, zeros); !r) return r.error();
+        }
+        ++out.clearedUnflushedObjects;
+    }
+
+    // Step 3: every log space map freed, its index entry removed (S14 §4.9
+    // for the spacemap_histogram refcount).
+    if (!m_logMaps.empty()) {
+        zap::ZapWriter index(mos, m_logIndex);
+        for (const auto& l : m_logMaps) {
+            if (auto r = index.remove(l.name); !r) return r.error();
+            if (auto r = mos.destroyObject(l.object); !r) return r.error();
+            if (l.bonusLength >= smap::kFullHeaderSize) {
+                --m_histogramDelta;
+                ++out.fullHeaderLogMapsFreed;
+            }
+            ++out.freedLogMaps;
+        }
+        m_logMaps.clear();
+    }
+
+    // Step 4 (optional): the index itself; the caller removes the directory
+    // entry and brings the log_spacemap refcount to 0.
+    if (deactivate && m_logIndex) {
+        if (auto r = mos.destroyObject(m_logIndex); !r) return r.error();
+        m_logIndex = 0;
+        out.removeLogSpacemapZapEntry = true;
+        out.setLogSpacemapRefcountZero = true;
+    }
+    m_logPending = false;
+    out.left = true;
+    return {};
+}
+
+Result<void> Manager::loadLogs(write::ObjectWriter& mos, const LogSpacemapSource& src, uint64_t lastTxg,
+                               std::vector<RecentFree>& recent, uint64_t& maxTxg) {
+    // S15 §2.3: unflushed txgs, one object per top-level vdev.
+    bool anyUnflushed = false;
+    for (auto& t : m_tops) {
+        const uint64_t vz = t.id < src.vdevZapTop.size() ? src.vdevZapTop[t.id] : 0;
+        if (vz == 0) continue;
+        auto obj = zapOptionalUint64(mos, vz, kUnflushedEntry);
+        if (!obj) return obj.error();
+        if (*obj == 0) continue;   // U_m = 0 for every metaslab of the vdev
+        auto info = mos.info(*obj);
+        if (!info) return info.error();
+        if (info->type != kTypeUint64Metadata)
+            return makeError(UZFS_ECORRUPT, "unflushed-txg object has the wrong type");
+        t.unflushedObject = *obj;
+        // Records beyond the end of the object read as 0.
+        const uint64_t have = std::min<uint64_t>(t.ms.size() * 8, info->logicalSize()) / 8 * 8;
+        std::vector<uint8_t> raw(t.ms.size() * 8, 0);
+        if (have)
+            if (auto r = mos.read(*obj, 0, std::span<uint8_t>(raw.data(), size_t(have))); !r) return r.error();
+        for (size_t k = 0; k < t.ms.size(); ++k) {
+            const uint64_t u = codec::load64(raw.data() + 8 * k, info->order);
+            if (lastTxg && u > lastTxg)   // S15 §5: U_m ≤ the latest synced txg
+                return makeError(UZFS_ECORRUPT, "unflushed txg of metaslab " + std::to_string(k) + " of vdev " +
+                                                    std::to_string(t.id) + " is after the pool's txg");
+            t.ms[k].unflushedTxg = u;
+            anyUnflushed |= u != 0;
+        }
+    }
+
+    // S15 §2.1: the index, sorted by txg.
+    auto index = zapOptionalUint64(mos, src.objectDirectory, kLogIndexEntry);
+    if (!index) return index.error();
+    m_logIndex = *index;
+    std::set<uint64_t> logTxgs;
+    if (m_logIndex) {
+        auto info = mos.info(m_logIndex);
+        if (!info) return info.error();
+        if (info->type != kTypeZapMetadata) return makeError(UZFS_ECORRUPT, "log space map index has the wrong type");
+        auto z = zapOn(mos, m_logIndex);
+        if (!z) return z.error();
+        std::string bad;
+        auto r = z->forEach([&](const zap::ZapEntry& e) {
+            LoadedLog l;
+            if (!parseHex(e.name, l.txg) || e.intSize != 8 || e.values.size() != 1 || e.values[0] == 0) {
+                bad = "log space map index entry '" + e.name + "' is malformed";
+                return false;
+            }
+            if (!logTxgs.insert(l.txg).second) {
+                bad = "two log space maps for txg " + std::to_string(l.txg);
+                return false;
+            }
+            l.object = e.values[0];
+            l.name = e.name;
+            m_logMaps.push_back(std::move(l));
+            return true;
+        });
+        if (!r) return r.error();
+        if (!bad.empty()) return makeError(UZFS_ECORRUPT, bad);
+        std::sort(m_logMaps.begin(), m_logMaps.end(), [](const LoadedLog& a, const LoadedLog& b) { return a.txg < b.txg; });
+    }
+    // S15 §5: for every U_m ≠ 0 the index has the log of txg U_m.
+    for (const auto& t : m_tops)
+        for (size_t k = 0; k < t.ms.size(); ++k)
+            if (t.ms[k].unflushedTxg && !logTxgs.count(t.ms[k].unflushedTxg))
+                return makeError(UZFS_ECORRUPT, "metaslab " + std::to_string(k) + " of vdev " + std::to_string(t.id) +
+                                                    " has unflushed txg " + std::to_string(t.ms[k].unflushedTxg) +
+                                                    " but the log index has no log space map for it");
+
+    // S15 §4.3: replay in ascending txg and word order.  S_m of every
+    // metaslab an applicable entry touches is kept to derive UA_m and UF_m.
+    std::map<std::pair<size_t, size_t>, RangeSet> own;
+    std::set<uint64_t> seenObjects;
+    for (auto& l : m_logMaps) {
+        if (!seenObjects.insert(l.object).second)
+            return makeError(UZFS_ECORRUPT, "log space map object named twice in the index");
+        auto info = mos.info(l.object);
+        if (!info) return info.error();
+        if (info->type != kTypeSpaceMap) return makeError(UZFS_ECORRUPT, "log space map object has the wrong type");
+        auto bonus = mos.bonus(l.object);
+        if (!bonus) return bonus.error();
+        if (bonus->size() < smap::kShortHeaderSize) return makeError(UZFS_ECORRUPT, "log space map header too short");
+        l.bonusLength = uint16_t(bonus->size());
+        const uint64_t length = codec::load64(bonus->data() + 8, info->order);
+        const int64_t alloc = int64_t(codec::load64(bonus->data() + 16, info->order));
+        if (length % 8) return makeError(UZFS_ECORRUPT, "log space map length not a multiple of 8");
+        std::vector<uint8_t> data(length);
+        if (length)
+            if (auto r = mos.read(l.object, 0, data); !r) return r.error();
+        auto entries = smap::decode(data, info->order, info->dataBlockSize);
+        if (!entries) return entries.error();
+        maxTxg = std::max(maxTxg, l.txg);
+        int64_t net = 0;
+        for (const auto& e : *entries) {
+            // S15 §2.2: two-word entries only, shift 9, base 0.
+            if (!e.twoWord) return makeError(UZFS_ECORRUPT, "log space map holds a one-word entry");
+            if (e.offset > (UINT64_MAX >> kLogShift) || e.run > (UINT64_MAX >> kLogShift) ||
+                (e.offset << kLogShift) > UINT64_MAX - (e.run << kLogShift))
+                return makeError(UZFS_ECORRUPT, "log space map entry out of range");
+            const uint64_t s = e.offset << kLogShift, len = e.run << kLogShift;
+            net += (e.isFree ? -1 : 1) * int64_t(len);
+            const auto& kids = m_root->children();
+            if (e.vdev >= kids.size())   // S15 Q3: treated as corruption
+                return makeError(UZFS_ECORRUPT, "log space map entry names top-level vdev " + std::to_string(e.vdev) +
+                                                    ", which does not exist");
+            if (kids[e.vdev]->kind() == vdev::VdevKind::Hole) continue;   // S15 §4.3: ignored
+            auto it = m_index.find(e.vdev);
+            if (it == m_index.end())
+                return makeError(UZFS_ENOTSUP, "log space map entry for top-level vdev " + std::to_string(e.vdev) +
+                                                   " (" + kids[e.vdev]->typeName() + "), which has no metaslabs here");
+            TopLevel& t = m_tops[it->second];
+            const uint64_t k = s >> t.shift;
+            // S14 §4.2: the range lies inside one metaslab of the vdev.
+            if (k >= t.ms.size() || len > t.ms[k].size || s - t.ms[k].start > t.ms[k].size - len)
+                return makeError(UZFS_ECORRUPT, "log space map entry outside a metaslab of vdev " + std::to_string(e.vdev));
+            Metaslab& ms = t.ms[k];
+            if (l.txg < ms.unflushedTxg) continue;   // already in the metaslab's own map
+            const auto key = std::make_pair(it->second, size_t(k));
+            if (!own.count(key)) own.emplace(key, ms.allocated);
+            if (e.isFree) {
+                ms.allocated.remove(s, s + len);
+                recent.push_back({it->second, s, s + len, l.txg});
+            } else {
+                ms.allocated.add(s, s + len);
+            }
+        }
+        if (net != alloc) return makeError(UZFS_ECORRUPT, "log space map alloc field does not match its entries");
+    }
+    for (auto& [key, S] : own) {
+        Metaslab& ms = m_tops[key.first].ms[key.second];
+        ms.flushAlloc = ms.allocated.minus(S);   // UA_m
+        ms.flushFree = S.minus(ms.allocated);    // UF_m
+        ms.free.clear();
+        ms.free.add(ms.start, ms.start + ms.size);
+        for (const auto& [a, b] : ms.allocated.ranges()) ms.free.remove(a, b);
+    }
+    m_logPending = anyUnflushed || !m_logMaps.empty();
+    return {};
+}
+
+Result<void> Manager::loadMaps(write::ObjectWriter& mos, const std::vector<uint64_t>& arrays, uint64_t lastTxg,
+                               const LogSpacemapSource* logs) {
     std::vector<RecentFree> recent;
     uint64_t maxTxg = 0;
     std::set<uint64_t> seenObjects;
@@ -632,7 +1019,9 @@ Result<void> Manager::loadMaps(write::ObjectWriter& mos, const std::vector<uint6
             if (info->type != kTypeSpaceMap) return makeError(UZFS_ECORRUPT, "space map object has the wrong type");
             auto bonus = mos.bonus(obj);
             if (!bonus) return bonus.error();
+            // S14 §2.2: a short (24) or a full (320, with histogram) header.
             if (bonus->size() < smap::kShortHeaderSize) return makeError(UZFS_ECORRUPT, "space map header too short");
+            ms.smBonusLength = uint16_t(bonus->size());
             const uint64_t length = codec::load64(bonus->data() + 8, info->order);
             const int64_t alloc = int64_t(codec::load64(bonus->data() + 16, info->order));
             if (length % 8) return makeError(UZFS_ECORRUPT, "space map length not a multiple of 8");
@@ -678,6 +1067,9 @@ Result<void> Manager::loadMaps(write::ObjectWriter& mos, const std::vector<uint6
         }
     }
 
+    if (logs)
+        if (auto r = loadLogs(mos, *logs, lastTxg, recent, maxTxg); !r) return r.error();
+
     // S16 §5.5.2, Q4: frees of the previous writer's last two txgs stay deferred.
     const uint64_t last = lastTxg ? lastTxg : maxTxg;
     for (const auto& f : recent) {
@@ -714,7 +1106,17 @@ Result<std::unique_ptr<SpaceManager>> SpaceManager::load(vdev::Vdev& root, write
                                                          uint64_t lastSyncedTxg) {
     auto m = Manager::fromRoot(root, &metaslabShift);
     if (!m) return m.error();
-    if (auto r = (*m)->loadMaps(mos, metaslabArrays, lastSyncedTxg); !r) return r.error();
+    if (auto r = (*m)->loadMaps(mos, metaslabArrays, lastSyncedTxg, nullptr); !r) return r.error();
+    return std::unique_ptr<SpaceManager>(std::move(m.value()));
+}
+
+Result<std::unique_ptr<SpaceManager>> SpaceManager::load(vdev::Vdev& root, write::ObjectWriter& mos,
+                                                         const std::vector<uint64_t>& metaslabArrays,
+                                                         const std::vector<uint64_t>& metaslabShift,
+                                                         uint64_t lastSyncedTxg, const LogSpacemapSource& logs) {
+    auto m = Manager::fromRoot(root, &metaslabShift);
+    if (!m) return m.error();
+    if (auto r = (*m)->loadMaps(mos, metaslabArrays, lastSyncedTxg, &logs); !r) return r.error();
     return std::unique_ptr<SpaceManager>(std::move(m.value()));
 }
 

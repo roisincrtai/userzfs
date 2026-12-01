@@ -33,7 +33,7 @@ SOCK="$WORK/run/u.sock"
 {
     echo "daemon: {control_socket: $SOCK, pid_file: $WORK/run/u.pid, state_dir: $WORK/state}"
     echo "pools:"
-    for p in "${POOLS[@]}"; do echo "  - {name: $p, devices: [$IMG/$p]}"; done
+    for p in "${POOLS[@]}"; do echo "  - {name: $p, devices: [$IMG/$p], readonly: true}"; done
     echo "nbd:"
     echo "  enabled: true"
     echo "  listen: {address: 127.0.0.1, port: $PORT}"

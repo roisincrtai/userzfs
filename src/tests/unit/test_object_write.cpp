@@ -205,6 +205,12 @@ void walkDnode(Pool& p, const dmu::DnodeInfo& d, Walk& w) {
 
 void walkBp(Pool& p, const BlockPointer& bp, Walk& w, uint64_t object, ByteOrder) {
     if (bp.isHole()) return;
+    if (bp.embedded) {   // S16 §5.9.1: no DVA, U = C = 0, X = lsize for data
+        const bool meta = bp.level > 0 || format::objectTypeInfo(bp.type).metadata;
+        if (!meta) w.uncompressed += bp.lsize;
+        if (auto blk = p.reader.read(bp); !blk) w.errors.push_back("embedded read: " + blk.error().message);
+        return;
+    }
     for (int d = 0; d < 3; ++d) {
         if (bp.dva[size_t(d)].asize == 0) continue;
         const Key k{bp.dva[size_t(d)].vdev, bp.dva[size_t(d)].offset};
@@ -225,7 +231,8 @@ void walkBp(Pool& p, const BlockPointer& bp, Walk& w, uint64_t object, ByteOrder
         for (size_t off = 0; off < blk->size(); off += 128) {
             auto c = format::decodeBlockPointer(std::span<const uint8_t, 128>(blk->data() + off, 128), blk->order);
             if (!c) { w.errors.push_back(c.error().message); continue; }
-            if (!c->isHole() && c->logicalBirth > bp.logicalBirth) w.errors.push_back("child born after its parent");
+            // S07 §5, holes with birth included.
+            if (c->logicalBirth > bp.logicalBirth) w.errors.push_back("child born after its parent");
             walkBp(p, *c, w, object, blk->order);
         }
     } else if (bp.type == format::objtype::kObjset) {
@@ -233,6 +240,15 @@ void walkBp(Pool& p, const BlockPointer& bp, Walk& w, uint64_t object, ByteOrder
         if (!meta) { w.errors.push_back(meta.error().message); return; }
         walkDnode(p, *meta, w);
         if (meta->usedBytes() != w.usedByObject[0]) w.errors.push_back("meta-dnode used differs from its blocks");
+        // User/group/project-used dnodes of V2/V3 roots (S09 §2.1).
+        for (size_t off = 1024; off + 512 <= blk->size() && off < 2560; off += 512) {
+            auto a = dmu::decodeDnode(std::span<const uint8_t>(blk->data() + off, 512), blk->order, 0);
+            if (!a) { w.errors.push_back(a.error().message); continue; }
+            if (!a->allocated()) continue;
+            a->object = ~uint64_t(0) - (off - 1024) / 512;
+            walkDnode(p, *a, w);
+            if (a->usedBytes() != w.usedByObject[a->object]) w.errors.push_back("accounting dnode used differs");
+        }
     } else if (bp.type == format::objtype::kDnode) {
         auto map = dmu::dnodeSlotMap(std::span<const uint8_t>(blk->data(), blk->size()));
         if (!map) { w.errors.push_back(map.error().message); return; }
@@ -955,4 +971,534 @@ TEST(write_objset_grow_levels_over_synced_tree) {
     CHECK(OK(d.read(0, a.size())) == a);
     CHECK(OK(d.read(100 * 4096, 4096)) == b);
     CHECK(OK(d.read(5000 * 4096, 8192)) == [&] { auto v = b; v.insert(v.end(), b.begin(), b.end()); return v; }());
+}
+
+// =============================================================================
+// Pools written by stock software: hole_birth, embedded_data, V3 roots
+// (S03 §10.3, §10.4.1, §10.4.2, §10.4.13)
+// =============================================================================
+
+namespace {
+
+constexpr uint8_t kZvolType = 23;
+
+// Block pointer `entry` of the level-`level` block `id` of an object, as stored.
+BlockPointer entryOf(dmu::ObjectSet& os, uint64_t object, int level, uint64_t id, size_t entry) {
+    auto d = os.dnode(object);
+    if (!d) {
+        uzt::fail(__FILE__, __LINE__, d.error().message);
+        return {};
+    }
+    auto blk = d->block(level, id);
+    if (!blk) {
+        uzt::fail(__FILE__, __LINE__, blk.error().message);
+        return {};
+    }
+    auto bp = format::decodeBlockPointer(std::span<const uint8_t, 128>(blk->data() + entry * 128, 128), blk->order);
+    if (!bp) uzt::fail(__FILE__, __LINE__, bp.error().message);
+    return *bp;
+}
+
+std::array<uint8_t, 128> rawEntry(dmu::ObjectSet& os, uint64_t object, int level, uint64_t id, size_t entry) {
+    std::array<uint8_t, 128> r{};
+    auto d = os.dnode(object);
+    if (!d) return r;
+    auto blk = d->block(level, id);
+    if (!blk) return r;
+    std::memcpy(r.data(), blk->data() + entry * 128, 128);
+    return r;
+}
+
+// A hole with birth: lsize, type, level and birth set, nothing else (S07 §4.6).
+void checkBirthHole(const BlockPointer& bp, uint64_t birth, uint8_t level, uint64_t lsize, uint8_t type, int line) {
+    if (!bp.isHole()) return uzt::fail(__FILE__, line, "not a hole: " + bp.describe());
+    if (bp.logicalBirth != birth)
+        return uzt::fail(__FILE__, line, "hole birth " + std::to_string(bp.logicalBirth) + ", expected " + std::to_string(birth));
+    if (birth == 0) {
+        for (uint64_t word : bp.words)
+            if (word) return uzt::fail(__FILE__, line, "birth-0 hole is not all zero");
+        return;
+    }
+    if (bp.level != level || bp.lsize != lsize || bp.type != type)
+        return uzt::fail(__FILE__, line, "hole fields: " + bp.describe());
+    for (int i = 0; i < 16; ++i)
+        if (i != 6 && i != 10 && bp.words[size_t(i)] != 0) return uzt::fail(__FILE__, line, "hole word " + std::to_string(i) + " not 0");
+    if (bp.words[6] >> 63) uzt::fail(__FILE__, line, "hole with birth has B = 1");
+}
+
+write::WritableObjectSet::Policy holeBirthPolicy() {
+    write::WritableObjectSet::Policy pol;
+    pol.metadataCompression = 3;   // lzjb
+    pol.holeBirth = true;
+    return pol;
+}
+
+// An embedded block pointer (S07 §2.6, §4.7) for `contents`, compressed with lz4.
+BlockPointer makeEmbedded(std::span<const uint8_t> contents, uint8_t type, uint64_t birth, int line) {
+    std::vector<uint8_t> payload(format::kEmbeddedPayloadMax);
+    auto n = codec::compress(15, contents, payload);
+    if (!n || *n == 0 || *n > format::kEmbeddedPayloadMax) {
+        uzt::fail(__FILE__, line, "contents do not compress to an embedded payload");
+        return {};
+    }
+    BlockPointer bp;
+    bp.embedded = true;
+    bp.embeddedType = format::kEmbeddedData;
+    bp.lsize = contents.size();
+    bp.psize = *n;
+    bp.compression = 15;
+    bp.type = type;
+    bp.level = 0;
+    bp.contentOrder = HOST;
+    bp.logicalBirth = birth;
+    static constexpr int kWords[14] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 14, 15};
+    for (size_t i = 0; i < *n; ++i) bp.words[size_t(kWords[i / 8])] |= uint64_t(payload[i]) << (8 * (i % 8));
+    return ok(format::finishBlockPointer(bp, HOST), line);
+}
+
+std::vector<uint8_t> smallContents(size_t n, uint8_t tag) {
+    std::vector<uint8_t> v(n, 0);
+    const char* text = "embedded block contents ";
+    for (size_t i = 0; text[i]; ++i) v[i] = uint8_t(text[i]);
+    v[30] = tag;
+    return v;
+}
+
+dmu::DnodeInfo plainDnode(uint64_t object, uint8_t type, uint32_t dataBlockSize, uint8_t shift, uint8_t levels) {
+    dmu::DnodeInfo d;
+    d.object = object;
+    d.type = type;
+    d.indirectShift = shift;
+    d.levels = levels;
+    d.nblkptr = 3;
+    d.dataBlockSize = dataBlockSize;
+    d.flags = dmu::DnodeInfo::kFlagUsedBytes;
+    d.blkptr.assign(3, format::holeBlockPointer());
+    d.order = HOST;
+    return d;
+}
+
+// An object set as stock software would leave it: one dnode block holding
+// `objects` (numbers < 32), a V3 root (S09 §2.1) with user/group/project-used
+// dnodes that each own a block, and the given flags.
+struct ForeignSet {
+    BlockPointer root;
+    std::vector<uint8_t> rootBytes;
+};
+ForeignSet buildForeignSet(Pool& p, uint64_t txg, const std::vector<dmu::DnodeInfo>& objects, uint64_t type,
+                           uint64_t flags, int line) {
+    write::BlockWriter::Params bp;
+    bp.order = HOST;
+    std::vector<uint8_t> dnodes(16384, 0);
+    for (const auto& d : objects)
+        ok(dmu::encodeDnode(d, std::span<uint8_t>(dnodes.data() + d.object * 512, 512 * d.slots()), HOST), line);
+    bp.type = format::objtype::kDnode;
+    const BlockPointer dnodeBlock = ok(p.writer.write(dnodes, bp, txg), line);
+
+    dmu::DnodeInfo meta = plainDnode(0, format::objtype::kDnode, 16384, 17, 1);
+    meta.blkptr[0] = dnodeBlock;
+    meta.used = dnodeBlock.totalAsize();
+    std::vector<uint8_t> root(4096, 0);
+    ok(dmu::encodeDnode(meta, std::span<uint8_t>(root.data(), 512), HOST), line);
+    codec::store64(root.data() + 704, type, HOST);
+    codec::store64(root.data() + 712, flags, HOST);
+    for (int i = 0; i < 3; ++i) {   // objects −1, −2, −3: type 39 (S09 §3.4), one block each
+        bp.type = 39;
+        const BlockPointer acct = ok(p.writer.write(pattern(512, 900 + uint32_t(i)), bp, txg), line);
+        dmu::DnodeInfo a = plainDnode(0, 39, 512, 17, 1);
+        a.blkptr[0] = acct;
+        a.used = acct.totalAsize();
+        ok(dmu::encodeDnode(a, std::span<uint8_t>(root.data() + 1024 + 512 * i, 512), HOST), line);
+    }
+    for (size_t i = 720; i < 784; ++i) root[i] = uint8_t(i);   // something in the MAC fields
+    std::memset(root.data() + 512, 0x5A, 192);                // and in the intent-log header
+    bp.type = format::objtype::kObjset;
+    return {ok(p.writer.write(root, bp, txg), line), root};
+}
+
+} // namespace
+
+TEST(write_objset_hole_birth_frees_zeros_truncation) {
+    Pool p(1, 9);
+    auto os = OK(write::WritableObjectSet::create(dmu::kObjsetTypeZvol, p.reader));
+    os->setPolicy(holeBirthPolicy());
+    // 8 KiB data blocks, 4 KiB indirect blocks (32 pointers): 100 blocks need
+    // three levels (S10 §4.3: 3 × 32 = 96 < 100).
+    OK(os->createObjectAt(1, kZvolType, 8192, 0, 0, 12));
+    OK(os->createObjectAt(2, kZvolType, 8192, 0, 0, 12));
+    std::vector<uint8_t> image(100 * 8192);
+    for (uint64_t b = 0; b < 100; ++b) std::memcpy(image.data() + b * 8192, pattern(8192, uint32_t(b)).data(), 8192);
+    OK(os->write(1, 0, image));
+    OK(os->write(2, 0, pattern(8192, 1)));
+    OK(os->write(2, 20 * 8192, pattern(8192, 2)));
+    BlockPointer root = OK(os->sync(10, p.writer));
+    const Walk w1 = checkPool(p, root, __LINE__);
+    (void)os->takeAccounting();
+
+    // txg 11.
+    OK(os->write(1, 5 * 8192, std::vector<uint8_t>(8192, 0)));   // zeros over data: stored as nothing
+    std::fill(image.begin() + 5 * 8192, image.begin() + 6 * 8192, 0);
+    OK(os->freeRange(1, 7 * 8192, 8192));                         // one block
+    std::fill(image.begin() + 7 * 8192, image.begin() + 8 * 8192, 0);
+    OK(os->freeRange(1, 9 * 8192 + 100, 200));                    // inside a block: no hole
+    std::fill(image.begin() + 9 * 8192 + 100, image.begin() + 9 * 8192 + 300, 0);
+    OK(os->freeRange(1, 32 * 8192, 32 * 8192));                   // the whole level-1 block 1
+    std::fill(image.begin() + 32 * 8192, image.begin() + 64 * 8192, 0);
+    OK(os->freeRange(1, 90 * 8192, ~uint64_t(0)));                // truncation
+    std::fill(image.begin() + 90 * 8192, image.end(), 0);
+    // Object 2: never-written blocks stay birth-0 holes, written ones get births.
+    OK(os->write(2, 5 * 8192, std::vector<uint8_t>(8192, 0)));
+    OK(os->freeRange(2, 10 * 8192, 8192));
+    OK(os->write(2, 0, std::vector<uint8_t>(8192, 0)));
+    root = OK(os->sync(11, p.writer));
+    const Walk w2 = checkPool(p, root, __LINE__);
+    checkFreeTiming(p, __LINE__);
+    auto acct = os->takeAccounting();
+    CHECK_EQ(acct.used, int64_t(w2.charged) - int64_t(w1.charged));
+    CHECK_EQ(acct.uncompressed, int64_t(w2.uncompressed) - int64_t(w1.uncompressed));
+
+    auto ro = OK(dmu::ObjectSet::open(p.reader, root));
+    CHECK(readAll(*ro, 1, 0, image.size()) == image);
+    CHECK_EQ(int(OK(ro->dnode(1)).info().levels), 3);
+    checkBirthHole(entryOf(*ro, 1, 1, 0, 5), 11, 0, 8192, kZvolType, __LINE__);   // zeros
+    checkBirthHole(entryOf(*ro, 1, 1, 0, 7), 11, 0, 8192, kZvolType, __LINE__);   // freed
+    CHECK(!entryOf(*ro, 1, 1, 0, 9).isHole());
+    checkBirthHole(entryOf(*ro, 1, 2, 0, 1), 11, 1, 4096, kZvolType, __LINE__);   // level-1 span
+    for (size_t e = 26; e < 32; ++e) checkBirthHole(entryOf(*ro, 1, 1, 2, e), 11, 0, 8192, kZvolType, __LINE__);
+    checkBirthHole(entryOf(*ro, 1, 2, 0, 3), 11, 1, 4096, kZvolType, __LINE__);   // truncated span
+    checkBirthHole(entryOf(*ro, 1, 2, 0, 4), 0, 1, 4096, kZvolType, __LINE__);    // never written
+    CHECK(entryOf(*ro, 1, 1, 0, 6).logicalBirth == 10);                          // untouched
+    checkBirthHole(entryOf(*ro, 2, 1, 0, 0), 11, 0, 8192, kZvolType, __LINE__);
+    checkBirthHole(entryOf(*ro, 2, 1, 0, 5), 0, 0, 8192, kZvolType, __LINE__);
+    checkBirthHole(entryOf(*ro, 2, 1, 0, 10), 0, 0, 8192, kZvolType, __LINE__);
+    CHECK_EQ(entryOf(*ro, 2, 1, 0, 20).logicalBirth, uint64_t(10));
+
+    // txg 12: data under the hole of level-1 block 1 (birth 11): every other
+    // child of the rebuilt indirect block inherits birth 11 (rule 3).
+    auto os2 = OK(write::WritableObjectSet::open(root, p.reader));
+    os2->setPolicy(holeBirthPolicy());
+    OK(os2->write(1, 40 * 8192, pattern(8192, 40)));
+    std::memcpy(image.data() + 40 * 8192, pattern(8192, 40).data(), 8192);
+    // Freeing a hole with birth again keeps it unchanged.
+    OK(os2->freeRange(1, 5 * 8192, 8192));
+    root = OK(os2->sync(12, p.writer));
+    checkPool(p, root, __LINE__);
+    auto ro2 = OK(dmu::ObjectSet::open(p.reader, root));
+    CHECK(readAll(*ro2, 1, 0, image.size()) == image);
+    for (size_t e : {0, 7, 9, 31}) checkBirthHole(entryOf(*ro2, 1, 1, 1, e), 11, 0, 8192, kZvolType, __LINE__);
+    CHECK_EQ(entryOf(*ro2, 1, 1, 1, 8).logicalBirth, uint64_t(12));
+    checkBirthHole(entryOf(*ro2, 1, 1, 0, 5), 11, 0, 8192, kZvolType, __LINE__);
+
+    // Without the feature: plain holes.
+    Pool q(1, 9);
+    auto plain = OK(write::WritableObjectSet::create(dmu::kObjsetTypeZvol, q.reader));
+    OK(plain->createObjectAt(1, kZvolType, 8192, 0, 0, 12));
+    OK(plain->write(1, 0, pattern(8192 * 4, 3)));
+    OK(plain->sync(10, q.writer));
+    OK(plain->freeRange(1, 8192, 8192));
+    OK(plain->write(1, 2 * 8192, std::vector<uint8_t>(8192, 0)));
+    BlockPointer pr = OK(plain->sync(11, q.writer));
+    checkPool(q, pr, __LINE__);
+    auto pro = OK(dmu::ObjectSet::open(q.reader, pr));
+    checkBirthHole(entryOf(*pro, 1, 1, 0, 1), 0, 0, 8192, kZvolType, __LINE__);
+    checkBirthHole(entryOf(*pro, 1, 1, 0, 2), 0, 0, 8192, kZvolType, __LINE__);
+}
+
+TEST(write_objset_hole_birth_inherited_and_levels) {
+    Pool p(1, 9);
+    auto os = OK(write::WritableObjectSet::create(dmu::kObjsetTypeZvol, p.reader));
+    os->setPolicy(holeBirthPolicy());
+    OK(os->createObjectAt(1, kZvolType, 8192, 0, 0, 12));   // inherited births two levels down
+    OK(os->createObjectAt(2, kZvolType, 8192, 0, 0, 12));   // rule 3 undone exactly
+    OK(os->createObjectAt(3, kZvolType, 8192, 0, 0, 12));   // levels grown over hole-birth tops
+    OK(os->write(1, 0, pattern(8192 * 100, 1)));
+    OK(os->write(2, 0, pattern(8192 * 100, 2)));
+    OK(os->write(3, 0, pattern(8192 * 3, 3)));
+    BlockPointer root = OK(os->sync(10, p.writer));
+    checkPool(p, root, __LINE__);
+
+    // txg 11: everything freed.  Whole spans become single holes with birth
+    // (rule 2, second form), at the top of the tree too.
+    for (uint64_t n : {1, 2, 3}) OK(os->freeRange(n, 0, ~uint64_t(0)));
+    const size_t liveBefore = p.space.live.size();
+    root = OK(os->sync(11, p.writer));
+    checkPool(p, root, __LINE__);
+    CHECK(p.space.live.size() < liveBefore);
+    {
+        auto ro = OK(dmu::ObjectSet::open(p.reader, root));
+        auto d1 = OK(ro->dnode(1)).info();
+        CHECK_EQ(int(d1.levels), 3);
+        checkBirthHole(d1.blkptr[0], 11, 2, 4096, kZvolType, __LINE__);
+        checkBirthHole(d1.blkptr[1], 0, 2, 4096, kZvolType, __LINE__);
+        auto d3 = OK(ro->dnode(3)).info();
+        CHECK_EQ(int(d3.levels), 1);
+        for (int i = 0; i < 3; ++i) checkBirthHole(d3.blkptr[size_t(i)], 11, 0, 8192, kZvolType, __LINE__);
+        CHECK(readAll(*ro, 1, 0, 8192 * 100) == std::vector<uint8_t>(8192 * 100, 0));
+    }
+
+    // txg 12.
+    OK(os->write(1, 40 * 8192, pattern(8192, 40)));            // under a level-2 hole of birth 11
+    OK(os->write(2, 40 * 8192, std::vector<uint8_t>(8192, 0)));   // zeros and a free under a hole:
+    OK(os->freeRange(2, 50 * 8192, 8192));                     // nothing changes
+    OK(os->write(3, 100 * 8192, pattern(8192, 100)));          // one level → three
+    root = OK(os->sync(12, p.writer));
+    checkPool(p, root, __LINE__);
+    auto ro = OK(dmu::ObjectSet::open(p.reader, root));
+    // Object 1: level 2 built from the hole: level-1 children of birth 11;
+    // level-1 block 1 built from such a child: level-0 children of birth 11.
+    auto d1 = OK(ro->dnode(1)).info();
+    CHECK_EQ(d1.blkptr[0].logicalBirth, uint64_t(12));
+    for (size_t e : {0, 2, 31}) checkBirthHole(entryOf(*ro, 1, 2, 0, e), 11, 1, 4096, kZvolType, __LINE__);
+    CHECK_EQ(entryOf(*ro, 1, 2, 0, 1).logicalBirth, uint64_t(12));
+    for (size_t e : {0, 7, 9, 31}) checkBirthHole(entryOf(*ro, 1, 1, 1, e), 11, 0, 8192, kZvolType, __LINE__);
+    CHECK_EQ(entryOf(*ro, 1, 1, 1, 8).logicalBirth, uint64_t(12));
+    CHECK(readAll(*ro, 1, 40 * 8192, 8192) == pattern(8192, 40));
+    CHECK(readAll(*ro, 1, 0, 8192) == std::vector<uint8_t>(8192, 0));
+    // Object 2: still the one hole of birth 11.
+    checkBirthHole(OK(ro->dnode(2)).info().blkptr[0], 11, 2, 4096, kZvolType, __LINE__);
+    // Object 3: the old tops (holes of birth 11) are entries 0–2 of the new
+    // level-1 block 0; the rest of the grown range was never written.
+    auto d3 = OK(ro->dnode(3)).info();
+    CHECK_EQ(int(d3.levels), 3);
+    for (size_t e = 0; e < 3; ++e) checkBirthHole(entryOf(*ro, 3, 1, 0, e), 11, 0, 8192, kZvolType, __LINE__);
+    for (size_t e : {3, 31}) checkBirthHole(entryOf(*ro, 3, 1, 0, e), 0, 0, 8192, kZvolType, __LINE__);
+    CHECK(readAll(*ro, 3, 100 * 8192, 8192) == pattern(8192, 100));
+
+    // Destroying an object leaves no birth holes behind in its dnode; the
+    // dnode block itself is not emptied, so it stays a block.
+    OK(os->destroyObject(1));
+    root = OK(os->sync(13, p.writer));
+    checkPool(p, root, __LINE__);
+    checkFreeTiming(p, __LINE__);
+}
+
+TEST(write_objset_hole_birth_dnode_block_and_passes) {
+    Pool p(1, 9);
+    auto os = OK(write::WritableObjectSet::create(dmu::kObjsetTypeMeta, p.reader));
+    os->setPolicy(holeBirthPolicy());
+    // Objects 1 and 40: two dnode blocks; destroying 40 empties block 1.
+    OK(os->createObjectAt(1, 2, 4096, 0, 0, 14));
+    OK(os->createObjectAt(40, 2, 4096, 0, 0, 14));
+    OK(os->write(1, 0, pattern(4096 * 4, 1)));
+    BlockPointer root = OK(os->sync(5, p.writer));
+    checkPool(p, root, __LINE__);
+    OK(os->destroyObject(40));
+    // A block born in pass 1 of txg 6, zeroed in pass 2: a hole of birth 6.
+    OK(os->write(1, 6 * 4096, pattern(4096, 6)));
+    root = OK(os->sync(6, p.writer));
+    OK(os->write(1, 6 * 4096, std::vector<uint8_t>(4096, 0)));
+    root = OK(os->sync(6, p.writer));
+    checkPool(p, root, __LINE__);
+    checkFreeTiming(p, __LINE__);
+    auto ro = OK(dmu::ObjectSet::open(p.reader, root));
+    const auto& meta = ro->metaDnode();
+    CHECK_EQ(int(meta.levels), 1);
+    checkBirthHole(meta.blkptr[1], 6, 0, 16384, format::objtype::kDnode, __LINE__);   // emptied dnode block
+    checkBirthHole(entryOf(*ro, 1, 1, 0, 6), 6, 0, 4096, 2, __LINE__);
+    CHECK(!ro->dnode(40).ok());
+    CHECK_EQ(root.fill, uint64_t(1));
+}
+
+TEST(write_objset_embedded_blocks_from_stock_pools) {
+    Pool p(1, 9);
+    const uint64_t t0 = 3;
+    // Object 1: three 512-byte blocks: embedded, normal, embedded.
+    const auto c0 = smallContents(512, 0), c2 = smallContents(512, 2), c1 = pattern(512, 77);
+    const BlockPointer e0 = makeEmbedded(c0, kZvolType, t0, __LINE__);
+    const BlockPointer e2 = makeEmbedded(c2, kZvolType, t0, __LINE__);
+    write::BlockWriter::Params dp;
+    dp.type = kZvolType;
+    dp.order = HOST;
+    const BlockPointer n1 = OK(p.writer.write(c1, dp, t0));
+    dmu::DnodeInfo o1 = plainDnode(1, kZvolType, 512, 12, 1);
+    o1.blkptr = {e0, n1, e2};
+    o1.maxBlockId = 2;
+    o1.used = n1.totalAsize();
+    // Object 2: two levels; level-1 block with embedded entries 0–4 and a
+    // normal entry 5.
+    std::vector<uint8_t> l1(4096, 0);
+    std::vector<std::vector<uint8_t>> c2s;
+    for (int i = 0; i < 5; ++i) {
+        c2s.push_back(smallContents(512, uint8_t(10 + i)));
+        auto raw = OK(format::encodeBlockPointer(makeEmbedded(c2s.back(), kZvolType, t0, __LINE__), HOST));
+        std::memcpy(l1.data() + 128 * size_t(i), raw.data(), 128);
+    }
+    const BlockPointer n5 = OK(p.writer.write(pattern(512, 5), dp, t0));
+    {
+        auto raw = OK(format::encodeBlockPointer(n5, HOST));
+        std::memcpy(l1.data() + 5 * 128, raw.data(), 128);
+    }
+    write::BlockWriter::Params ip = dp;
+    ip.level = 1;
+    const BlockPointer l1bp = OK(p.writer.write(l1, ip, t0));
+    CHECK_EQ(l1bp.fill, uint64_t(6));   // embedded entries count 1 (S07 §4.5)
+    dmu::DnodeInfo o2 = plainDnode(2, kZvolType, 512, 12, 2);
+    o2.blkptr[0] = l1bp;
+    o2.maxBlockId = 5;
+    o2.used = l1bp.totalAsize() + n5.totalAsize();
+    const ForeignSet fs = buildForeignSet(p, t0, {o1, o2}, dmu::kObjsetTypeZfs, 0, __LINE__);
+    const Walk w0 = checkPool(p, fs.root, __LINE__);
+
+    auto os = OK(write::WritableObjectSet::open(fs.root, p.reader));
+    os->setPolicy(holeBirthPolicy());
+    std::vector<BlockPointer> killed;
+    os->setKillHandler([&](const BlockPointer& bp, uint64_t txg) {
+        killed.push_back(bp);
+        p.writer.free(bp, txg);
+    });
+    // Reads see the embedded payloads.
+    std::vector<uint8_t> got(1536);
+    OK(os->read(1, 0, got));
+    std::vector<uint8_t> expect1 = c0;
+    expect1.insert(expect1.end(), c1.begin(), c1.end());
+    expect1.insert(expect1.end(), c2.begin(), c2.end());
+    CHECK(got == expect1);
+
+    // txg 5: partial overwrite of embedded block 0 (read, merged, written as
+    // a normal block); free of embedded block 2; data block 5 of object 2.
+    OK(os->write(1, 10, pattern(20, 9)));
+    std::memcpy(expect1.data() + 10, pattern(20, 9).data(), 20);
+    OK(os->freeRange(1, 1024, 512));
+    std::fill(expect1.begin() + 1024, expect1.end(), 0);
+    OK(os->write(2, 5 * 512, pattern(512, 55)));
+    const size_t freedBefore = p.space.freed.size();
+    BlockPointer root = OK(os->sync(5, p.writer));
+    const Walk w1 = checkPool(p, root, __LINE__);
+    auto acct = os->takeAccounting();
+    CHECK_EQ(acct.used, int64_t(w1.charged) - int64_t(w0.charged));
+    CHECK_EQ(acct.compressed, int64_t(w1.compressed) - int64_t(w0.compressed));
+    CHECK_EQ(acct.uncompressed, int64_t(w1.uncompressed) - int64_t(w0.uncompressed));
+    size_t embeddedKills = 0;
+    for (const auto& bp : killed) {
+        if (!bp.embedded) continue;
+        ++embeddedKills;
+        CHECK(bp.raw == e0.raw || bp.raw == e2.raw);
+    }
+    CHECK_EQ(embeddedKills, size_t(2));
+    // Only normal blocks were freed: the embedded ones have nothing to free.
+    for (size_t i = freedBefore; i < p.space.freed.size(); ++i) CHECK(p.space.freed[i].dva.asize != 0);
+
+    auto ro = OK(dmu::ObjectSet::open(p.reader, root));
+    CHECK(readAll(*ro, 1, 0, 1536) == expect1);
+    auto d1 = OK(ro->dnode(1)).info();
+    CHECK(!d1.blkptr[0].embedded && !d1.blkptr[0].isHole());
+    CHECK_EQ(d1.blkptr[0].logicalBirth, uint64_t(5));
+    CHECK(d1.blkptr[1].raw == n1.raw);
+    checkBirthHole(d1.blkptr[2], 5, 0, 512, kZvolType, __LINE__);
+    // Object 2: the rewritten level-1 block keeps entries 0–4 bit for bit.
+    for (size_t e = 0; e < 5; ++e) {
+        const auto now = rawEntry(*ro, 2, 1, 0, e);
+        CHECK(std::equal(now.begin(), now.end(), l1.begin() + std::ptrdiff_t(128 * e)));
+    }
+    for (int i = 0; i < 5; ++i) CHECK(readAll(*ro, 2, uint64_t(i) * 512, 512) == c2s[size_t(i)]);
+    CHECK(readAll(*ro, 2, 5 * 512, 512) == pattern(512, 55));
+    CHECK_EQ(OK(ro->dnode(2)).info().blkptr[0].fill, uint64_t(6));
+
+    // BlockWriter::free of an embedded pointer is a no-op.
+    const size_t freedNow = p.space.freed.size();
+    p.writer.free(e0, 6);
+    CHECK_EQ(p.space.freed.size(), freedNow);
+    CHECK(p.space.errors.empty());
+    CHECK_EQ(p.writer.chargedSize(e0), uint64_t(0));
+
+    // txg 6: zeros over one embedded block of object 2, destroy object 2:
+    // every remaining embedded entry reaches the kill handler.
+    killed.clear();
+    OK(os->write(2, 512, std::vector<uint8_t>(512, 0)));
+    root = OK(os->sync(6, p.writer));
+    checkPool(p, root, __LINE__);
+    CHECK_EQ(size_t(std::count_if(killed.begin(), killed.end(), [](const BlockPointer& b) { return b.embedded; })),
+             size_t(1));
+    auto ro6 = OK(dmu::ObjectSet::open(p.reader, root));
+    checkBirthHole(entryOf(*ro6, 2, 1, 0, 1), 6, 0, 512, kZvolType, __LINE__);
+    (void)os->takeAccounting();
+    const Walk w6 = checkPool(p, root, __LINE__);
+    killed.clear();
+    OK(os->destroyObject(2));
+    root = OK(os->sync(7, p.writer));
+    const Walk w7 = checkPool(p, root, __LINE__);
+    CHECK_EQ(size_t(std::count_if(killed.begin(), killed.end(), [](const BlockPointer& b) { return b.embedded; })),
+             size_t(4));
+    acct = os->takeAccounting();
+    CHECK_EQ(acct.used, int64_t(w7.charged) - int64_t(w6.charged));
+    CHECK_EQ(acct.uncompressed, int64_t(w7.uncompressed) - int64_t(w6.uncompressed));
+    checkFreeTiming(p, __LINE__);
+}
+
+TEST(write_objset_v3_root_accounting_and_large_dnodes) {
+    Pool p(1, 9);
+    write::BlockWriter::Params dp;
+    dp.order = HOST;
+    dp.type = 19;
+    // Object 4: a two-slot dnode (large_dnode, S10 §2.4) with a 600-byte
+    // bonus; object 6: an ordinary one in the same dnode block.
+    dmu::DnodeInfo big = plainDnode(4, 19, 512, 17, 1);
+    big.nblkptr = 1;
+    big.blkptr.assign(1, OK(p.writer.write(pattern(512, 4), dp, 3)));
+    big.used = big.blkptr[0].totalAsize();
+    big.extraSlots = 1;
+    big.bonusType = 44;
+    big.bonusLength = 600;
+    big.bonus = pattern(600, 44);
+    dmu::DnodeInfo small = plainDnode(6, 19, 512, 17, 1);
+    small.blkptr[0] = OK(p.writer.write(pattern(512, 6), dp, 3));
+    small.used = small.blkptr[0].totalAsize();
+    const ForeignSet fs = buildForeignSet(p, 3, {big, small}, dmu::kObjsetTypeZfs, 0, __LINE__);
+    checkPool(p, fs.root, __LINE__);
+    CHECK_EQ(fs.root.lsize, uint64_t(4096));
+
+    auto os = OK(write::WritableObjectSet::open(fs.root, p.reader));
+    os->setPolicy(holeBirthPolicy());
+    CHECK_EQ(os->rootFlags(), uint64_t(0));
+    CHECK(!os->setRootSize(2048).ok());   // never shrunk (S09 §4.2)
+    OK(os->setRootSize(4096));
+    CHECK(!os->dirty());
+    CHECK(!os->createObjectAt(5, 19, 512, 0, 0).ok());   // interior slot of object 4
+    OK(os->write(6, 0, pattern(512, 60)));
+    BlockPointer root = OK(os->sync(4, p.writer));
+    checkPool(p, root, __LINE__);
+    auto rootAfter = OK(p.reader.read(root));
+    CHECK_EQ(rootAfter.size(), size_t(4096));
+    // Everything after the meta-dnode is as it was: intent-log header, type,
+    // flags, MACs and the three accounting dnodes (S03 §10.4.13).
+    CHECK(std::equal(rootAfter.data() + 512, rootAfter.data() + 4096, fs.rootBytes.begin() + 512));
+    auto ro = OK(dmu::ObjectSet::open(p.reader, root));
+    auto b = OK(ro->dnode(4)).info();
+    CHECK_EQ(int(b.extraSlots), 1);
+    CHECK(b.bonus == pattern(600, 44));
+    CHECK(!ro->dnode(5).ok());
+    CHECK(readAll(*ro, 6, 0, 512) == pattern(512, 60));
+
+    // A write to the large dnode itself re-encodes it whole.
+    OK(os->write(4, 0, pattern(512, 41)));
+    root = OK(os->sync(5, p.writer));
+    checkPool(p, root, __LINE__);
+    auto ro2 = OK(dmu::ObjectSet::open(p.reader, root));
+    auto b2 = OK(ro2->dnode(4)).info();
+    CHECK_EQ(int(b2.extraSlots), 1);
+    CHECK_EQ(int(b2.bonusType), 44);
+    CHECK(b2.bonus == pattern(600, 44));
+    CHECK(readAll(*ro2, 4, 0, 512) == pattern(512, 41));
+    auto rootAfter2 = OK(p.reader.read(root));
+    CHECK(std::equal(rootAfter2.data() + 512, rootAfter2.data() + 4096, fs.rootBytes.begin() + 512));
+
+    // Flags "accounting complete": reads work, object changes are refused.
+    Pool q(1, 9);
+    dmu::DnodeInfo f = plainDnode(1, 19, 512, 17, 1);
+    dp.type = 19;
+    f.blkptr[0] = OK(q.writer.write(pattern(512, 1), dp, 3));
+    f.used = f.blkptr[0].totalAsize();
+    const ForeignSet full = buildForeignSet(q, 3, {f}, dmu::kObjsetTypeZfs, 7, __LINE__);
+    auto fos = OK(write::WritableObjectSet::open(full.root, q.reader));
+    CHECK_EQ(fos->rootFlags(), uint64_t(7));
+    std::vector<uint8_t> r(512);
+    OK(fos->read(1, 0, r));
+    CHECK(r == pattern(512, 1));
+    CHECK_EQ(fos->write(1, 0, pattern(10, 2)).error().code, UZFS_ENOTSUP);
+    CHECK(!fos->freeRange(1, 0, 512).ok());
+    CHECK(!fos->createObject(19, 512, 0, 0).ok());
+    CHECK(!fos->destroyObject(1).ok());
+    CHECK(!fos->setBonus(1, std::vector<uint8_t>(4)).ok());
+    CHECK(!fos->dirty());
+    CHECK(OK(fos->sync(4, q.writer)).raw == full.root.raw);
 }

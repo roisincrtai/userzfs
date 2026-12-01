@@ -19,6 +19,7 @@ add_executable(userzfs_unit_tests
     unit/test_zap.cpp
     unit/test_golden_import.cpp
     unit/test_space_write.cpp
+    unit/test_space_features.cpp
     unit/test_object_write.cpp
     unit/test_zap_write.cpp
     unit/test_pool_write.cpp

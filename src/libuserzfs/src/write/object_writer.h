@@ -35,6 +35,7 @@ public:
     // written as a hole (S07) unless it is metadata.
     Result<format::BlockPointer> write(std::span<const uint8_t> logical, const Params& p, uint64_t txg);
     // Frees the block of `bp` in txg `txg` (deferred unless born in `txg`).
+    // A hole or an embedded pointer has no DVA: nothing is freed.
     void free(const format::BlockPointer& bp, uint64_t txg);
 
     // --- additions ---
@@ -131,17 +132,37 @@ public:
         uint8_t metadataCompression = 2;   // off
         int dataCopies = 1;
         int metadataCopies = 1;
+        // Feature hole_birth is active on the pool (S03 §10.4.1, S07 §4.6):
+        // every hole that replaces a block pointer with non-zero logical birth
+        // (free, truncation, all-zero contents, a whole span punched) carries
+        // lsize, type, level and logical birth = the sync txg.  Off: plain
+        // all-zero holes (pools without the feature).  Children made from a
+        // hole indirect block with a birth inherit it (rule 3) either way,
+        // since such holes exist only where the feature is active.
+        bool holeBirth = false;
     };
     virtual void setPolicy(const Policy& policy) = 0;
     virtual const Policy& policy() const = 0;
 
     // Root size class (S09 §4.2): 1024, 2048 or 4096.  New sets start at 2048
-    // (version 5000 without project_quota); a root is never shrunk.
+    // (version 5000 without project_quota); a root is never shrunk.  Bytes of
+    // an opened root beyond the meta-dnode (intent-log header, type, flags,
+    // MACs, the user/group/project-used dnodes of V2/V3 roots) are kept as
+    // they were.
     virtual Result<void> setRootSize(uint64_t lsize) = 0;
+    // Object-set flags of the root (S09 §3.3).  When any of bits 0–2 is set
+    // (accounting complete) the objects cannot be modified: keeping the
+    // accounting objects complete (S03 §10.4.13, S37) is not implemented, so
+    // every object change returns UZFS_ENOTSUP.
+    virtual uint64_t rootFlags() const = 0;
 
     // What happens to a block killed by sync (replaced or freed).  Default:
     // BlockWriter::free.  The DSL installs its own handler for datasets with
-    // snapshots (S16 §5.9.3 case B: deadlist instead of free).
+    // snapshots (S16 §5.9.3 case B: deadlist instead of free).  It is called
+    // for every killed block that is not a hole, embedded block pointers
+    // included (no DVA: freeing one is a no-op; they go to deadlists, S03
+    // §10.4.2).  takeAccounting() counts an embedded pointer with U = C = 0
+    // and X = its lsize for data, 0 for metadata (S16 §5.9.1).
     using KillHandler = std::function<void(const format::BlockPointer& bp, uint64_t txg)>;
     virtual void setKillHandler(KillHandler handler) = 0;
 

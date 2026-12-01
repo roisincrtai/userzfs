@@ -138,6 +138,8 @@ a second time.
 | `write.sh` through userzfsd | stripe, mirror, raidz2 at ashift 12; NBD-written data | pass |
 | native pools whose volume has snapshots (`make-native-snap.sh`), head rewritten by libuserzfs | stripe, raidz1 | pass: snapshots unchanged, killed blocks in the deadlist, no leaks |
 | `mkpool --snap`: snapshots, rollback, a clone with its own snapshot, snapshot destroys (DSL identities checked by libuserzfs) | stripe, mirror, raidz1 | pass: every volume, clone and snapshot SHA-256 matches natively; native ZFS then destroys every clone and snapshot over libuserzfs's deadlists and zdb finds no leaks |
+| pools made by a stock `zpool create` with default features (`make-native-features.sh`: log space maps, histograms, hole_birth, embedded data, per-vdev ZAPs active), re-imported read-write by libuserzfs and written (`mkpool --reopen`), twice | stripe, raidz1 | pass (both rounds) |
+| the same pools with snapshots taken, written and destroyed by libuserzfs (`mkpool --reopen-snap`; shared empty bpobj references) | stripe, raidz1 | pass |
 | raw block devices in `uzfs-linux` (`linux-write-*.sh`) | raidz1 of four disks; ext4 written by open-iscsi, data by the kernel NBD client (16/16 client checks) | pass (disk leaves imported natively through loop devices) |
 
 ## Crash consistency (`userzfs_stress`)

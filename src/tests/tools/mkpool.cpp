@@ -76,7 +76,9 @@ void scribble(dsl::WritableVolume& v, Vol& vol, uint32_t seed, int writes) {
 
 } // namespace
 
-int reopen(const std::string& name, const std::string& dir) {
+int reopen(const std::string& name, const std::string& dir, bool snaps = false);
+
+int reopen(const std::string& name, const std::string& dir, bool snaps) {
     std::vector<std::string> files;
     for (int i = 0; i < 64; ++i) {
         std::string f = dir + "/d" + std::to_string(i) + ".img";
@@ -101,8 +103,25 @@ int reopen(const std::string& name, const std::string& dir) {
         if (!h) die("open " + i.name + ": " + h.error().message);
         Vol v{i.name, (*h)->size(), (*h)->blockSize(), std::vector<uint8_t>((*h)->size())};
         if (auto r = (*h)->read(0, v.image); !r) die("read: " + r.error().message);
-        scribble(**h, v, seed++, 30);
+        if (snaps) {
+            // Snapshot, write, snapshot, write, destroy the first, keep the second.
+            const std::string a = i.name + "@ua", b = i.name + "@ub";
+            if (auto r = (*p)->createSnapshot(a); !r) die("snapshot: " + r.error().message);
+            scribble(**h, v, seed++, 20);
+            if (auto r = (*p)->createSnapshot(b); !r) die("snapshot: " + r.error().message);
+            Vol kept{b, v.size, v.block, v.image};
+            scribble(**h, v, seed++, 20);
+            if (auto r = (*p)->destroySnapshot(a); !r) die("destroy snapshot: " + r.error().message);
+            vols.push_back(std::move(kept));
+        } else {
+            scribble(**h, v, seed++, 30);
+        }
         vols.push_back(std::move(v));
+    }
+    if (snaps) {
+        auto inv = (*p)->checkInvariants();
+        if (!inv) die("invariants: " + inv.error().message);
+        for (const auto& m : *inv) die("invariant: " + m);
     }
     if (auto r = (*p)->exportPool(); !r) die("export: " + r.error().message);
     for (const auto& v : vols) {
@@ -177,6 +196,7 @@ int snapScenario(const std::string& name, const std::string& layout, const std::
 
 int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--reopen") return reopen(argv[2], argv[3]);
+    if (argc == 4 && std::string(argv[1]) == "--reopen-snap") return reopen(argv[2], argv[3], true);
     if (argc == 7 && std::string(argv[1]) == "--snap")
         return snapScenario(argv[2], argv[3], argv[4], std::atoi(argv[5]), parseSize(argv[6]));
     if (argc < 6) die("usage: mkpool NAME LAYOUT DIR COUNT SIZE [VOL:SIZE:BLOCK ...]");

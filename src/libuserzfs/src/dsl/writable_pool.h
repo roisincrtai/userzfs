@@ -10,6 +10,7 @@
 #include "../pool/pool_writer.h"
 #include "../space/space_manager.h"
 #include "../write/object_writer.h"
+#include "deadlist.h"
 #include "dsl_records.h"
 #include "pool_view.h"
 
@@ -195,6 +196,15 @@ private:
     uint64_t m_freeBpobj = 0;      // object of free_bpobj (S16 §5.5.4)
     uint64_t m_rootDir = 0, m_mosDir = 0, m_freeDir = 0, m_originDir = 0, m_originSnap = 0;
     std::map<std::string, std::unique_ptr<Dataset>> m_datasets;
+    // Features (S03): GUID -> refcount, and whether it lives in features_for_read.
+    struct FeatureState { uint64_t refcount = 0; bool forRead = false; };
+    std::map<std::string, FeatureState> m_features;
+    uint64_t m_featuresForRead = 0, m_featuresForWrite = 0;
+    SharedEmpty m_empty;          // empty_bpobj (S16 3.5)
+    Result<void> applyFeatureChanges();
+    Result<void> featureAdd(const std::string& name, int64_t delta);
+    bool featureActive(const std::string& name) const;
+    Result<void> requireDatasetOpsSupported(const std::string& what, const std::vector<uint64_t>& objects);
     // $MOS charges waiting for the next pass (S16 §5.6 rule 6).
     int64_t m_mosUsed = 0, m_mosComp = 0;
     bool m_adminDirty = false;     // DSL changes in the open txg

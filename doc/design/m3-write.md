@@ -6,6 +6,16 @@ and frees over iSCSI and NBD. Done when native ZFS (the gold reference)
 imports the pools userzfs writes, `zdb -bcc` finds every block and no leaked
 space, scrub is clean, and volume contents match.
 
+Version 2 (features): read-write import of pools whose active features
+are all supported as a writer (S03 §10): lz4_compress, embedded_data,
+hole_birth, spacemap_v2, spacemap_histogram, log_spacemap (replayed, then
+left in the first txg), vdev_zaps_v2, extensible_dataset, enabled_txg,
+head_errlog, userobj_accounting, project_quota, empty_bpobj, async_destroy.
+The label `features_for_read` is derived from the MOS refcounts. Snapshot,
+clone and destroy operations refuse pools with bookmarks, livelists,
+filesystem limits, encryption or block cloning active, and extended DSL
+objects.
+
 Status: version 1 is implemented (`dsl/writable_pool`, C API, userzfsd) and
 passes the native checks in `doc/testing.md`.
 

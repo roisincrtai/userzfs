@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include "../format/objtype.h"
+#include "../codec/features.h"
 #include <cstring>
 #include <ctime>
 #include <random>
@@ -105,12 +106,24 @@ Result<zap::Zap> zapOn(write::ObjectWriter& os, uint64_t obj, bool mos) {
     return zap::Zap::open(std::move(fetch), bs, opts);
 }
 
+// Features this writer supports as a writer (S03 10.1 read-write rule):
+// every active feature of a pool must be one of these.
+const std::set<std::string>& writerFeatures() {
+    static const std::set<std::string> k = {
+        "lz4_compress", "embedded_data", "hole_birth", "spacemap_v2", "spacemap_histogram", "log_spacemap",
+        "vdev_zaps_v2", "extensible_dataset", "enabled_txg", "head_errlog", "userobj_accounting", "project_quota",
+        "empty_bpobj", "async_destroy",
+    };
+    return k;
+}
+
 // Writer policy for version 1 (no features): metadata compressed with lzjb,
 // which needs no feature (S04); data uncompressed; fletcher4.
 constexpr uint8_t kCompressLzjb = 3;
-void applyPolicy(write::WritableObjectSet& os) {
+void applyPolicy(write::WritableObjectSet& os, bool holeBirth) {
     auto p = os.policy();
     p.metadataCompression = kCompressLzjb;
+    p.holeBirth = holeBirth;   // S03 10.4.1: holes carry their birth while hole_birth is active
     os.setPolicy(p);
 }
 
@@ -186,7 +199,7 @@ Result<uint64_t> WritablePool::newDeadlist(bool withKeyZero) {
     auto obj = Deadlist::create(*m_mos);
     if (!obj) return obj.error();
     if (withKeyZero)
-        if (auto r = Deadlist(*m_mos, *obj).addKey(0); !r) return r.error();
+        if (auto r = Deadlist(*m_mos, *obj, &m_empty).addKey(0); !r) return r.error();
     return *obj;
 }
 
@@ -271,7 +284,7 @@ Result<uint64_t> WritablePool::newDataset(uint64_t dirObj, uint64_t originSnap, 
         if (!od) return od.error();
         auto oh = ds(od->headDataset);
         if (!oh) return oh.error();
-        dl = Deadlist(*m_mos, oh->deadlist).cloneUpTo(o->creationTxg);
+        dl = Deadlist(*m_mos, oh->deadlist, &m_empty).cloneUpTo(o->creationTxg);
     } else {
         dl = newDeadlist(false);
     }
@@ -298,7 +311,13 @@ NvList WritablePool::buildPoolConfig() const {
     if (const auto* ch = m_vdevTree.getNvListArray("children")) children = ch->size();
     c.addUint64("vdev_children", children);
     c.addNvList("vdev_tree", m_vdevTree);
-    if (!c.has("features_for_read")) c.addNvList("features_for_read", NvList());
+    // S03 5.3 / 10.1 obligation 3: the MOS-flagged features with refcount > 0.
+    NvList ffr;
+    for (const auto& [guid, st] : m_features) {
+        const auto* info = codec::featureByGuid(guid);
+        if (st.refcount > 0 && info && (info->flags & codec::kFeatureMos)) ffr.addBoolean(guid);
+    }
+    c.addNvList("features_for_read", ffr);
     return c;
 }
 
@@ -357,7 +376,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     auto mos = write::WritableObjectSet::create(dmu::kObjsetTypeMeta, *p->m_blocks);
     if (!mos) return mos.error();
     p->m_mos = std::move(*mos);
-    applyPolicy(*p->m_mos);
+    applyPolicy(*p->m_mos, false);
     write::ObjectWriter& m = *p->m_mos;
 
     // 1. Object directory.
@@ -430,7 +449,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     // 8. Its object set: an empty filesystem object set (no ZPL contents yet).
     auto ros = write::WritableObjectSet::create(dmu::kObjsetTypeZfs, *p->m_blocks);
     if (!ros) return ros.error();
-    applyPolicy(**ros);
+    applyPolicy(**ros, false);
     auto rootEntry = std::make_unique<Dataset>();
     rootEntry->name = p->m_name;
     rootEntry->dirObj = *root;
@@ -478,7 +497,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandida
     auto mos = write::WritableObjectSet::open(ub.rootBp, *p->m_blocks);
     if (!mos) return mos.error();
     p->m_mos = std::move(*mos);
-    applyPolicy(*p->m_mos);
+    applyPolicy(*p->m_mos, false);
 
     auto cfgObj = p->zapLookup(kObjectDirectory, "config");
     if (!cfgObj) return makeError(UZFS_ECORRUPT, "object directory has no config entry");
@@ -498,16 +517,27 @@ Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandida
     if (!vt) return makeError(UZFS_ECORRUPT, "config has no vdev_tree");
     p->m_vdevTree = *vt;
 
-    // Version 1 writes pools with no features: refuse any enabled feature.
+    // S03 10.1: every active feature must be one this writer supports.
+    std::string unsupported;
     for (const char* entry : {"features_for_read", "features_for_write"}) {
         auto obj = p->zapLookup(kObjectDirectory, entry);
         if (!obj) return makeError(UZFS_ECORRUPT, std::string("object directory has no ") + entry);
-        std::string names;
-        if (auto r = p->zapForEach(*obj, [&](const std::string& n, uint64_t) { names += (names.empty() ? "" : ", ") + n; }); !r)
+        const bool forRead = std::string(entry) == "features_for_read";
+        (forRead ? p->m_featuresForRead : p->m_featuresForWrite) = *obj;
+        if (auto r = p->zapForEach(*obj, [&](const std::string& guid, uint64_t ref) {
+                p->m_features[guid] = FeatureState{ref, forRead};
+                if (ref == 0) return;
+                const auto* info = codec::featureByGuid(guid);
+                if (!info || !writerFeatures().count(std::string(info->name)))
+                    unsupported += (unsupported.empty() ? "" : ", ") + (info ? std::string(info->name) : guid);
+            });
+            !r)
             return r.error();
-        if (!names.empty())
-            return makeError(UZFS_EFEATURE, "read-write import of pools with enabled features is not supported yet (" + names + ")");
     }
+    if (!unsupported.empty())
+        return makeError(UZFS_EFEATURE, "read-write import needs writer support for active features: " + unsupported);
+    if (auto eb = p->zapLookup(kObjectDirectory, "empty_bpobj"); eb) p->m_empty.object = *eb;
+    applyPolicy(*p->m_mos, p->featureActive("hole_birth"));
     // Frees left in sync_bplist are processed by the first txg (S16 §5.5.3).
     if (auto sb = p->zapLookup(kObjectDirectory, "sync_bplist"); sb) p->m_syncBplist = *sb;
     if (auto fb = p->zapLookup(kObjectDirectory, "free_bpobj"); fb) p->m_freeBpobj = *fb;
@@ -518,7 +548,13 @@ Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandida
             arrays.push_back(c.getUint64("metaslab_array").value_or(0));
             shifts.push_back(c.getUint64("metaslab_shift").value_or(0));
         }
-    auto space = space::SpaceManager::load(*p->m_root, *p->m_mos, arrays, shifts, ub.txg);
+    // Log space maps (S15) are replayed by the load; the per-vdev ZAPs name
+    // the unflushed txgs.
+    space::LogSpacemapSource logs;
+    const bool perVdevZaps = p->m_config.has("com.delphix:has_per_vdev_zaps");
+    if (const auto* ch = p->m_vdevTree.getNvListArray("children"))
+        for (const auto& c : *ch) logs.vdevZapTop.push_back(perVdevZaps ? c.getUint64("com.delphix:vdev_zap_top").value_or(0) : 0);
+    auto space = space::SpaceManager::load(*p->m_root, *p->m_mos, arrays, shifts, ub.txg, logs);
     if (!space) return space.error();
     p->m_space = std::move(*space);
     p->m_writer = std::make_unique<write::BlockWriter>(*p->m_root, *p->m_space);
@@ -652,6 +688,7 @@ Result<void> WritablePool::syncLocked() {
                 if (auto r = syncDataset(*d, t); !r) return r;
             }
             if (auto r = processFreeBpobj(t); !r) return r;
+            if (auto r = applyFeatureChanges(); !r) return r;
         }
         if (pass == 1)
             if (auto r = processSyncBplist(t); !r) return r;
@@ -660,8 +697,16 @@ Result<void> WritablePool::syncLocked() {
             if (auto r = chargeDirectory(m_mosDir, m_mosUsed, m_mosComp, m_mosComp, true); !r) return r;
             m_mosUsed = m_mosComp = 0;
         }
+        if (pass == 1 && m_space->logSchemePending()) {
+            // S15 §4.6 / S03 10.4.5: leave the log scheme in the first txg;
+            // the feature stays active with an empty index.
+            space::LogSchemeChanges changes;
+            if (auto r = m_space->leaveLogScheme(t, *m_mos, changes); !r) return r;
+        }
         auto spaceDirty = m_space->syncTxg(t, *m_mos);
         if (!spaceDirty) return spaceDirty.error();
+        if (int64_t d = m_space->takeHistogramRefcountDelta(); d != 0)
+            if (auto r = featureAdd("spacemap_histogram", d); !r) return r;
         if (m_configDirty) {
             if (auto r = writeConfigObject(); !r) return r;
             m_configDirty = false;
@@ -726,7 +771,7 @@ Result<void> WritablePool::syncDataset(Dataset& d, uint64_t t) {
         if (!o) return o.error();
         originTxg = o->creationTxg;
     }
-    Deadlist dl(*m_mos, rec->deadlist);
+    Deadlist dl(*m_mos, rec->deadlist, &m_empty);
     for (const auto& bp : d.killedHeld) {
         SpaceTotals sz = blockSpace(bp, *m_writer);
         if (auto r = dl.insert(bp, sz); !r) return r;
@@ -777,6 +822,60 @@ Result<void> WritablePool::processFreeBpobj(uint64_t txg) {
     if (!removed) return removed.error();
     if (m_freeDir)
         if (auto r = chargeDirectory(m_freeDir, -removed->used, -removed->comp, -removed->uncomp, true); !r) return r;
+    return {};
+}
+
+bool WritablePool::featureActive(const std::string& name) const {
+    const auto* info = codec::featureByName(name);
+    if (!info) return false;
+    auto it = m_features.find(std::string(info->guid));
+    return it != m_features.end() && it->second.refcount > 0;
+}
+
+Result<void> WritablePool::featureAdd(const std::string& name, int64_t delta) {
+    if (delta == 0) return {};
+    const auto* info = codec::featureByName(name);
+    if (!info) return makeError(UZFS_EINVAL, "unknown feature " + name);
+    auto it = m_features.find(std::string(info->guid));
+    if (it == m_features.end()) return makeError(UZFS_EFEATURE, "feature " + name + " is not enabled");
+    const uint64_t before = it->second.refcount;
+    if (delta < 0 && uint64_t(-delta) > before) return makeError(UZFS_ECORRUPT, "refcount of " + name + " would go below zero");
+    it->second.refcount = before + uint64_t(delta);
+    const uint64_t zapObj = it->second.forRead ? m_featuresForRead : m_featuresForWrite;
+    if (auto r = zap::ZapWriter(*m_mos, zapObj).setUint64(it->first, it->second.refcount); !r) return r;
+    // A MOS feature crossing zero changes the label list (S03 5.3).
+    if ((info->flags & codec::kFeatureMos) && ((before == 0) != (it->second.refcount == 0))) m_configDirty = true;
+    return {};
+}
+
+Result<void> WritablePool::applyFeatureChanges() {
+    // empty_bpobj: references dropped by deadlist operations (S16 3.5).
+    if (m_empty.delta) {
+        const int64_t d = m_empty.delta;
+        m_empty.delta = 0;
+        if (auto r = featureAdd("empty_bpobj", d); !r) return r;
+        if (featureActive("empty_bpobj") == false && m_empty.object) {
+            if (auto r = m_mos->destroyObject(m_empty.object); !r) return r;
+            if (auto r = zap::ZapWriter(*m_mos, kObjectDirectory).remove("empty_bpobj"); !r) return r;
+            m_empty.object = 0;
+        }
+    }
+    return {};
+}
+
+Result<void> WritablePool::requireDatasetOpsSupported(const std::string& what, const std::vector<uint64_t>& objects) {
+    // Features whose structures snapshot and destroy operations would have
+    // to maintain and this writer does not maintain yet (S03 10.5.2, 10.5.3).
+    for (const char* f : {"bookmarks", "bookmark_v2", "bookmark_written", "redaction_bookmarks", "livelist",
+                          "filesystem_limits", "encryption", "block_cloning", "redacted_datasets"})
+        if (featureActive(f)) return makeError(UZFS_ENOTSUP, what + " on pools with feature " + f + " active is not supported yet");
+    for (uint64_t obj : objects) {
+        if (!obj) continue;
+        auto info = m_mos->info(obj);
+        if (!info) return info.error();
+        if (info->type == 196)
+            return makeError(UZFS_ENOTSUP, what + ": extended DSL objects (per-dataset features) are not supported yet");
+    }
     return {};
 }
 
@@ -908,6 +1007,12 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
         if (n.rfind(name + "@", 0) == 0) return makeError(UZFS_EBUSY, name + " has snapshots");
     auto pre = ds(d->dsObj);
     if (!pre) return pre.error();
+    if (auto r = requireDatasetOpsSupported("zfs destroy", {d->dsObj, d->dirObj}); !r) return r;
+    // head_errlog: a head with recorded errors needs its error-log entries removed (S03 10.4.12).
+    for (const char* e : {"errlog_last", "errlog_scrub"})
+        if (auto obj = zapLookup(kObjectDirectory, e); obj && *obj)
+            if (zapLookup(*obj, hexKey(d->dsObj)))
+                return makeError(UZFS_ENOTSUP, name + " has recorded errors; destroying it is not supported yet");
     // Everything written so far is committed first; the volume's tree is then
     // released in one txg together with its DSL objects.
     if (auto r = syncLocked(); !r) return r;
@@ -934,7 +1039,7 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     if (auto od = dir(o->directory); od && od->clones)
         if (auto r = zap::ZapWriter(*m_mos, od->clones).remove(hexKey(d->dsObj)); !r) return r;
     // dl(H) holds only blocks the origin still references: freed without freeing them.
-    if (auto r = Deadlist(*m_mos, h->deadlist).destroy(); !r) return r;
+    if (auto r = Deadlist(*m_mos, h->deadlist, &m_empty).destroy(); !r) return r;
     for (uint64_t obj : {h->snapMap, e->childMap, e->props, e->delegations, e->clones, d->dsObj})
         if (obj)
             if (auto r = m_mos->destroyObject(obj); !r) return r;
@@ -994,6 +1099,8 @@ Result<void> WritablePool::createSnapshots(const std::vector<std::string>& names
     std::set<std::string> heads;
     for (const auto& n : names) {
         if (auto r = snapshotCheck(n); !r) return r;
+        Dataset* hd = findDataset(n.substr(0, n.find('@')));
+        if (auto r = requireDatasetOpsSupported("zfs snapshot", {hd->dsObj, hd->dirObj}); !r) return r;
         if (!heads.insert(n.substr(0, n.find('@'))).second)
             return makeError(UZFS_EINVAL, "two snapshots of " + n.substr(0, n.find('@')) + " in one request");
     }
@@ -1032,9 +1139,9 @@ Result<void> WritablePool::snapshotApply(const std::string& name, uint64_t creat
     s.rootBp = h->rootBp;
     if (auto r = putDs(*sObj, s); !r) return r;
     // H: a new deadlist (clone of the old one plus key p), previous snapshot S.
-    auto ndl = Deadlist(*m_mos, h->deadlist).cloneUpTo(UINT64_MAX);
+    auto ndl = Deadlist(*m_mos, h->deadlist, &m_empty).cloneUpTo(UINT64_MAX);
     if (!ndl) return ndl.error();
-    if (auto r = Deadlist(*m_mos, *ndl).addKey(p); !r) return r;
+    if (auto r = Deadlist(*m_mos, *ndl, &m_empty).addKey(p); !r) return r;
     h->deadlist = *ndl;
     h->prevSnap = *sObj;
     h->prevSnapTxg = t;
@@ -1080,7 +1187,7 @@ Result<void> WritablePool::removeKeyFromClones(uint64_t dirObj, uint64_t key, ui
         auto origin = ds(cd->origin);
         if (!origin) return origin.error();
         if (origin->creationTxg <= afterTxg) continue;
-        Deadlist cdl(*m_mos, cr->deadlist);
+        Deadlist cdl(*m_mos, cr->deadlist, &m_empty);
         auto keys = cdl.keys();
         if (!keys) return keys.error();
         if (keys->count(key))
@@ -1176,6 +1283,7 @@ Result<void> WritablePool::destroySnapshotLocked(const std::string& name) {
     auto S = ds(d->dsObj);
     if (!S) return S.error();
     if (S->children > 1) return makeError(UZFS_EBUSY, name + " has clones");
+    if (auto r = requireDatasetOpsSupported("zfs destroy", {d->dsObj, S->nextSnap, S->directory}); !r) return r;
     if (S->userHolds) {
         uint64_t holds = 0;
         if (auto r = zapForEach(S->userHolds, [&](const std::string&, uint64_t) { ++holds; }); !r) return r;
@@ -1198,7 +1306,7 @@ Result<void> WritablePool::destroySnapshotLocked(const std::string& name) {
     // Step 1.
     n->prevSnap = P;
     n->prevSnapTxg = p;
-    Deadlist dlN(*m_mos, n->deadlist);
+    Deadlist dlN(*m_mos, n->deadlist, &m_empty);
     // Step 2.
     if (P && !afterBranch) {
         auto sp = dlN.space(pr.prevSnapTxg, p);
@@ -1222,7 +1330,7 @@ Result<void> WritablePool::destroySnapshotLocked(const std::string& name) {
         if (auto r = chargeDirectory(m_freeDir, moved->used, moved->comp, moved->uncomp, true); !r) return r;
     // Step 5.
     if (auto r = dlN.mergeFrom(S->deadlist); !r) return r;
-    if (auto r = Deadlist(*m_mos, S->deadlist).destroy(); !r) return r;
+    if (auto r = Deadlist(*m_mos, S->deadlist, &m_empty).destroy(); !r) return r;
     // Step 1 (links) and step 2 (P.unique) written.
     if (P) {
         if (afterBranch) {
@@ -1245,13 +1353,13 @@ Result<void> WritablePool::destroySnapshotLocked(const std::string& name) {
         if (!n) return n.error();
         auto n2 = ds(n->nextSnap);
         if (!n2) return n2.error();
-        auto sp = Deadlist(*m_mos, n2->deadlist).space(p, c);
+        auto sp = Deadlist(*m_mos, n2->deadlist, &m_empty).space(p, c);
         if (!sp) return sp.error();
         n->unique += uint64_t(sp->used);
         if (auto r = putDs(N, *n); !r) return r;
         auto h = ds(H);
         if (!h) return h.error();
-        Deadlist hdl(*m_mos, h->deadlist);
+        Deadlist hdl(*m_mos, h->deadlist, &m_empty);
         auto keys = hdl.keys();
         if (!keys) return keys.error();
         if (keys->count(c))
@@ -1260,7 +1368,7 @@ Result<void> WritablePool::destroySnapshotLocked(const std::string& name) {
         // Step 9: N is the head.
         auto h = ds(H);
         if (!h) return h.error();
-        auto hdr = Deadlist(*m_mos, h->deadlist).header();
+        auto hdr = Deadlist(*m_mos, h->deadlist, &m_empty).header();
         if (!hdr) return hdr.error();
         uint64_t rp = 0;
         if (P) {
@@ -1299,6 +1407,7 @@ Result<void> WritablePool::rollback(const std::string& snapshot) {
     auto S = ds(sd->dsObj);
     if (!S) return S.error();
     if (S->creationTxg < 4) return makeError(UZFS_EINVAL, "cannot roll back to " + snapshot);
+    if (auto r = requireDatasetOpsSupported("zfs rollback", {d->dsObj, sd->dsObj, d->dirObj}); !r) return r;
     const uint64_t t = m_openTxg;
     d->os.reset();
     auto dr = dir(d->dirObj);
@@ -1306,7 +1415,7 @@ Result<void> WritablePool::rollback(const std::string& snapshot) {
     uint64_t o = 0;
     if (dr->origin && dr->origin != m_originSnap)
         if (auto x = ds(dr->origin)) o = x->creationTxg;
-    Deadlist old(*m_mos, h->deadlist);
+    Deadlist old(*m_mos, h->deadlist, &m_empty);
     auto e = old.space(o, UINT64_MAX);
     if (!e) return e.error();
     // Blocks born after S are released (freed: no async_destroy).
@@ -1361,6 +1470,7 @@ Result<void> WritablePool::cloneSnapshot(const std::string& snapshot, const std:
     Dataset* parent = findDataset(parentName);
     if (!parent || parent->snapshot) return makeError(UZFS_ENOENT, "parent does not exist");
     if (parent->objsetType != dmu::kObjsetTypeZfs) return makeError(UZFS_EINVAL, "parent is not a filesystem");
+    if (auto r = requireDatasetOpsSupported("zfs clone", {sd->dsObj}); !r) return r;
     if (auto r = syncLocked(); !r) return r;
     auto eDir = newDirectory(parent->dirObj, leaf);
     if (!eDir) return eDir.error();
@@ -1388,7 +1498,7 @@ Result<std::vector<std::string>> WritablePool::checkInvariants() {
     };
     // Deadlist header = Σ entry bpobj totals.
     auto checkDeadlist = [&](uint64_t dl, const std::string& who) -> Result<void> {
-        Deadlist d(*m_mos, dl);
+        Deadlist d(*m_mos, dl, &m_empty);
         auto hdr = d.header();
         if (!hdr) return hdr.error();
         auto all = d.space(0, UINT64_MAX);
@@ -1423,7 +1533,7 @@ Result<std::vector<std::string>> WritablePool::checkInvariants() {
             auto H = ds(D->headDataset);
             if (!H) return H.error();
             if (auto r = checkDeadlist(H->deadlist, name); !r) return r.error();
-            auto hdl = Deadlist(*m_mos, H->deadlist).header();
+            auto hdl = Deadlist(*m_mos, H->deadlist, &m_empty).header();
             if (!hdl) return hdl.error();
             uint64_t pref = 0;
             if (H->prevSnap)
@@ -1435,7 +1545,7 @@ Result<std::vector<std::string>> WritablePool::checkInvariants() {
                 D->breakdown[kUsedByDataset] != H->referenced)
                 fail(name + ": usedbydataset " + std::to_string(D->breakdown[kUsedByDataset]) + " != referenced " + std::to_string(H->referenced));
             // Snapshots: unique, deadlists, and D.breakdown[1].
-            auto snapSpace = Deadlist(*m_mos, H->deadlist).space(o, UINT64_MAX);
+            auto snapSpace = Deadlist(*m_mos, H->deadlist, &m_empty).space(o, UINT64_MAX);
             if (!snapSpace) return snapSpace.error();
             uint64_t bySnaps = uint64_t(snapSpace->used);
             uint64_t sObj = H->prevSnap;
@@ -1446,11 +1556,11 @@ Result<std::vector<std::string>> WritablePool::checkInvariants() {
                 if (auto r = checkDeadlist(S->deadlist, name + "@" + std::to_string(sObj)); !r) return r.error();
                 auto N = ds(S->nextSnap);
                 if (!N) return N.error();
-                auto su = Deadlist(*m_mos, N->deadlist).space(S->prevSnapTxg, UINT64_MAX);
+                auto su = Deadlist(*m_mos, N->deadlist, &m_empty).space(S->prevSnapTxg, UINT64_MAX);
                 if (!su) return su.error();
                 if (S->unique != uint64_t(su->used))
                     fail(name + "@" + std::to_string(sObj) + ": snapshot unique " + std::to_string(S->unique) + " != " + std::to_string(su->used));
-                auto ss = Deadlist(*m_mos, S->deadlist).space(o, UINT64_MAX);
+                auto ss = Deadlist(*m_mos, S->deadlist, &m_empty).space(o, UINT64_MAX);
                 if (!ss) return ss.error();
                 bySnaps += uint64_t(ss->used);
                 sObj = S->prevSnap;
@@ -1498,7 +1608,7 @@ Result<write::WritableObjectSet*> WritablePool::objsetFor(Dataset& d) {
     if (!rec) return rec.error();
     auto os = write::WritableObjectSet::open(rec->rootBp, *m_blocks);
     if (!os) return os.error();
-    applyPolicy(**os);
+    applyPolicy(**os, featureActive("hole_birth"));
     d.os = std::move(*os);
     installKillHandler(d);
     return d.os.get();
@@ -1526,7 +1636,7 @@ Result<void> WritablePool::createVolume(const std::string& name, uint64_t volsiz
     // S18 §6.7: the volume object set.
     auto os = write::WritableObjectSet::create(dmu::kObjsetTypeZvol, *m_blocks);
     if (!os) return os.error();
-    applyPolicy(**os);
+    applyPolicy(**os, featureActive("hole_birth"));
     if (auto r = (*os)->createObjectAt(1, kTypeZvol, vbs, 0, 0, 17); !r) return r;
     if (auto r = (*os)->createObjectAt(2, kTypeZvolProp, kMetaBlock, 0, 0, 17); !r) return r;
     if (auto r = zap::ZapWriter::createAt(**os, 2, kTypeZvolProp); !r) return r;

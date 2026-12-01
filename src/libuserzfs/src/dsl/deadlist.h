@@ -27,6 +27,13 @@ SpaceTotals blockSpace(const format::BlockPointer& bp, const write::BlockWriter&
 // Allocation birth a(b) of S16 §5.4.
 inline uint64_t allocBirth(const format::BlockPointer& bp) { return bp.effectivePhysicalBirth(); }
 
+// The pool's shared empty bpobj (S16 3.5, feature empty_bpobj): its object
+// number (0 = none) and the refcount change the operations made.
+struct SharedEmpty {
+    uint64_t object = 0;
+    int64_t delta = 0;
+};
+
 class Bpobj {
 public:
     static constexpr uint32_t kBlockSize = 131072;
@@ -41,7 +48,7 @@ public:
     // A new, empty bpobj (v2 header).
     static Result<uint64_t> create(write::ObjectWriter& mos, uint32_t blockSize = kBlockSize);
 
-    Bpobj(write::ObjectWriter& mos, uint64_t object) : m_mos(mos), m_obj(object) {}
+    Bpobj(write::ObjectWriter& mos, uint64_t object, SharedEmpty* shared = nullptr) : m_mos(mos), m_obj(object), m_shared(shared) {}
     uint64_t object() const { return m_obj; }
 
     Result<Header> header();
@@ -61,8 +68,10 @@ public:
     Result<void> destroy();
 
 private:
+    bool isShared(uint64_t obj) const { return m_shared && m_shared->object && obj == m_shared->object; }
     write::ObjectWriter& m_mos;
     uint64_t m_obj;
+    SharedEmpty* m_shared;
 };
 
 class Deadlist {
@@ -72,7 +81,7 @@ public:
     // A new deadlist with no entries (S19 §5.2).
     static Result<uint64_t> create(write::ObjectWriter& mos);
 
-    Deadlist(write::ObjectWriter& mos, uint64_t object) : m_mos(mos), m_obj(object) {}
+    Deadlist(write::ObjectWriter& mos, uint64_t object, SharedEmpty* shared = nullptr) : m_mos(mos), m_obj(object), m_shared(shared) {}
     uint64_t object() const { return m_obj; }
 
     Result<SpaceTotals> header();
@@ -98,8 +107,12 @@ public:
     Result<SpaceTotals> space(uint64_t lo, uint64_t hi);
 
 private:
+    bool isShared(uint64_t obj) const { return m_shared && m_shared->object && obj == m_shared->object; }
+    // S19 §5.4 "merge B into entry e" with the shared-empty addition.
+    Result<void> mergeIntoEntry(uint64_t key, uint64_t entryBpobj, uint64_t b);
     write::ObjectWriter& m_mos;
     uint64_t m_obj;
+    SharedEmpty* m_shared;
 };
 
 } // namespace userzfs::dsl

@@ -34,6 +34,12 @@ loop_dir() {   # loop_dir <image folder> -> prints the folder of links
     done
     echo "$dir"
 }
+# Exports may meet a zvol device that udev still holds: retry.
+export_pool() {
+    udevadm settle 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do zpool export "$1" 2>/dev/null && return 0; sleep 1; done
+    zpool export "$1"
+}
 drop_loops() {
     for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null; done
     LOOPS=()
@@ -95,7 +101,7 @@ for d in "$DIR"/*/; do
                 sync
             fi
         fi
-        zpool export "$p" >> "$log" 2>&1 || fail+=("export failed")
+        export_pool "$p" >> "$log" 2>&1 || fail+=("export failed")
         {
             echo "== zdb -bcc (after native writes)"
             zdb -e -p "$img" -bcc "$p" 2>&1
@@ -111,7 +117,7 @@ for d in "$DIR"/*/; do
                 zfs destroy "$s" >> "$log" 2>&1 || fail+=("native destroy of $s")
             done
             zpool sync "$p"; sleep 1; zpool sync "$p"
-            zpool export "$p" >> "$log" 2>&1 || fail+=("export after native destroys")
+            export_pool "$p" >> "$log" 2>&1 || fail+=("export after native destroys")
             {
                 echo "== zdb -bcc (after native snapshot destroys)"
                 zdb -e -p "$img" -bcc "$p" 2>&1

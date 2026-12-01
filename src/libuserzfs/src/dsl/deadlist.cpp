@@ -164,7 +164,11 @@ Result<std::vector<uint64_t>> Bpobj::subObjects() {
 }
 
 Result<void> Bpobj::merge(uint64_t sub) {
-    Bpobj s(m_mos, sub);
+    if (isShared(sub)) {   // S16 5.8.2: merging the shared empty bpobj only drops a reference
+        m_shared->delta -= 1;
+        return {};
+    }
+    Bpobj s(m_mos, sub, m_shared);
     auto sh = s.header();
     if (!sh) return sh.error();
     if (sh->entries == 0 && sh->subCount == 0) return s.destroy();
@@ -211,7 +215,7 @@ Result<void> Bpobj::destroy() {
     auto subs = subObjects();
     if (!subs) return subs.error();
     for (uint64_t s : *subs)
-        if (auto r = Bpobj(m_mos, s).destroy(); !r) return r;
+        if (auto r = Bpobj(m_mos, s, m_shared).destroy(); !r) return r;
     auto h = header();
     if (!h) return h.error();
     if (h->subList)
@@ -277,7 +281,16 @@ Result<void> Deadlist::insert(const format::BlockPointer& bp, const SpaceTotals&
     auto it = k->lower_bound(a);   // first key >= a
     if (it == k->begin()) return makeError(UZFS_ECORRUPT, "deadlist has no key below the block's birth");
     --it;
-    if (auto r = Bpobj(m_mos, it->second).append(bp, sizes); !r) return r;
+    uint64_t target = it->second;
+    if (isShared(target)) {
+        // S19 §5.4 op 1: never append to the shared object; give the entry its own.
+        auto own = Bpobj::create(m_mos);
+        if (!own) return own.error();
+        if (auto r = zap::ZapWriter(m_mos, m_obj).setUint64(hexKey(it->first), *own); !r) return r;
+        m_shared->delta -= 1;
+        target = *own;
+    }
+    if (auto r = Bpobj(m_mos, target).append(bp, sizes); !r) return r;
     auto h = header();
     if (!h) return h.error();
     *h += sizes;
@@ -297,15 +310,25 @@ Result<void> Deadlist::removeKey(uint64_t key) {
     if (it == k->end()) return makeError(UZFS_ENOENT, "deadlist has no key " + hexKey(key));
     if (it == k->begin()) return makeError(UZFS_ECORRUPT, "deadlist key " + hexKey(key) + " has no key below it");
     auto below = std::prev(it);
-    if (auto r = Bpobj(m_mos, below->second).merge(it->second); !r) return r;
+    if (auto r = mergeIntoEntry(below->first, below->second, it->second); !r) return r;
     return zap::ZapWriter(m_mos, m_obj).remove(hexKey(key));
+}
+
+Result<void> Deadlist::mergeIntoEntry(uint64_t key, uint64_t entryBpobj, uint64_t b) {
+    if (isShared(entryBpobj) && !isShared(b)) {
+        // The entry takes B by reference; the shared object loses a reference.
+        if (auto r = zap::ZapWriter(m_mos, m_obj).setUint64(hexKey(key), b); !r) return r;
+        m_shared->delta -= 1;
+        return {};
+    }
+    return Bpobj(m_mos, entryBpobj, m_shared).merge(b);
 }
 
 Result<SpaceTotals> Deadlist::moveToBpobj(uint64_t from, uint64_t target) {
     auto k = keys();
     if (!k) return k.error();
     SpaceTotals moved;
-    Bpobj p(m_mos, target);
+    Bpobj p(m_mos, target, m_shared);
     for (auto it = k->lower_bound(from); it != k->end(); ++it) {
         auto bh = Bpobj(m_mos, it->second).header();
         if (!bh) return bh.error();
@@ -335,7 +358,8 @@ Result<void> Deadlist::mergeFrom(uint64_t other) {
         auto it = k->upper_bound(key);   // first key > key
         if (it == k->begin()) return makeError(UZFS_ECORRUPT, "deadlist has no key at or below " + hexKey(key));
         --it;
-        if (auto r = Bpobj(m_mos, it->second).merge(bpobj); !r) return r;
+        if (auto r = mergeIntoEntry(it->first, it->second, bpobj); !r) return r;
+        if (isShared(it->second) && !isShared(bpobj)) it->second = bpobj;   // the entry now references B
         if (auto r = zap::ZapWriter(m_mos, other).remove(hexKey(key)); !r) return r;
     }
     if (auto r = putHeader(*h); !r) return r;
@@ -345,8 +369,10 @@ Result<void> Deadlist::mergeFrom(uint64_t other) {
 Result<void> Deadlist::destroy() {
     auto k = keys();
     if (!k) return k.error();
-    for (const auto& [key, bpobj] : *k)
-        if (auto r = Bpobj(m_mos, bpobj).destroy(); !r) return r;
+    for (const auto& [key, bpobj] : *k) {
+        if (isShared(bpobj)) { m_shared->delta -= 1; continue; }
+        if (auto r = Bpobj(m_mos, bpobj, m_shared).destroy(); !r) return r;
+    }
     return m_mos.destroyObject(m_obj);
 }
 

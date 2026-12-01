@@ -18,6 +18,19 @@
 // dnode's data) and sync the meta-dnode the same way; then the root.  Every
 // block replaced or punched is killed (freed through the BlockWriter, or the
 // installed kill handler); accounting counts born minus killed (S16 §5.9).
+//
+// Pools written by stock software (S03 §10):
+//   - hole_birth (Policy::holeBirth): a hole that replaces a block pointer with
+//     non-zero logical birth carries the sync txg (rule 1); an indirect block
+//     built from a hole with birth b gets child holes of birth b (rule 3); a
+//     hole that stays a hole is kept as it was (its birth unchanged).
+//   - embedded_data: embedded pointers are read through the block reader,
+//     kept bit for bit in rewritten indirect blocks and dnodes, and killed
+//     with no space freed (U = C = 0, S16 §5.9.1); new blocks are never
+//     embedded.
+//   - object-set roots of every size class keep everything beyond the
+//     meta-dnode as read; sets whose flags say accounting is complete refuse
+//     object changes (S03 §10.4.13: this writer does not maintain S37).
 #include "object_writer.h"
 
 #include "../codec/compress.h"
@@ -43,6 +56,8 @@ constexpr uint32_t kMetaBlockSize = 16384;          // S09 §2.2 / §3.1
 constexpr uint8_t kMetaIndirectShift = 17;
 constexpr uint8_t kMetaLevelsDataset = 6, kMetaLevelsMos = 1;
 constexpr size_t kRootType = 704;                    // S09 §2.1
+constexpr size_t kRootFlags = 712;
+constexpr uint64_t kAccountingFlags = 7;             // S09 §3.3 bits 0–2
 constexpr uint64_t kDefaultRootSize = 2048;          // S09 §4.2: version 5000 without project_quota
 constexpr uint32_t kMaxDataBlock = 128 * 1024;       // S10 §3.1 without large_blocks
 constexpr unsigned kCreateMinShift = 12;             // S10 §3.1: what current writers create
@@ -141,6 +156,7 @@ public:
     void setPolicy(const Policy& policy) override { m_policy = policy; }
     const Policy& policy() const override { return m_policy; }
     Result<void> setRootSize(uint64_t lsize) override;
+    uint64_t rootFlags() const override { return codec::load64(m_root.data() + kRootFlags, m_order); }
     void setKillHandler(KillHandler handler) override { m_kill = std::move(handler); }
     uint64_t type() const override { return m_type; }
     BlockPointer rootBp() const override { return m_rootBp; }
@@ -150,6 +166,7 @@ private:
     // --- objects ---
     Result<Obj*> object(uint64_t n);
     Result<Obj*> allocatedObject(uint64_t n);
+    Result<void> checkMutable() const;
     Result<bool> slotFreeOnDisk(uint64_t n, uint64_t& cachedBlock, std::vector<int>& cachedMap);
     void markDirty(uint64_t n) { m_dirtyObjects.insert(n); }
     uint32_t slotsPerDnodeBlock() const { return m_meta.d.dataBlockSize / uint32_t(kSlot); }
@@ -175,6 +192,7 @@ private:
     BlockWriter::Params paramsFor(const DnodeInfo& d, unsigned level, const BlockPointer& old) const;
     Result<void> killSubtree(Obj& o, const BlockPointer& bp, unsigned level);
     void kill(Obj* o, const BlockPointer& bp);
+    BlockPointer replacementHole(const BlockPointer& old, uint64_t fallbackLsize) const;
     void born(Obj* o, const BlockPointer& bp);
     Result<BlockPointer> syncAll(uint64_t txg);
 
@@ -324,6 +342,17 @@ Result<Obj*> ObjectSetWriter::allocatedObject(uint64_t n) {
     return *o;
 }
 
+// S03 §10.4.13: a filesystem whose flags say "complete" must be kept
+// complete by any writer that modifies it (S37).  This writer does not update
+// the user/group/project-used objects, so it changes no object of such a set.
+Result<void> ObjectSetWriter::checkMutable() const {
+    if (m_failed) return makeError(UZFS_EIO, "an earlier sync failed; the object set is unusable");
+    if (rootFlags() & kAccountingFlags)
+        return makeError(UZFS_ENOTSUP, "object set has complete user/group/project accounting (S09 §3.3 flags " +
+                                           std::to_string(rootFlags()) + "); keeping it complete (S37) is not supported");
+    return {};
+}
+
 // Whether slot `n` is free in the synced dnode array (S09 §4.5).
 Result<bool> ObjectSetWriter::slotFreeOnDisk(uint64_t n, uint64_t& cachedBlock, std::vector<int>& cachedMap) {
     const uint64_t perBlock = slotsPerDnodeBlock();
@@ -346,7 +375,7 @@ Result<bool> ObjectSetWriter::slotFreeOnDisk(uint64_t n, uint64_t& cachedBlock, 
 
 Result<uint64_t> ObjectSetWriter::createObject(uint8_t type, uint32_t dataBlockSize, uint8_t bonusType,
                                                uint16_t bonusLength, uint8_t indirectShift) {
-    if (m_failed) return makeError(UZFS_EIO, "an earlier sync failed; the object set is unusable");
+    if (auto m = checkMutable(); !m) return m.error();
     uint64_t cachedBlock = 0;
     std::vector<int> cachedMap;
     for (uint64_t n = std::max<uint64_t>(m_allocHint, 1); n <= dmu::kMaxObjectNumber; ++n) {
@@ -369,7 +398,7 @@ Result<uint64_t> ObjectSetWriter::createObject(uint8_t type, uint32_t dataBlockS
 
 Result<void> ObjectSetWriter::createObjectAt(uint64_t n, uint8_t type, uint32_t dataBlockSize, uint8_t bonusType,
                                              uint16_t bonusLength, uint8_t indirectShift) {
-    if (m_failed) return makeError(UZFS_EIO, "an earlier sync failed; the object set is unusable");
+    if (auto m = checkMutable(); !m) return m;
     if (n == 0 || n > dmu::kMaxObjectNumber) return makeError(UZFS_EINVAL, "object number out of range (S09 §3.4)");
     if (type == 0 || !format::isValidObjectType(type) || type == format::objtype::kDnode ||
         type == format::objtype::kObjset)
@@ -413,6 +442,7 @@ Result<void> ObjectSetWriter::createObjectAt(uint64_t n, uint8_t type, uint32_t 
 }
 
 Result<void> ObjectSetWriter::destroyObject(uint64_t n) {
+    if (auto m = checkMutable(); !m) return m;
     auto o = allocatedObject(n);
     if (!o) return o.error();
     Obj& obj = **o;
@@ -558,8 +588,11 @@ Result<void> ObjectSetWriter::growLevels(Obj& o, uint64_t maxBlockId) {
     if (levels > dmu::maxLevelsForShift(d.indirectShift))
         return makeError(UZFS_EINVAL, "object " + std::to_string(d.object) + ": offset beyond the largest tree (S10 §4.5)");
     while (d.levels < levels) {
+        // Old tops that are holes with a birth are kept too: a birth-0 hole
+        // in their place would lose the frees they record (S03 §10.4.1).
         const bool any = o.pending.count({unsigned(d.levels) - 1, 0}) != 0 ||
-                         std::any_of(d.blkptr.begin(), d.blkptr.end(), [](const BlockPointer& bp) { return !bp.isHole(); });
+                         std::any_of(d.blkptr.begin(), d.blkptr.end(),
+                                     [](const BlockPointer& bp) { return !bp.isHole() || bp.logicalBirth != 0; });
         if (any) {
             Buffer ind(size_t(1) << d.indirectShift, 0);
             for (size_t i = 0; i < d.blkptr.size(); ++i) {
@@ -597,6 +630,7 @@ Result<void> ObjectSetWriter::writeData(Obj& o, uint64_t offset, std::span<const
 }
 
 Result<void> ObjectSetWriter::write(uint64_t n, uint64_t offset, std::span<const uint8_t> data) {
+    if (auto m = checkMutable(); !m) return m;
     auto o = allocatedObject(n);
     if (!o) return o.error();
     return writeData(**o, offset, data);
@@ -615,6 +649,7 @@ Result<void> ObjectSetWriter::zeroInBlock(Obj& o, uint64_t id, uint64_t from, ui
 }
 
 Result<void> ObjectSetWriter::freeRange(uint64_t n, uint64_t offset, uint64_t length) {
+    if (auto m = checkMutable(); !m) return m;
     auto o = allocatedObject(n);
     if (!o) return o.error();
     Obj& obj = **o;
@@ -625,6 +660,11 @@ Result<void> ObjectSetWriter::freeRange(uint64_t n, uint64_t offset, uint64_t le
     const uint64_t objEnd = (blocks == 0 || blocks > kAll / D) ? kAll : blocks * D;
     if (offset >= objEnd) return {};
     uint64_t end = std::min(objEnd, length > kAll - offset ? kAll : offset + length);   // kAll: to the end
+    // A range reaching the end covers everything after it as well (holes
+    // anyway), so that the spans it ends in can be punched whole: a
+    // truncation then leaves single holes rather than indirect blocks of
+    // holes (S03 §10.4.1 rule 2).
+    if (end == objEnd) end = kAll;
 
     // Partial head block: zero its bytes in the range.
     if (offset % D) {
@@ -656,6 +696,7 @@ Result<std::vector<uint8_t>> ObjectSetWriter::bonus(uint64_t n) {
 }
 
 Result<void> ObjectSetWriter::setBonus(uint64_t n, std::span<const uint8_t> bonus) {
+    if (auto m = checkMutable(); !m) return m;
     auto o = allocatedObject(n);
     if (!o) return o.error();
     DnodeInfo& d = (*o)->d;
@@ -676,6 +717,7 @@ Result<dmu::DnodeInfo> ObjectSetWriter::info(uint64_t n) {
 }
 
 Result<void> ObjectSetWriter::setBlockSize(uint64_t n, uint32_t size) {
+    if (auto m = checkMutable(); !m) return m;
     auto o = allocatedObject(n);
     if (!o) return o.error();
     Obj& obj = **o;
@@ -718,13 +760,20 @@ BlockWriter::Params ObjectSetWriter::paramsFor(const DnodeInfo& d, unsigned leve
 }
 
 void ObjectSetWriter::kill(Obj* o, const BlockPointer& bp) {
-    if (bp.isHole() || bp.embedded) return;   // version 1 writes no embedded pointers
-    const uint64_t u = m_writer->chargedSize(bp);
+    if (bp.isHole()) return;
     const bool metadata = bp.level > 0 || format::objectTypeInfo(bp.type).metadata;
-    m_acct.used -= int64_t(u);   // S16 §5.9.1
-    m_acct.compressed -= int64_t(bp.psize);
-    m_acct.uncompressed -= int64_t(metadata ? bp.psize : bp.lsize);
-    if (o) o->d.used = o->d.used >= u ? o->d.used - u : 0;
+    if (bp.embedded) {
+        // S16 §5.9.1: no DVA, U = C = 0; X = lsize for data, 0 for metadata.
+        // Nothing is freed (S03 §10.4.2), but the kill handler still hears of
+        // it: embedded blocks go to deadlists like any other (S19).
+        if (!metadata) m_acct.uncompressed -= int64_t(bp.lsize);
+    } else {
+        const uint64_t u = m_writer->chargedSize(bp);
+        m_acct.used -= int64_t(u);   // S16 §5.9.1
+        m_acct.compressed -= int64_t(bp.psize);
+        m_acct.uncompressed -= int64_t(metadata ? bp.psize : bp.lsize);
+        if (o) o->d.used = o->d.used >= u ? o->d.used - u : 0;
+    }
     if (m_kill)
         m_kill(bp, m_txg);
     else
@@ -732,13 +781,40 @@ void ObjectSetWriter::kill(Obj* o, const BlockPointer& bp) {
 }
 
 void ObjectSetWriter::born(Obj* o, const BlockPointer& bp) {
-    if (bp.isHole() || bp.embedded) return;
+    if (bp.isHole()) return;
+    if (bp.embedded) {   // never written by this writer; counted as S16 §5.9.1 says
+        if (!(bp.level > 0 || format::objectTypeInfo(bp.type).metadata)) m_acct.uncompressed += int64_t(bp.lsize);
+        return;
+    }
     const uint64_t u = m_writer->chargedSize(bp);
     const bool metadata = bp.level > 0 || format::objectTypeInfo(bp.type).metadata;
     m_acct.used += int64_t(u);
     m_acct.compressed += int64_t(bp.psize);
     m_acct.uncompressed += int64_t(metadata ? bp.psize : bp.lsize);
     if (o) o->d.used += u;   // S10 §4.8: every block at every level
+}
+
+// The hole that takes the place of `old` in txg m_txg.
+//   - old is a hole: it stays as it was, birth included (the range was a
+//     hole before and is one now; S07 §4.6, "never written" or the txg it
+//     was freed in, or the birth inherited by rule 3).
+//   - hole_birth active and old's logical birth non-zero (S03 §10.4.1 rule 1,
+//     S07 §4.6): lsize, type and level of old, logical birth = m_txg, every
+//     other field 0.
+//   - otherwise: the all-zero hole.
+BlockPointer ObjectSetWriter::replacementHole(const BlockPointer& old, uint64_t fallbackLsize) const {
+    if (old.isHole()) return old;
+    if (!m_policy.holeBirth || old.logicalBirth == 0) return format::holeBlockPointer();
+    BlockPointer h = format::holeBlockPointer();
+    // An embedded pointer's lsize is in bytes (S07 §2.6); a hole's is in
+    // sectors.  Readers never depend on a hole's lsize (S07 §4.6).
+    const bool lsizeOk = old.lsize >= 512 && old.lsize % 512 == 0 && old.lsize <= format::kMaxBlockSize;
+    h.lsize = lsizeOk ? old.lsize : fallbackLsize;
+    h.type = old.type;
+    h.level = old.level;
+    h.logicalBirth = m_txg;
+    auto done = format::finishBlockPointer(h, m_order);
+    return done ? *done : format::holeBlockPointer();
 }
 
 Result<BlockPointer> ObjectSetWriter::writeNode(Obj* o, const Buffer& contents, BlockWriter::Params p,
@@ -750,6 +826,8 @@ Result<BlockPointer> ObjectSetWriter::writeNode(Obj* o, const Buffer& contents, 
         kill(o, old);
         born(o, r->bp);
     }
+    // Contents stored as nothing (all zeros, S07 §4.6): rule 1 for the hole.
+    if (r->bp.isHole()) return replacementHole(old, contents.size());
     return r->bp;
 }
 
@@ -766,7 +844,7 @@ bool ObjectSetWriter::changed(const Obj& o, unsigned level, uint64_t id) const {
 }
 
 Result<void> ObjectSetWriter::killSubtree(Obj& o, const BlockPointer& bp, unsigned level) {
-    if (bp.isHole() || bp.embedded) return {};
+    if (bp.isHole()) return {};   // embedded pointers (level 0) are killed below
     if (bp.level != level) return corrupt("object " + std::to_string(o.d.object) + ": block pointer level mismatch while freeing");
     if (level > 0) {
         auto blk = m_reader.read(bp);
@@ -788,7 +866,7 @@ Result<BlockPointer> ObjectSetWriter::syncNode(Obj& o, unsigned level, uint64_t 
         if (auto it = o.dirty.find(id); it != o.dirty.end()) return writeNode(&o, it->second, paramsFor(o.d, 0, old), old);
         if (o.freed.contains(id)) {   // punched: the block is killed, a hole takes its place
             kill(&o, old);
-            return format::holeBlockPointer();
+            return replacementHole(old, o.d.dataBlockSize);
         }
         return old;
     }
@@ -802,9 +880,10 @@ Result<BlockPointer> ObjectSetWriter::syncNode(Obj& o, unsigned level, uint64_t 
     auto firstDirty = o.dirty.lower_bound(lo);
     const bool dirtyInside = firstDirty != o.dirty.end() && firstDirty->first <= hi;
     if (pend == o.pending.end() && !dirtyInside && o.freed.covers(lo, hi)) {
-        // The whole span is punched (S10 §4.4: a hole covers all below it).
+        // The whole span is punched (S10 §4.4: a hole covers all below it;
+        // S03 §10.4.1 rule 2, second form: the hole carries the txg).
         if (auto k = killSubtree(o, old, level); !k) return k.error();
-        return format::holeBlockPointer();
+        return replacementHole(old, uint64_t(1) << o.d.indirectShift);
     }
 
     // The indirect block's current entries, in our byte order.
@@ -813,6 +892,18 @@ Result<BlockPointer> ObjectSetWriter::syncNode(Obj& o, unsigned level, uint64_t 
         contents = pend->second;
     } else if (old.isHole()) {
         contents.assign(size_t(1) << o.d.indirectShift, 0);
+        if (old.logicalBirth != 0) {
+            // S03 §10.4.1 rule 3: every child of a hole with birth b is a
+            // hole of birth b (lsize of the child level, the hole's type).
+            BlockPointer h = format::holeBlockPointer();
+            h.lsize = level == 1 ? o.d.dataBlockSize : (uint64_t(1) << o.d.indirectShift);
+            h.type = old.type;
+            h.level = uint8_t(level - 1);
+            h.logicalBirth = old.logicalBirth;
+            auto raw = format::encodeBlockPointer(h, m_order);
+            if (!raw) return raw.error();
+            for (size_t off = 0; off + kBp <= contents.size(); off += kBp) std::memcpy(contents.data() + off, raw->data(), kBp);
+        }
     } else {
         auto blk = cachedRead(o.d.object, level, id, old, o.d);
         if (!blk) return blk.error();
@@ -836,8 +927,20 @@ Result<BlockPointer> ObjectSetWriter::syncNode(Obj& o, unsigned level, uint64_t 
         if (!raw) return raw.error();
         std::memcpy(entry, raw->data(), kBp);
     }
+    // Built from a hole and still holes only, none newer than that hole: the
+    // range did not change, so the old hole stays (rule 3 is undone exactly).
+    if (pend == o.pending.end() && old.isHole()) {
+        bool holes = true;
+        for (size_t off = 0; holes && off + kBp <= contents.size(); off += kBp) {
+            auto c = format::decodeBlockPointer(std::span<const uint8_t, kBp>(contents.data() + off, kBp), m_order);
+            if (!c) return c.error();
+            holes = c->isHole() && c->logicalBirth <= old.logicalBirth;
+        }
+        if (holes) return old;
+    }
     // An indirect block of holes only is itself a hole (S10 §4.4); the block
-    // writer turns all-zero indirect blocks into holes.
+    // writer turns all-zero indirect blocks into holes.  Holes with births
+    // make it non-zero, and it is stored (S10 §4.4, S03 §10.4.1 rule 2).
     return writeNode(&o, contents, paramsFor(o.d, level, old), old);
 }
 
