@@ -1106,6 +1106,10 @@ Result<void> WritableVolume::write(uint64_t offset, std::span<const uint8_t> dat
     if (!d) return makeError(UZFS_ENOENT, "volume is gone");
     auto os = m_pool->objsetFor(*d);
     if (!os) return os.error();
+    // S13 §4.9: ordinary writes stop when only the slop would be left.  The
+    // unsynced data counts as taken (a rewrite may need new blocks too).
+    if (m_pool->availableBytes() < d->pendingBytes + data.size())
+        return makeError(UZFS_ENOSPC, "out of space");
     if (auto r = (*os)->write(1, offset, data); !r) return r;
     d->pendingBytes += data.size();
     if (d->pendingBytes >= kDirtyLimit) return m_pool->syncLocked();

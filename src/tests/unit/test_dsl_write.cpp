@@ -264,3 +264,47 @@ TEST(dsl_write_create_checks) {
     if (q) CHECK((*q)->exportPool().ok());
     dropRamDisks(disks);
 }
+
+TEST(dsl_write_out_of_space) {
+    // A volume larger than the pool: writes stop with ENOSPC before the slop
+    // is used, and what was written stays readable after export.
+    auto disks = ramDisks("nospc", 1, 192ULL << 20);
+    dsl::CreateOptions o;
+    o.name = "nospc";
+    o.tops = layout("stripe", disks);
+    auto p = dsl::WritablePool::create(o);
+    CHECK(p.ok());
+    if (!p) { dropRamDisks(disks); return; }
+    CHECK((*p)->createVolume("nospc/big", 512ULL << 20, 131072).ok());
+    auto vol = (*p)->openVolume("nospc/big", false);
+    CHECK(vol.ok());
+    std::vector<uint8_t> d(1 << 20);
+    uint64_t written = 0;
+    int code = 0;
+    for (uint64_t off = 0; off < (512ULL << 20); off += d.size()) {
+        for (size_t i = 0; i < d.size(); ++i) d[i] = uint8_t(off / d.size() + i * 7);
+        auto r = (*vol)->write(off, d);
+        if (!r) { code = r.error().code; break; }
+        written += d.size();
+        if (written % (16 << 20) == 0) CHECK((*vol)->flush().ok());
+    }
+    CHECK_EQ(code, int(UZFS_ENOSPC));
+    CHECK(written > (32ULL << 20));
+    CHECK((*vol)->flush().ok());
+    CHECK((*p)->availableBytes() < (8ULL << 20) + 0);
+    vol->reset();
+    CHECK((*p)->exportPool().ok());
+    auto v = openReadOnly(disks, "nospc");
+    if (v) {
+        auto r = v->openVolume("nospc/big");
+        CHECK(r.ok());
+        if (r) {
+            std::vector<uint8_t> got(1 << 20), want(1 << 20);
+            uint64_t last = written - want.size();
+            for (size_t i = 0; i < want.size(); ++i) want[i] = uint8_t(last / want.size() + i * 7);
+            CHECK((*r)->read(last, got).ok());
+            CHECK(got == want);
+        }
+    }
+    dropRamDisks(disks);
+}
