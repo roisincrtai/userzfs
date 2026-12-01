@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# covers: ZPOO-009 ZPOO-011 ZPOO-012 ZPOO-013 ZPOO-017 ZPOO-026 ZFS-004 ZFS-005
+# covers: ZPOO-009 ZPOO-011 ZPOO-012 ZPOO-013 ZPOO-017 ZPOO-026 ZFS-004 ZFS-005 ZFS-007 ZFS-008 ZFS-009
 #
 # write.sh — the write path through userzfsd (milestone M3): zpool create
 # (stripe, mirror, raidz), zfs create -V, export and read-write re-import,
@@ -56,11 +56,31 @@ expect "zfs list volumes" 0 c zfs list -H -p -o name,type,volsize,volblocksize -
 contains "ws/vol 32 MiB" $'ws/vol\tvolume\t33554432\t16384'
 contains "wm/vol 8K blocks" $'wm/vol\tvolume\t16777216\t8192'
 contains "wr/vol 128K blocks" $'wr/vol\tvolume\t33554432\t131072'
+# Snapshots, clones, rollback, recursive destroy.
+expect "zfs create -V for snapshots" 0 c zfs create -V 8M ws/sv
+expect "zfs snapshot" 0 c zfs snapshot ws/sv@one
+expect "zfs snap (alias) of two names" 0 c zfs snap ws/sv@two
+expect "zfs snapshot of an existing name" 1 c zfs snapshot ws/sv@one
+expect "zfs list -t snapshot" 0 c zfs list -H -o name -t snapshot
+contains "snapshot one listed" "ws/sv@one"
+contains "snapshot two listed" "ws/sv@two"
+expect "zfs clone" 0 c zfs clone ws/sv@one ws/svclone
+expect "zfs get origin of the clone" 0 c zfs get -H -o value origin ws/svclone
+contains "clone origin" "ws/sv@one"
+expect "destroying a snapshot with a clone is refused" 1 c zfs destroy ws/sv@one
+expect "zfs rollback to a non-newest snapshot is refused" 1 c zfs rollback ws/sv@one
+expect "zfs rollback to the newest" 0 c zfs rollback ws/sv@two
+expect "zfs destroy of the clone" 0 c zfs destroy ws/svclone
+expect "zfs rollback -r" 0 c zfs rollback -r ws/sv@one
+expect "rollback -r destroyed the newer snapshot" 0 c zfs list -H -o name -t snapshot
+if [[ "$OUT" != *"ws/sv@two"* ]]; then ok "ws/sv@two gone"; else bad "ws/sv@two gone" "$OUT"; fi
+expect "zfs snapshot again" 0 c zfs snapshot ws/sv@three
+expect "zfs destroy of a volume with snapshots needs -r" 1 c zfs destroy ws/sv
+expect "zfs destroy -r" 0 c zfs destroy -r ws/sv
 expect "zfs create -V scratch" 0 c zfs create -V 8M ws/scratch
 expect "zfs destroy of a volume" 0 c zfs destroy ws/scratch
 expect "zfs destroy of a missing volume" 1 c zfs destroy ws/scratch
 expect "zfs destroy of the root dataset is refused" 1 c zfs destroy ws
-expect "zfs destroy -r (not yet)" 1 c zfs destroy -r ws/vol
 expect "scratch gone from zfs list" 0 c zfs list -H -o name -r ws
 if [[ "$OUT" != *scratch* ]]; then ok "destroyed volume not listed"; else bad "destroyed volume not listed" "$OUT"; fi
 mkdir -p "$DEV/wd"; c mkfile 128M "$DEV/wd/d0.img" > /dev/null

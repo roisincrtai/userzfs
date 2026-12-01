@@ -121,8 +121,11 @@ userzfsd (`zpool create`, `zfs create -V`, NBD writes) and keeps its images
 when `WRITTEN_OUT` is set. `src/tests/golden/check-written.sh` runs in the
 `zfs-ref` guest (stock OpenZFS 2.2.2) on each pool: `zdb -bcc` (every block
 read and verified, "No leaks"), import without mounts, scrub (nothing
-repaired, healthy), volume SHA-256 against what userzfs wrote, a native
-write into a volume, export, `zdb -bcc` again. `mkpool --reopen` then
+repaired, healthy), volume and snapshot SHA-256 against what userzfs wrote,
+a native write into a volume (with `sync=disabled`: an intent log left in a
+dataset that is destroyed later shows a 4 KiB zdb "leak" even in pools made
+by stock ZFS alone), export, `zdb -bcc` again, then native destroys of every
+clone and snapshot and a third `zdb -bcc`. `mkpool --reopen` then
 imports the natively written pools read-write with libuserzfs (processing
 the frees native ZFS left in `sync_bplist`), writes more, and the check runs
 a second time.
@@ -134,6 +137,7 @@ a second time.
 | mkpool with lzjb metadata and a filled volume destroyed before export | stripe, mirror, raidz1 | pass (no leaks: the freed space is back in the space maps) |
 | `write.sh` through userzfsd | stripe, mirror, raidz2 at ashift 12; NBD-written data | pass |
 | native pools whose volume has snapshots (`make-native-snap.sh`), head rewritten by libuserzfs | stripe, raidz1 | pass: snapshots unchanged, killed blocks in the deadlist, no leaks |
+| `mkpool --snap`: snapshots, rollback, a clone with its own snapshot, snapshot destroys (DSL identities checked by libuserzfs) | stripe, mirror, raidz1 | pass: every volume, clone and snapshot SHA-256 matches natively; native ZFS then destroys every clone and snapshot over libuserzfs's deadlists and zdb finds no leaks |
 | raw block devices in `uzfs-linux` (`linux-write-*.sh`) | raidz1 of four disks; ext4 written by open-iscsi, data by the kernel NBD client (16/16 client checks) | pass (disk leaves imported natively through loop devices) |
 
 ## Crash consistency (`userzfs_stress`)

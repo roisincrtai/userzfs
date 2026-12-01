@@ -76,6 +76,9 @@ for d in "$DIR"/*/; do
             udevadm settle 2>/dev/null
             while read -r sum vol; do
                 [[ -n "$vol" ]] || continue
+                if [[ "$vol" == *@* ]]; then   # snapshot devices appear with snapdev=visible
+                    zfs set snapdev=visible "${vol%@*}" 2>> "$log"; udevadm settle 2>/dev/null
+                fi
                 for _ in $(seq 1 50); do [[ -e /dev/zvol/$vol ]] && break; sleep 0.2; done
                 got=$(sha256sum < "/dev/zvol/$vol" | cut -d' ' -f1)
                 echo "== sha256 $vol $got (userzfs: $sum)" >> "$log"
@@ -83,19 +86,41 @@ for d in "$DIR"/*/; do
             done < "$DIR/$p.sha"
             # Native ZFS writes into the first volume, so the next userzfs
             # import sees a pool written by both.
-            first=$(awk 'NR==1{print $2}' "$DIR/$p.sha")
+            first=$(awk '$2 !~ /@/ {print $2; exit}' "$DIR/$p.sha")
             if [[ -n "$first" && -e /dev/zvol/$first ]]; then
+                # No intent log: a written dataset that is destroyed later
+                # leaves a 4 KiB zdb "leak" even in pools made by stock ZFS alone.
+                zfs set sync=disabled "$first" >> "$log" 2>&1
                 dd if=/dev/urandom of="/dev/zvol/$first" bs=64k count=16 seek=3 conv=notrunc status=none
                 sync
             fi
         fi
         zpool export "$p" >> "$log" 2>&1 || fail+=("export failed")
-        drop_loops
         {
             echo "== zdb -bcc (after native writes)"
             zdb -e -p "$img" -bcc "$p" 2>&1
         } >> "$log" 2>&1 || fail+=("zdb after native writes")
         [[ $(grep -c "No leaks (block sum matches space maps exactly)" "$log") -eq 2 ]] || fail+=("zdb leak check after native writes")
+        # Native ZFS destroys every snapshot (and so every clone first): its
+        # destroys walk the deadlists libuserzfs wrote.
+        if zpool import -N -d "$src" "$p" >> "$log" 2>&1; then
+            for c in $(zfs list -H -o name,origin -t volume,filesystem -r "$p" | awk '$2 != "-" {print $1}'); do
+                zfs destroy -r "$c" >> "$log" 2>&1 || fail+=("native destroy of clone $c")
+            done
+            for s in $(zfs list -H -o name -t snapshot -r "$p"); do
+                zfs destroy "$s" >> "$log" 2>&1 || fail+=("native destroy of $s")
+            done
+            zpool sync "$p"; sleep 1; zpool sync "$p"
+            zpool export "$p" >> "$log" 2>&1 || fail+=("export after native destroys")
+            {
+                echo "== zdb -bcc (after native snapshot destroys)"
+                zdb -e -p "$img" -bcc "$p" 2>&1
+            } >> "$log" 2>&1 || fail+=("zdb after native destroys")
+            [[ $(grep -c "No leaks (block sum matches space maps exactly)" "$log") -eq 3 ]] || fail+=("zdb leak check after native destroys")
+        else
+            fail+=("re-import for native destroys")
+        fi
+        drop_loops
         # Keep the natively written images for the reverse check.
         mkdir -p "$DIR/native/$p"
         cp --sparse=always "$img"/*.img "$DIR/native/$p/"

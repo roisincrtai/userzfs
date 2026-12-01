@@ -145,7 +145,10 @@ Served today (milestones M1–M3; `userzfsd/pools.cpp`):
 | `zpool get` | `prop,…\|all` | size, health, guid, version, readonly, txg |
 | `zfs list` | `-H`, `-p`, `-r`, `-d`, `-t`, `-o` | name, type, used, refer, volsize, volblocksize, origin, guid, creation, … |
 | `zfs get` | `prop,…\|all`, `-H`, `-p`, `-r` | the properties M1 can report; source `-` |
-| `zfs destroy` | `-f`, `pool/volume` | volumes without snapshots, in one txg; refused while the volume is served |
+| `zfs destroy` | `-f`, `-r`, `pool/volume`, `ds@snap[,snap…]` | volumes and clones (with `-r` their snapshots first, newest first), snapshots without clones or holds; refused while served |
+| `zfs snapshot` | `ds@name`…, `-o` (ignored) | one txg per snapshot; `-r` not yet |
+| `zfs rollback` | `-r`, `ds@snap` | to the newest snapshot (`-r` destroys newer ones first) |
+| `zfs clone` | `-p`, `snap target` | a volume snapshot gives a volume clone |
 | `zfs create -V` | `size`, `-b size`, `-o volblocksize=size`, `-s` | volumes (sparse: no refreservation yet); filesystems are refused until the ZPL exists |
 
 Pools named in `pools:` with `import: true` are imported at startup,

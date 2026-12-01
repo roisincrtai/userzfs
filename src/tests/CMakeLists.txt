@@ -24,6 +24,7 @@ add_executable(userzfs_unit_tests
     unit/test_pool_write.cpp
     unit/test_dsl_write.cpp
     unit/test_crash.cpp
+    unit/test_snapshot.cpp
     ${PROJECT_SOURCE_DIR}/src/userzfsd/config.cpp
 )
 target_include_directories(userzfs_unit_tests PRIVATE

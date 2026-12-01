@@ -261,7 +261,19 @@ Result<uint64_t> WritablePool::newDataset(uint64_t dirObj, uint64_t originSnap, 
         d2->origin = originSnap;
         d = d2;
     }
-    auto dl = newDeadlist(originSnap != 0);
+    Result<uint64_t> dl = uint64_t(0);
+    if (originSnap) {
+        // S19 §5.3: an empty entry for every key of the origin head's deadlist below O.creation.
+        auto o = ds(originSnap);
+        if (!o) return o.error();
+        auto od = dir(o->directory);
+        if (!od) return od.error();
+        auto oh = ds(od->headDataset);
+        if (!oh) return oh.error();
+        dl = Deadlist(*m_mos, oh->deadlist).cloneUpTo(o->creationTxg);
+    } else {
+        dl = newDeadlist(false);
+    }
     if (!dl) return dl.error();
     h.deadlist = *dl;
     if (auto r = putDs(*obj, h); !r) return r.error();
@@ -833,10 +845,12 @@ Result<void> WritablePool::destroyPool() {
     return {};
 }
 
-Result<void> WritablePool::collectTree(const format::BlockPointer& bp, std::vector<format::BlockPointer>& out) {
+Result<void> WritablePool::collectTree(const format::BlockPointer& bp, std::vector<format::BlockPointer>& out, uint64_t minBirth) {
     if (bp.isHole() || bp.embedded) return {};
+    // A subtree is never younger than its parent (S07 §5): skip older ones.
+    if (bp.logicalBirth <= minBirth) return {};
     if (bp.isGang()) return makeError(UZFS_ENOTSUP, "freeing gang blocks is not supported yet");
-    out.push_back(bp);
+    if (allocBirth(bp) > minBirth) out.push_back(bp);
     const bool walkData = bp.level > 0 || bp.type == format::objtype::kDnode || bp.type == format::objtype::kObjset;
     if (!walkData) return {};
     auto data = m_blocks->read(bp);
@@ -845,16 +859,16 @@ Result<void> WritablePool::collectTree(const format::BlockPointer& bp, std::vect
     auto childBps = [&](const dmu::DnodeInfo& d) -> Result<void> {
         if (!d.allocated()) return {};
         for (const auto& c : d.blkptr)
-            if (auto r = collectTree(c, out); !r) return r;
+            if (auto r = collectTree(c, out, minBirth); !r) return r;
         if (d.spill)
-            if (auto r = collectTree(*d.spill, out); !r) return r;
+            if (auto r = collectTree(*d.spill, out, minBirth); !r) return r;
         return {};
     };
     if (bp.level > 0) {
         for (size_t off = 0; off + format::kBlockPointerSize <= b.size(); off += format::kBlockPointerSize) {
             auto c = format::decodeBlockPointer(std::span<const uint8_t, format::kBlockPointerSize>(b.data() + off, format::kBlockPointerSize), data->order);
             if (!c) return c.error();
-            if (auto r = collectTree(*c, out); !r) return r;
+            if (auto r = collectTree(*c, out, minBirth); !r) return r;
         }
         return {};
     }
@@ -887,13 +901,12 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
     Dataset* d = findDataset(name);
     if (!d) return makeError(UZFS_ENOENT, "dataset does not exist: " + name);
-    if (d->snapshot) return makeError(UZFS_ENOTSUP, "destroying snapshots is not supported yet");
+    if (d->snapshot) return makeError(UZFS_EINVAL, name + " is a snapshot");
     if (d->objsetType != dmu::kObjsetTypeZvol) return makeError(UZFS_ENOTSUP, "only volumes can be destroyed so far");
     for (auto& [n, o] : m_datasets)
         if (n.rfind(name + "@", 0) == 0) return makeError(UZFS_EBUSY, name + " has snapshots");
     auto pre = ds(d->dsObj);
     if (!pre) return pre.error();
-    if (pre->prevSnap != m_originSnap) return makeError(UZFS_ENOTSUP, "destroying clones is not supported yet");
     // Everything written so far is committed first; the volume's tree is then
     // released in one txg together with its DSL objects.
     if (auto r = syncLocked(); !r) return r;
@@ -903,8 +916,9 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     if (!h) return h.error();
     auto e = dir(d->dirObj);
     if (!e) return e.error();
+    // Only blocks born after the previous snapshot (the origin) belong to the head.
     std::vector<format::BlockPointer> blocks;
-    if (auto r = collectTree(h->rootBp, blocks); !r) return r;
+    if (auto r = collectTree(h->rootBp, blocks, h->prevSnapTxg); !r) return r;
     for (const auto& bp : blocks) m_writer->free(bp, t);
     // The directory's space leaves its ancestors (S16 §5.9.3 case A for every block).
     if (auto r = chargeDirectory(d->dirObj, -int64_t(e->used), -int64_t(e->compressed), -int64_t(e->uncompressed), true); !r)
@@ -918,16 +932,9 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     if (auto r = putDs(h->prevSnap, *o); !r) return r;
     if (auto od = dir(o->directory); od && od->clones)
         if (auto r = zap::ZapWriter(*m_mos, od->clones).remove(hexKey(d->dsObj)); !r) return r;
-    // The deadlist and its (empty) entry bpobjs.
-    std::vector<uint64_t> bpobjs;
-    if (auto r = zapForEach(h->deadlist, [&](const std::string&, uint64_t v) { bpobjs.push_back(v); }); !r) return r;
-    for (uint64_t b : bpobjs) {
-        auto bb = m_mos->bonus(b);
-        if (bb && bb->size() >= 8 && load64(bb->data(), m_mos->order()) != 0)
-            return makeError(UZFS_ENOTSUP, "deadlist of " + name + " is not empty");
-        if (auto r = m_mos->destroyObject(b); !r) return r;
-    }
-    for (uint64_t obj : {h->deadlist, h->snapMap, e->childMap, e->props, e->delegations, e->clones, d->dsObj})
+    // dl(H) holds only blocks the origin still references: freed without freeing them.
+    if (auto r = Deadlist(*m_mos, h->deadlist).destroy(); !r) return r;
+    for (uint64_t obj : {h->snapMap, e->childMap, e->props, e->delegations, e->clones, d->dsObj})
         if (obj)
             if (auto r = m_mos->destroyObject(obj); !r) return r;
     auto parent = dir(e->parent);
@@ -938,6 +945,414 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     m_datasets.erase(name);
     m_adminDirty = true;
     return syncLocked();
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots, rollback, clones (S18 §6.10–6.15, S19 §5.5–5.6)
+
+Result<void> WritablePool::createSnapshot(const std::string& name) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    auto at = name.find('@');
+    if (at == std::string::npos) return makeError(UZFS_EINVAL, "snapshot names have the form dataset@name");
+    const std::string head = name.substr(0, at), snap = name.substr(at + 1);
+    if (name.size() > 255) return makeError(UZFS_EINVAL, "name too long");
+    if (snap.empty() || snap.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.: ") != std::string::npos ||
+        snap[0] == '$')
+        return makeError(UZFS_EINVAL, "invalid snapshot name '" + snap + "'");
+    Dataset* d = findDataset(head);
+    if (!d || d->snapshot) return makeError(UZFS_ENOENT, "dataset does not exist: " + head);
+    if (findDataset(name)) return makeError(UZFS_EEXIST, "snapshot already exists: " + name);
+    // The head's writes are committed first (§6.10.2): the snapshot txg then
+    // follows every block of the head, and the head was not created in it.
+    if (auto r = syncLocked(); !r) return r;
+    const uint64_t t = m_openTxg;
+    auto h = ds(d->dsObj);
+    if (!h) return h.error();
+    if (h->flags & kDsFlagInconsistent) return makeError(UZFS_EBUSY, head + " is inconsistent");
+    if (h->prevSnapTxg >= t || h->creationTxg >= t) return makeError(UZFS_EBUSY, "try again in the next txg");
+    const uint64_t P = h->prevSnap, p = h->prevSnapTxg;
+    auto sObj = m_mos->createObject(kTypeDslDataset, kMetaBlock, kTypeDslDataset, kDatasetRecordSize);
+    if (!sObj) return sObj.error();
+    DatasetRecord s;
+    s.directory = d->dirObj;
+    s.prevSnap = P;
+    s.prevSnapTxg = p;
+    s.nextSnap = d->dsObj;
+    s.children = 1;
+    s.creationTime = now();
+    s.creationTxg = t;
+    s.deadlist = h->deadlist;   // moves to S (S19 §5.5 step 1)
+    s.referenced = h->referenced;
+    s.compressed = h->compressed;
+    s.uncompressed = h->uncompressed;
+    s.unique = 0;
+    s.fsid = randomGuid() & ((uint64_t(1) << 56) - 1);
+    s.guid = randomGuid();
+    s.flags = h->flags;
+    s.rootBp = h->rootBp;
+    if (auto r = putDs(*sObj, s); !r) return r;
+    // H: a new deadlist (clone of the old one plus key p), previous snapshot S.
+    auto ndl = Deadlist(*m_mos, h->deadlist).cloneUpTo(UINT64_MAX);
+    if (!ndl) return ndl.error();
+    if (auto r = Deadlist(*m_mos, *ndl).addKey(p); !r) return r;
+    h->deadlist = *ndl;
+    h->prevSnap = *sObj;
+    h->prevSnapTxg = t;
+    h->unique = 0;
+    h->flags |= kDsFlagUniqueAccurate;
+    if (auto r = putDs(d->dsObj, *h); !r) return r;
+    if (auto r = zap::ZapWriter(*m_mos, h->snapMap).setUint64(snap, *sObj); !r) return r;
+    // The previous snapshot (§6.10.5).
+    if (P) {
+        auto pr = ds(P);
+        if (!pr) return pr.error();
+        if (pr->nextSnap == d->dsObj) {
+            pr->nextSnap = *sObj;
+            if (auto r = putDs(P, *pr); !r) return r;
+        } else if (pr->nextClones) {
+            zap::ZapWriter z(*m_mos, pr->nextClones);
+            if (auto r = z.remove(hexKey(d->dsObj)); !r && r.error().code != UZFS_ENOENT) return r;
+            if (auto r = z.setUint64(hexKey(*sObj), *sObj); !r) return r;
+        }
+    }
+    auto e = std::make_unique<Dataset>();
+    e->name = name;
+    e->dirObj = d->dirObj;
+    e->dsObj = *sObj;
+    e->snapshot = true;
+    e->objsetType = d->objsetType;
+    m_datasets[name] = std::move(e);
+    m_adminDirty = true;
+    return syncLocked();
+}
+
+Result<void> WritablePool::removeKeyFromClones(uint64_t dirObj, uint64_t key, uint64_t afterTxg) {
+    // S19 §5.6 step 7: clone heads whose origin was created after `afterTxg`.
+    auto dr = dir(dirObj);
+    if (!dr) return dr.error();
+    if (!dr->clones) return {};
+    std::vector<uint64_t> heads;
+    if (auto r = zapForEach(dr->clones, [&](const std::string&, uint64_t v) { heads.push_back(v); }); !r) return r;
+    for (uint64_t c : heads) {
+        auto cr = ds(c);
+        if (!cr) return cr.error();
+        auto cd = dir(cr->directory);
+        if (!cd) return cd.error();
+        auto origin = ds(cd->origin);
+        if (!origin) return origin.error();
+        if (origin->creationTxg <= afterTxg) continue;
+        Deadlist cdl(*m_mos, cr->deadlist);
+        auto keys = cdl.keys();
+        if (!keys) return keys.error();
+        if (keys->count(key))
+            if (auto r = cdl.removeKey(key); !r) return r;
+        if (auto r = removeKeyFromClones(cr->directory, key, afterTxg); !r) return r;
+    }
+    return {};
+}
+
+Result<void> WritablePool::destroySnapshot(const std::string& name) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    Dataset* d = findDataset(name);
+    if (!d || !d->snapshot) return makeError(UZFS_ENOENT, "snapshot does not exist: " + name);
+    if (auto r = syncLocked(); !r) return r;
+    auto S = ds(d->dsObj);
+    if (!S) return S.error();
+    if (S->children > 1) return makeError(UZFS_EBUSY, name + " has clones");
+    if (S->userHolds) {
+        uint64_t holds = 0;
+        if (auto r = zapForEach(S->userHolds, [&](const std::string&, uint64_t) { ++holds; }); !r) return r;
+        if (holds) return makeError(UZFS_EBUSY, name + " has user holds");
+    }
+    const uint64_t sObj = d->dsObj, P = S->prevSnap, p = S->prevSnapTxg, c = S->creationTxg, N = S->nextSnap;
+    auto Dd = dir(S->directory);
+    if (!Dd) return Dd.error();
+    const uint64_t H = Dd->headDataset;
+    auto n = ds(N);
+    if (!n) return n.error();
+    bool afterBranch = false;
+    DatasetRecord pr;
+    if (P) {
+        auto x = ds(P);
+        if (!x) return x.error();
+        pr = *x;
+        afterBranch = pr.nextSnap != sObj;
+    }
+    // Step 1.
+    n->prevSnap = P;
+    n->prevSnapTxg = p;
+    Deadlist dlN(*m_mos, n->deadlist);
+    // Step 2.
+    if (P && !afterBranch) {
+        auto sp = dlN.space(pr.prevSnapTxg, p);
+        if (!sp) return sp.error();
+        pr.unique += uint64_t(sp->used);
+    }
+    // Step 3: blocks born only in S, killed between S and N.
+    auto F = dlN.space(p, UINT64_MAX);
+    if (!F) return F.error();
+    if (auto r = chargeDirectory(S->directory, -F->used, -F->comp, -F->uncomp, false); !r) return r;
+    if (F->used) {
+        auto dr = dir(S->directory);
+        if (!dr) return dr.error();
+        if (dr->flags & kDirFlagUsedBreakdown) dr->breakdown[kUsedBySnapshots] -= uint64_t(F->used);
+        if (auto r = putDir(S->directory, *dr); !r) return r;
+    }
+    // Step 4: into free_bpobj, charged to $FREE.
+    auto moved = dlN.moveToBpobj(p, m_freeBpobj);
+    if (!moved) return moved.error();
+    if (!moved->zero() && m_freeDir)
+        if (auto r = chargeDirectory(m_freeDir, moved->used, moved->comp, moved->uncomp, true); !r) return r;
+    // Step 5.
+    if (auto r = dlN.mergeFrom(S->deadlist); !r) return r;
+    if (auto r = Deadlist(*m_mos, S->deadlist).destroy(); !r) return r;
+    // Step 1 (links) and step 2 (P.unique) written.
+    if (P) {
+        if (afterBranch) {
+            if (pr.nextClones) {
+                zap::ZapWriter z(*m_mos, pr.nextClones);
+                if (auto r = z.remove(hexKey(sObj)); !r && r.error().code != UZFS_ENOENT) return r;
+                if (auto r = z.setUint64(hexKey(N), N); !r) return r;
+            }
+        } else {
+            pr.nextSnap = N;
+        }
+        if (auto r = putDs(P, pr); !r) return r;
+    }
+    if (auto r = putDs(N, *n); !r) return r;
+    // Step 7.
+    if (auto r = removeKeyFromClones(S->directory, c, c); !r) return r;
+    if (N != H) {
+        // Step 8: N is a snapshot.
+        n = ds(N);
+        if (!n) return n.error();
+        auto n2 = ds(n->nextSnap);
+        if (!n2) return n2.error();
+        auto sp = Deadlist(*m_mos, n2->deadlist).space(p, c);
+        if (!sp) return sp.error();
+        n->unique += uint64_t(sp->used);
+        if (auto r = putDs(N, *n); !r) return r;
+        auto h = ds(H);
+        if (!h) return h.error();
+        Deadlist hdl(*m_mos, h->deadlist);
+        auto keys = hdl.keys();
+        if (!keys) return keys.error();
+        if (keys->count(c))
+            if (auto r = hdl.removeKey(c); !r) return r;
+    } else {
+        // Step 9: N is the head.
+        auto h = ds(H);
+        if (!h) return h.error();
+        auto hdr = Deadlist(*m_mos, h->deadlist).header();
+        if (!hdr) return hdr.error();
+        uint64_t rp = 0;
+        if (P) {
+            auto x = ds(P);
+            if (!x) return x.error();
+            rp = x->referenced;
+        }
+        h->unique = h->referenced - (rp - uint64_t(hdr->used));
+        if (auto r = putDs(H, *h); !r) return r;
+    }
+    // §6.12.3 steps 4 and 6.
+    auto h = ds(H);
+    if (!h) return h.error();
+    const std::string snapName = name.substr(name.find('@') + 1);
+    if (auto r = zap::ZapWriter(*m_mos, h->snapMap).remove(snapName); !r) return r;
+    for (uint64_t obj : {S->nextClones, S->snapProps, S->userHolds, sObj})
+        if (obj)
+            if (auto r = m_mos->destroyObject(obj); !r) return r;
+    m_datasets.erase(name);
+    m_adminDirty = true;
+    return syncLocked();
+}
+
+Result<void> WritablePool::rollback(const std::string& snapshot) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    auto at = snapshot.find('@');
+    if (at == std::string::npos) return makeError(UZFS_EINVAL, "rollback needs a snapshot name");
+    Dataset* d = findDataset(snapshot.substr(0, at));
+    Dataset* sd = findDataset(snapshot);
+    if (!d || !sd || !sd->snapshot) return makeError(UZFS_ENOENT, "snapshot does not exist: " + snapshot);
+    if (auto r = syncLocked(); !r) return r;
+    auto h = ds(d->dsObj);
+    if (!h) return h.error();
+    if (h->prevSnap != sd->dsObj) return makeError(UZFS_EEXIST, snapshot + " is not the most recent snapshot (destroy the newer ones first, zfs rollback -r)");
+    auto S = ds(sd->dsObj);
+    if (!S) return S.error();
+    if (S->creationTxg < 4) return makeError(UZFS_EINVAL, "cannot roll back to " + snapshot);
+    const uint64_t t = m_openTxg;
+    d->os.reset();
+    auto dr = dir(d->dirObj);
+    if (!dr) return dr.error();
+    uint64_t o = 0;
+    if (dr->origin && dr->origin != m_originSnap)
+        if (auto x = ds(dr->origin)) o = x->creationTxg;
+    Deadlist old(*m_mos, h->deadlist);
+    auto e = old.space(o, UINT64_MAX);
+    if (!e) return e.error();
+    // Blocks born after S are released (freed: no async_destroy).
+    std::vector<format::BlockPointer> blocks;
+    if (auto r = collectTree(h->rootBp, blocks, S->creationTxg); !r) return r;
+    SpaceTotals released;
+    for (const auto& bp : blocks) {
+        released += blockSpace(bp, *m_writer);
+        m_writer->free(bp, t);
+    }
+    auto ndl = old.cloneUpTo(S->creationTxg);
+    if (!ndl) return ndl.error();
+    if (auto r = old.destroy(); !r) return r;
+    h->deadlist = *ndl;
+    h->rootBp = S->rootBp;
+    h->referenced = S->referenced;
+    h->compressed = S->compressed;
+    h->uncompressed = S->uncompressed;
+    h->unique = 0;
+    if (auto r = putDs(d->dsObj, *h); !r) return r;
+    if (S->nextSnap == d->dsObj && S->unique) {
+        S->unique = 0;
+        if (auto r = putDs(sd->dsObj, *S); !r) return r;
+    }
+    // D: used −= u (no refreservation); breakdown[0] −u +e; breakdown[1] −e.
+    if (auto r = chargeDirectory(d->dirObj, -released.used, -released.comp, -released.uncomp, true); !r) return r;
+    if (e->used) {
+        auto d2 = dir(d->dirObj);
+        if (!d2) return d2.error();
+        if (d2->flags & kDirFlagUsedBreakdown) {
+            d2->breakdown[kUsedByDataset] += uint64_t(e->used);
+            d2->breakdown[kUsedBySnapshots] -= uint64_t(e->used);
+            if (auto r = putDir(d->dirObj, *d2); !r) return r;
+        }
+    }
+    m_adminDirty = true;
+    return syncLocked();
+}
+
+Result<void> WritablePool::cloneSnapshot(const std::string& snapshot, const std::string& target) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    Dataset* sd = findDataset(snapshot);
+    if (!sd || !sd->snapshot) return makeError(UZFS_ENOENT, "snapshot does not exist: " + snapshot);
+    if (target.find('@') != std::string::npos || target.size() > 255) return makeError(UZFS_EINVAL, "invalid clone name");
+    auto slash = target.rfind('/');
+    if (slash == std::string::npos) return makeError(UZFS_EINVAL, "clone name must be pool/name");
+    const std::string parentName = target.substr(0, slash), leaf = target.substr(slash + 1);
+    if (!validComponent(leaf)) return makeError(UZFS_EINVAL, "invalid dataset name '" + leaf + "'");
+    if (findDataset(target)) return makeError(UZFS_EEXIST, "dataset already exists");
+    if (target.substr(0, target.find('/')) != m_name) return makeError(UZFS_EINVAL, "clones must be in the same pool");
+    Dataset* parent = findDataset(parentName);
+    if (!parent || parent->snapshot) return makeError(UZFS_ENOENT, "parent does not exist");
+    if (parent->objsetType != dmu::kObjsetTypeZfs) return makeError(UZFS_EINVAL, "parent is not a filesystem");
+    if (auto r = syncLocked(); !r) return r;
+    auto eDir = newDirectory(parent->dirObj, leaf);
+    if (!eDir) return eDir.error();
+    auto k = newDataset(*eDir, sd->dsObj, m_openTxg);
+    if (!k) return k.error();
+    auto entry = std::make_unique<Dataset>();
+    entry->name = target;
+    entry->dirObj = *eDir;
+    entry->dsObj = *k;
+    entry->objsetType = sd->objsetType;
+    m_datasets[target] = std::move(entry);
+    m_adminDirty = true;
+    return syncLocked();
+}
+
+Result<std::vector<std::string>> WritablePool::checkInvariants() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (auto r = syncLocked(); !r) return r.error();
+    std::vector<std::string> bad;
+    auto fail = [&](const std::string& m) { bad.push_back(m); };
+    auto bpobjTotals = [&](uint64_t obj) -> Result<SpaceTotals> {
+        auto h = Bpobj(*m_mos, obj).header();
+        if (!h) return h.error();
+        return h->totals;
+    };
+    // Deadlist header = Σ entry bpobj totals.
+    auto checkDeadlist = [&](uint64_t dl, const std::string& who) -> Result<void> {
+        Deadlist d(*m_mos, dl);
+        auto hdr = d.header();
+        if (!hdr) return hdr.error();
+        auto all = d.space(0, UINT64_MAX);
+        if (!all) return all.error();
+        if (hdr->used != all->used || hdr->comp != all->comp || hdr->uncomp != all->uncomp)
+            fail(who + ": deadlist header " + std::to_string(hdr->used) + " != entries " + std::to_string(all->used));
+        return {};
+    };
+    std::function<Result<uint64_t>(uint64_t, const std::string&)> walk = [&](uint64_t dirObj, const std::string& name) -> Result<uint64_t> {
+        auto D = dir(dirObj);
+        if (!D) return D.error();
+        uint64_t childUsed = 0;
+        std::vector<std::pair<std::string, uint64_t>> kids;
+        if (auto r = zapForEach(D->childMap, [&](const std::string& n, uint64_t v) { kids.emplace_back(n, v); }); !r) return r.error();
+        for (auto& [kn, ko] : kids) {
+            auto u = walk(ko, name + "/" + kn);
+            if (!u) return u.error();
+            childUsed += *u;
+        }
+        if (D->flags & kDirFlagUsedBreakdown) {
+            uint64_t sum = 0;
+            for (uint64_t b : D->breakdown) sum += b;
+            if (sum != D->used) fail(name + ": used " + std::to_string(D->used) + " != breakdown sum " + std::to_string(sum));
+            if (D->breakdown[kUsedByChildren] != childUsed)
+                fail(name + ": usedbychildren " + std::to_string(D->breakdown[kUsedByChildren]) + " != children used " + std::to_string(childUsed));
+        }
+        if (D->headDataset) {
+            uint64_t o = 0;
+            const bool clone = D->origin && D->origin != m_originSnap;
+            if (clone)
+                if (auto x = ds(D->origin)) o = x->creationTxg;
+            auto H = ds(D->headDataset);
+            if (!H) return H.error();
+            if (auto r = checkDeadlist(H->deadlist, name); !r) return r.error();
+            auto hdl = Deadlist(*m_mos, H->deadlist).header();
+            if (!hdl) return hdl.error();
+            uint64_t pref = 0;
+            if (H->prevSnap)
+                if (auto x = ds(H->prevSnap)) pref = x->referenced;
+            if ((H->flags & kDsFlagUniqueAccurate) && H->unique != H->referenced - (pref - uint64_t(hdl->used)))
+                fail(name + ": head unique " + std::to_string(H->unique) + " != " +
+                     std::to_string(H->referenced - (pref - uint64_t(hdl->used))));
+            if (!clone && (D->flags & kDirFlagUsedBreakdown) && name.find('$') == std::string::npos &&
+                D->breakdown[kUsedByDataset] != H->referenced)
+                fail(name + ": usedbydataset " + std::to_string(D->breakdown[kUsedByDataset]) + " != referenced " + std::to_string(H->referenced));
+            // Snapshots: unique, deadlists, and D.breakdown[1].
+            auto snapSpace = Deadlist(*m_mos, H->deadlist).space(o, UINT64_MAX);
+            if (!snapSpace) return snapSpace.error();
+            uint64_t bySnaps = uint64_t(snapSpace->used);
+            uint64_t sObj = H->prevSnap;
+            while (sObj && sObj != m_originSnap) {
+                auto S = ds(sObj);
+                if (!S) return S.error();
+                if (S->directory != dirObj) break;
+                if (auto r = checkDeadlist(S->deadlist, name + "@" + std::to_string(sObj)); !r) return r.error();
+                auto N = ds(S->nextSnap);
+                if (!N) return N.error();
+                auto su = Deadlist(*m_mos, N->deadlist).space(S->prevSnapTxg, UINT64_MAX);
+                if (!su) return su.error();
+                if (S->unique != uint64_t(su->used))
+                    fail(name + "@" + std::to_string(sObj) + ": snapshot unique " + std::to_string(S->unique) + " != " + std::to_string(su->used));
+                auto ss = Deadlist(*m_mos, S->deadlist).space(o, UINT64_MAX);
+                if (!ss) return ss.error();
+                bySnaps += uint64_t(ss->used);
+                sObj = S->prevSnap;
+            }
+            if ((D->flags & kDirFlagUsedBreakdown) && D->breakdown[kUsedBySnapshots] != bySnaps)
+                fail(name + ": usedbysnapshots " + std::to_string(D->breakdown[kUsedBySnapshots]) + " != deadlists " + std::to_string(bySnaps));
+        }
+        return D->used;
+    };
+    if (auto r = walk(m_rootDir, m_name); !r) return r.error();
+    if (m_freeDir && m_freeBpobj) {
+        auto fd = dir(m_freeDir);
+        auto ft = bpobjTotals(m_freeBpobj);
+        if (fd && ft && fd->used != uint64_t(ft->used))
+            fail("$FREE used " + std::to_string(fd->used) + " != free_bpobj " + std::to_string(ft->used));
+    }
+    return bad;
 }
 
 WritablePool::~WritablePool() = default;
@@ -1059,7 +1474,7 @@ Result<DatasetInfo> WritablePool::describe(Dataset& d) {
         for (auto& [n, o] : m_datasets)
             if (o->snapshot && o->dsObj == dr->origin) i.origin = n;
     }
-    if (d.objsetType == dmu::kObjsetTypeZvol && !d.snapshot) {
+    if (d.objsetType == dmu::kObjsetTypeZvol) {
         auto os = objsetFor(d);
         if (!os) return os.error();
         if (auto info = (*os)->info(1)) i.volblocksize = info->dataBlockSize;

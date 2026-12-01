@@ -82,8 +82,17 @@ public:
     // zfs create -V: a volume `name` (pool/a/b) of `volsize` bytes.
     Result<void> createVolume(const std::string& name, uint64_t volsize, uint32_t volblocksize);
     Result<std::unique_ptr<WritableVolume>> openVolume(const std::string& name, bool readOnly);
-    // zfs destroy of a volume without snapshots (S19 §5.7, §5.8 in one txg).
+    // zfs destroy of a volume or a volume clone without snapshots (S19 §5.7,
+    // §5.8 in one txg).
     Result<void> destroyVolume(const std::string& name);
+    // zfs snapshot ds@s (S18 §6.10, S19 §5.5).
+    Result<void> createSnapshot(const std::string& name);
+    // zfs destroy ds@s (S18 §6.12, S19 §5.6).
+    Result<void> destroySnapshot(const std::string& name);
+    // zfs rollback ds@s to the newest snapshot (S18 §6.14).
+    Result<void> rollback(const std::string& snapshot);
+    // zfs clone ds@s pool/new (S18 §6.15).
+    Result<void> cloneSnapshot(const std::string& snapshot, const std::string& target);
 
     // Syncs and commits the open txg if anything changed.
     Result<void> sync();
@@ -92,6 +101,10 @@ public:
     Result<void> exportPool();
     // zpool destroy: like export, with the labels marked destroyed (state 2).
     Result<void> destroyPool();
+
+    // Checks the DSL identities of S16 §5.9.7 and S19 §6 on the current
+    // (synced) state; returns one line per violation.
+    Result<std::vector<std::string>> checkInvariants();
 
     // Datasets as the read-only view describes them (names, kinds, space).
     Result<std::vector<DatasetInfo>> datasets();
@@ -142,7 +155,9 @@ private:
 
     Result<void> syncLocked();
     Result<void> processSyncBplist(uint64_t txg);
-    Result<void> collectTree(const format::BlockPointer& bp, std::vector<format::BlockPointer>& out);
+    // Blocks of the tree under `bp` with allocation birth > minBirth.
+    Result<void> collectTree(const format::BlockPointer& bp, std::vector<format::BlockPointer>& out, uint64_t minBirth = 0);
+    Result<void> removeKeyFromClones(uint64_t dirObj, uint64_t key, uint64_t afterTxg);
     Result<void> commit(uint64_t txg, const format::BlockPointer& rootBp, bool configChanged);
 
     std::mutex m_mutex;

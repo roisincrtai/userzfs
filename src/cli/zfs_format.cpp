@@ -245,7 +245,7 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
 }
 
 void printZfs(const std::string& sub, const std::vector<std::string>& args, const Value& r) {
-    if (sub == "create" || sub == "destroy") return;
+    if (sub == "create" || sub == "destroy" || sub == "snapshot" || sub == "snap" || sub == "rollback" || sub == "clone") return;
     bool scripted = hasFlag(args, 'H'), parsable = hasFlag(args, 'p');
     const auto& list = r.get("datasets").items();
     if (sub == "list") {

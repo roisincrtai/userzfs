@@ -8,6 +8,7 @@
 #include "../pool/pool_reader.h"
 
 #include <cstdlib>
+#include <functional>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -294,6 +295,38 @@ int uzfs_volume_destroy(uzfs_pool_t* pool, const char* name) {
     if (!r) return uzfsFail(r.error().code, r.error().message);
     uzfsLog(UZFS_LOG_INFO, "pool", std::string("destroyed volume ") + name);
     return UZFS_OK;
+}
+
+namespace {
+int writerOp(uzfs_pool_t* pool, const char* what, const std::function<Result<void>(dsl::WritablePool&)>& fn, const std::string& log) {
+    if (!pool) return uzfsFail(UZFS_EINVAL, "pool handle missing");
+    if (!pool->writer) return uzfsFail(UZFS_EROFS, "pool is imported read-only");
+    auto r = fn(*pool->writer);
+    if (!r) return uzfsFail(r.error().code, r.error().message);
+    uzfsLog(UZFS_LOG_INFO, "pool", std::string(what) + " " + log);
+    return UZFS_OK;
+}
+} // namespace
+
+int uzfs_snapshot_create(uzfs_pool_t* pool, const char* name) {
+    if (!name) return uzfsFail(UZFS_EINVAL, "name missing");
+    return writerOp(pool, "snapshot", [&](dsl::WritablePool& w) { return w.createSnapshot(name); }, name);
+}
+
+int uzfs_snapshot_destroy(uzfs_pool_t* pool, const char* name) {
+    if (!name) return uzfsFail(UZFS_EINVAL, "name missing");
+    return writerOp(pool, "destroyed snapshot", [&](dsl::WritablePool& w) { return w.destroySnapshot(name); }, name);
+}
+
+int uzfs_rollback(uzfs_pool_t* pool, const char* snapshot) {
+    if (!snapshot) return uzfsFail(UZFS_EINVAL, "snapshot missing");
+    return writerOp(pool, "rolled back to", [&](dsl::WritablePool& w) { return w.rollback(snapshot); }, snapshot);
+}
+
+int uzfs_clone(uzfs_pool_t* pool, const char* snapshot, const char* target) {
+    if (!snapshot || !target) return uzfsFail(UZFS_EINVAL, "snapshot and target are required");
+    return writerOp(pool, "cloned", [&](dsl::WritablePool& w) { return w.cloneSnapshot(snapshot, target); },
+                    std::string(snapshot) + " to " + target);
 }
 
 int uzfs_pool_sync(uzfs_pool_t* pool) {

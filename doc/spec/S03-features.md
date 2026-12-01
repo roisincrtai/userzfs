@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 2 |
+| Revision | 3 |
 | Status | draft |
 | Needed by | M0 |
 
@@ -10,8 +10,10 @@
 
 This document covers pool version numbers, the feature-flag mechanism (the
 objects that record features, their states, activation, and the import
-checks), the list of known features, and compatibility files. What each
-feature changes on disk is in the documents that use it.
+checks), the list of known features, compatibility files, and what a writer
+must do on a pool where features are enabled or active without using them
+itself (section 10). What each feature changes on disk is in the documents
+that use it.
 
 ## 2. Pool versions
 
@@ -92,12 +94,25 @@ When the feature `enabled_txg` is enabled, a fourth object is linked:
 
 | Directory entry | ZAP contents |
 |---|---|
-| `feature_enabled_txg` | GUID → txg (one uint64) in which the feature was enabled. Covers every feature enabled after `enabled_txg` itself. |
+| `feature_enabled_txg` | GUID → txg (one uint64) in which the feature was enabled. Covers `enabled_txg` itself and every feature enabled after it. |
 
 All four have the generic metadata-ZAP object type (S08).
 
 Each feature has an entry in exactly one of the first two objects: chosen by
 whether it is read-only compatible.
+
+`feature_enabled_txg` details:
+
+- Enabling `enabled_txg` itself records its own enabling txg and sets its
+  refcount to 1; it is active from then on. Its refcount always equals the
+  number of entries in `feature_enabled_txg`. Entries are never removed.
+- Features enabled before `enabled_txg` have no entry. When the reference
+  tool creates a pool with all features, it enables them in the order of the
+  table in section 8, so `async_destroy`, `empty_bpobj`, `lz4_compress`,
+  `multi_vdev_crash_dump` and `spacemap_histogram` normally have no entry
+  (Q3). A feature that depends on `enabled_txg` (`hole_birth`) always has one.
+- A reader must accept a missing entry for any feature that does not depend
+  on `enabled_txg`.
 
 ## 5. Feature states
 
@@ -197,6 +212,12 @@ counts as supported by it.
 
 A writer must not activate a feature it does not support, and must never
 change the refcount of an unknown GUID.
+
+**Read-write import.** Steps 2 and 3 above decide whether a pool can be
+opened read-write by software that knows the features. Whether a given writer
+may open it read-write is decided by the rule of 10.1: every **active**
+feature, in either ZAP, must be supported *as a writer*. Enabled features
+with refcount 0 never block a read-write import.
 
 ## 8. Known features
 

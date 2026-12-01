@@ -8,6 +8,11 @@
 //     DIR     folder for the device files d0.img ... (created)
 //     SIZE    bytes per device file (suffix K, M, G)
 //
+//   mkpool --snap NAME LAYOUT DIR COUNT SIZE
+//     one volume with snapshots, a rollback, a clone with a snapshot, and
+//     snapshot destroys; prints the SHA-256 of every remaining volume,
+//     clone and snapshot.
+//
 //   mkpool --reopen NAME DIR
 //     imports the pool in DIR (e.g. written by native ZFS since) read-write,
 //     writes into every volume, exports, prints the SHA-256 of each volume.
@@ -18,6 +23,7 @@
 #include "pool/pool_reader.h"
 
 #include <cstdio>
+#include <map>
 #include <cstring>
 #include <random>
 #include <string>
@@ -110,8 +116,69 @@ int reopen(const std::string& name, const std::string& dir) {
     return 0;
 }
 
+int snapScenario(const std::string& name, const std::string& layout, const std::string& dir, int count, uint64_t size) {
+    ::mkdir(dir.c_str(), 0755);
+    std::vector<std::string> files;
+    for (int i = 0; i < count; ++i) {
+        std::string f = dir + "/d" + std::to_string(i) + ".img";
+        ::unlink(f.c_str());
+        if (auto r = platform::createFileDevice(f, size); !r) die(f + ": " + r.error().message);
+        files.push_back(f);
+    }
+    dsl::CreateOptions o;
+    o.name = name;
+    o.hostname = "userzfs-test";
+    if (layout == "stripe") for (const auto& f : files) o.tops.push_back({"file", {f}});
+    else o.tops.push_back({layout, files});
+    auto p = dsl::WritablePool::create(o);
+    if (!p) die("create: " + p.error().message);
+    auto& w = **p;
+    std::map<std::string, std::vector<uint8_t>> img;
+    auto ok = [](Result<void> r, const char* what) { if (!r) die(std::string(what) + ": " + r.error().message); };
+    auto write = [&](const std::string& v, uint32_t seed, int n) {
+        auto h = w.openVolume(v, false);
+        if (!h) die("open " + v + ": " + h.error().message);
+        Vol vol{v, (*h)->size(), (*h)->blockSize(), img[v]};
+        scribble(**h, vol, seed, n);
+        img[v] = vol.image;
+    };
+    const std::string V = name + "/vol", C = name + "/clone";
+    ok(w.createVolume(V, 16 << 20, 8192), "create volume");
+    img[V].assign(16 << 20, 0);
+    write(V, 11, 30);
+    ok(w.createSnapshot(V + "@a"), "snapshot a"); img[V + "@a"] = img[V];
+    write(V, 12, 30);
+    ok(w.createSnapshot(V + "@b"), "snapshot b"); img[V + "@b"] = img[V];
+    write(V, 13, 30);
+    ok(w.createSnapshot(V + "@c"), "snapshot c"); img[V + "@c"] = img[V];
+    write(V, 14, 20);
+    ok(w.rollback(V + "@c"), "rollback"); img[V] = img[V + "@c"];
+    write(V, 15, 20);
+    ok(w.cloneSnapshot(V + "@b", C), "clone"); img[C] = img[V + "@b"];
+    write(C, 16, 20);
+    ok(w.createSnapshot(C + "@x"), "snapshot x"); img[C + "@x"] = img[C];
+    write(C, 17, 10);
+    ok(w.destroySnapshot(V + "@c"), "destroy c"); img.erase(V + "@c");
+    write(V, 18, 20);
+    auto inv = w.checkInvariants();
+    if (!inv) die("invariants: " + inv.error().message);
+    for (const auto& m : *inv) die("invariant: " + m);
+    ok(w.exportPool(), "export");
+    for (const auto& [n, data] : img) {
+        codec::Sha256 h;
+        h.update(data.data(), data.size());
+        uint8_t d[32];
+        h.finish(d);
+        for (uint8_t b : d) std::printf("%02x", b);
+        std::printf("  %s\n", n.c_str());
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--reopen") return reopen(argv[2], argv[3]);
+    if (argc == 7 && std::string(argv[1]) == "--snap")
+        return snapScenario(argv[2], argv[3], argv[4], std::atoi(argv[5]), parseSize(argv[6]));
     if (argc < 6) die("usage: mkpool NAME LAYOUT DIR COUNT SIZE [VOL:SIZE:BLOCK ...]");
     std::string name = argv[1], layout = argv[2], dir = argv[3];
     int count = std::atoi(argv[4]);

@@ -78,9 +78,9 @@ ZFS-003	zfs	version	M1	-
 ZFS-004	zfs	create -V (thick), -s (sparse), -b volblocksize, -o properties, -p	M3	write.sh
 ZFS-005	zfs	destroy (-f, -n, -v, -p)	M3	write.sh
 ZFS-006	zfs	set/inherit (volume properties)	M3	-
-ZFS-007	zfs	snapshot (-r, -o, multiple names atomically)	M6	-
-ZFS-008	zfs	rollback (-r, -R, -f)	M6	-
-ZFS-009	zfs	clone (-p, -o)	M6	-
+ZFS-007	zfs	snapshot (-r, -o, multiple names atomically)	M6	write.sh
+ZFS-008	zfs	rollback (-r, -R, -f)	M6	write.sh
+ZFS-009	zfs	clone (-p, -o)	M6	write.sh
 ZFS-010	zfs	promote	M6	-
 ZFS-011	zfs	rename (-r, -p, -f, -u; snapshots)	M6	-
 ZFS-012	zfs	destroy -r, -R, -d (deferred), snapshot ranges (%)	M6	-

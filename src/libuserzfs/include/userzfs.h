@@ -156,6 +156,14 @@ UZFS_API int uzfs_pool_datasets(uzfs_pool_t *pool, char **out_json);
 /* Opens a volume (or a volume snapshot) for reading. */
 UZFS_API int uzfs_volume_open(uzfs_pool_t *pool, const char *name, uzfs_volume_t **out,
                               uint64_t *size, uint32_t *block_size);
+/* zfs snapshot dataset@name (S18 §6.10). */
+UZFS_API int uzfs_snapshot_create(uzfs_pool_t *pool, const char *name);
+/* zfs destroy dataset@name: a snapshot without clones or holds. */
+UZFS_API int uzfs_snapshot_destroy(uzfs_pool_t *pool, const char *name);
+/* zfs rollback to the newest snapshot of its dataset. */
+UZFS_API int uzfs_rollback(uzfs_pool_t *pool, const char *snapshot);
+/* zfs clone snapshot target (a volume snapshot gives a volume). */
+UZFS_API int uzfs_clone(uzfs_pool_t *pool, const char *snapshot, const char *target);
 /* zfs destroy of a volume (one without snapshots); no handle may be open. */
 UZFS_API int uzfs_volume_destroy(uzfs_pool_t *pool, const char *name);
 /* Opens a volume of a writable pool for reading and writing. */

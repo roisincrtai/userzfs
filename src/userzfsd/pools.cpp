@@ -539,32 +539,152 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
     return std::nullopt;
 }
 
+// zfs destroy [-f] [-r] dataset | dataset@snap[,snap...]
+Value PoolManager::zfsDestroy(const std::vector<std::string>& argv) {
+    bool recursive = false;
+    std::vector<std::string> names;
+    for (const auto& a : argv) {
+        if (a == "-f" || a == "-p" || a == "-v") continue;
+        if (a == "-r") { recursive = true; continue; }
+        if (a == "-R" || a == "-n" || a == "-d")
+            return control::makeError("zfs destroy " + a + " is not supported yet", UZFS_ENOTSUP);
+        if (!a.empty() && a[0] == '-') return control::makeError("zfs destroy: unsupported option " + a, UZFS_EINVAL);
+        names.push_back(a);
+    }
+    if (names.size() != 1) return control::makeError("usage: zfs destroy [-f] [-r] dataset[@snapshot]", UZFS_EINVAL);
+    const std::string& name = names[0];
+    const std::string pool = name.substr(0, name.find_first_of("/@"));
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_pools.find(pool);
+    if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+    if (name == pool) return control::makeError("the root dataset cannot be destroyed (zpool destroy)", UZFS_EINVAL);
+    if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
+    auto at = name.find('@');
+    if (at != std::string::npos) {
+        // ds@a,b,c: several snapshots of one dataset.
+        const std::string ds = name.substr(0, at);
+        size_t start = at + 1;
+        while (start <= name.size()) {
+            size_t comma = name.find(',', start);
+            std::string snap = ds + "@" + name.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            if (m_servedNames.count(snap)) return control::makeError(snap + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
+            if (int rc = uzfs_snapshot_destroy(it->second, snap.c_str()); rc != UZFS_OK) return libError(rc);
+            logInfo("pool", snap + ": destroyed");
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        return control::makeOk();
+    }
+    if (m_servedNames.count(name)) return control::makeError(name + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
+    if (recursive) {
+        // The dataset's snapshots first (newest first); clones of them need -R.
+        char* text = nullptr;
+        if (uzfs_pool_datasets(it->second, &text) != UZFS_OK) return libError(UZFS_EIO);
+        Value list = fromLibJson(text).get("datasets");
+        std::vector<std::pair<uint64_t, std::string>> snaps;
+        for (const Value& d : list.items()) {
+            const std::string& n = d.get("name").asString();
+            if (n.rfind(name + "@", 0) == 0) snaps.emplace_back(uint64_t(d.get("createtxg").asInt()), n);
+        }
+        std::sort(snaps.rbegin(), snaps.rend());
+        for (const auto& [txg, n] : snaps) {
+            if (m_servedNames.count(n)) return control::makeError(n + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
+            if (int rc = uzfs_snapshot_destroy(it->second, n.c_str()); rc != UZFS_OK) return libError(rc);
+        }
+    }
+    int rc = uzfs_volume_destroy(it->second, name.c_str());
+    if (rc != UZFS_OK) return libError(rc);
+    logInfo("pool", name + ": destroyed");
+    return control::makeOk();
+}
+
 // zfs list [-H] [-p] [-r|-d depth] [-t type[,type]] [-o props] [name...]
 // zfs get [-H] [-p] [-r] [-t type] all|prop[,prop] [name...]
 std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<std::string>& argv) {
     if (sub == "create") return zfsCreate(argv);
-    if (sub == "destroy") {
+    if (sub == "destroy") return zfsDestroy(argv);
+    if (sub == "snapshot" || sub == "snap") {
         std::vector<std::string> names;
-        for (const auto& a : argv) {
-            if (a == "-f" || a == "-p" || a == "-v") continue;
-            if (a == "-r" || a == "-R" || a == "-n" || a == "-d")
-                return control::makeError("zfs destroy " + a + " is not supported yet", UZFS_ENOTSUP);
-            if (!a.empty() && a[0] == '-') return control::makeError("zfs destroy: unsupported option " + a, UZFS_EINVAL);
+        for (size_t i = 0; i < argv.size(); ++i) {
+            const std::string& a = argv[i];
+            if (a == "-o" && i + 1 < argv.size()) {
+                ++i;   // snapshot properties are not stored yet
+                continue;
+            }
+            if (a == "-r") return control::makeError("zfs snapshot -r is not supported yet", UZFS_ENOTSUP);
+            if (!a.empty() && a[0] == '-') return control::makeError("zfs snapshot: unsupported option " + a, UZFS_EINVAL);
             names.push_back(a);
         }
-        if (names.size() != 1) return control::makeError("usage: zfs destroy [-f] pool/volume", UZFS_EINVAL);
-        const std::string& name = names[0];
-        const std::string pool = name.substr(0, name.find_first_of("/@"));
+        if (names.empty()) return control::makeError("usage: zfs snapshot dataset@name...", UZFS_EINVAL);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& n : names) {
+            const std::string pool = n.substr(0, n.find_first_of("/@"));
+            auto it = m_pools.find(pool);
+            if (it == m_pools.end()) return control::makeError("zfs snapshot: no such pool: " + pool, UZFS_ENOENT);
+            if (!m_writable[pool]) return control::makeError("zfs snapshot: pool " + pool + " is imported read-only", UZFS_EROFS);
+            if (int rc = uzfs_snapshot_create(it->second, n.c_str()); rc != UZFS_OK) return libError(rc);
+            logInfo("pool", n + ": snapshot created");
+        }
+        return control::makeOk();
+    }
+    if (sub == "rollback") {
+        bool destroyNewer = false;
+        std::vector<std::string> names;
+        for (const auto& a : argv) {
+            if (a == "-r") destroyNewer = true;
+            else if (a == "-f") continue;
+            else if (a == "-R") return control::makeError("zfs rollback -R is not supported yet", UZFS_ENOTSUP);
+            else if (!a.empty() && a[0] == '-') return control::makeError("zfs rollback: unsupported option " + a, UZFS_EINVAL);
+            else names.push_back(a);
+        }
+        if (names.size() != 1 || names[0].find('@') == std::string::npos)
+            return control::makeError("usage: zfs rollback [-r] dataset@snapshot", UZFS_EINVAL);
+        const std::string& snap = names[0];
+        const std::string ds = snap.substr(0, snap.find('@')), pool = snap.substr(0, snap.find_first_of("/@"));
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_pools.find(pool);
         if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
-        if (name == pool) return control::makeError("the root dataset cannot be destroyed (zpool destroy)", UZFS_EINVAL);
         if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
-        if (m_servedNames.count(name))
-            return control::makeError(name + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
-        int rc = uzfs_volume_destroy(it->second, name.c_str());
-        if (rc != UZFS_OK) return libError(rc);
-        logInfo("pool", name + ": destroyed");
+        if (m_servedNames.count(ds)) return control::makeError(ds + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
+        if (destroyNewer) {
+            // Snapshots of the dataset created after the target, newest first.
+            char* text = nullptr;
+            if (uzfs_pool_datasets(it->second, &text) != UZFS_OK) return libError(UZFS_EIO);
+            Value list = fromLibJson(text).get("datasets");
+            uint64_t targetTxg = 0;
+            std::vector<std::pair<uint64_t, std::string>> newer;
+            for (const Value& d : list.items())
+                if (d.get("name").asString() == snap) targetTxg = uint64_t(d.get("createtxg").asInt());
+            for (const Value& d : list.items()) {
+                const std::string& n = d.get("name").asString();
+                if (n.rfind(ds + "@", 0) == 0 && uint64_t(d.get("createtxg").asInt()) > targetTxg)
+                    newer.emplace_back(uint64_t(d.get("createtxg").asInt()), n);
+            }
+            std::sort(newer.rbegin(), newer.rend());
+            for (const auto& [txg, n] : newer)
+                if (int rc = uzfs_snapshot_destroy(it->second, n.c_str()); rc != UZFS_OK) return libError(rc);
+        }
+        if (int rc = uzfs_rollback(it->second, snap.c_str()); rc != UZFS_OK) return libError(rc);
+        logInfo("pool", ds + ": rolled back to " + snap);
+        return control::makeOk();
+    }
+    if (sub == "clone") {
+        std::vector<std::string> names;
+        for (size_t i = 0; i < argv.size(); ++i) {
+            const std::string& a = argv[i];
+            if (a == "-o" && i + 1 < argv.size()) { ++i; continue; }
+            if (a == "-p") continue;
+            if (!a.empty() && a[0] == '-') return control::makeError("zfs clone: unsupported option " + a, UZFS_EINVAL);
+            names.push_back(a);
+        }
+        if (names.size() != 2) return control::makeError("usage: zfs clone snapshot dataset", UZFS_EINVAL);
+        const std::string pool = names[0].substr(0, names[0].find_first_of("/@"));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pools.find(pool);
+        if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+        if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
+        if (int rc = uzfs_clone(it->second, names[0].c_str(), names[1].c_str()); rc != UZFS_OK) return libError(rc);
+        logInfo("pool", names[1] + ": cloned from " + names[0]);
         return control::makeOk();
     }
     if (sub != "list" && sub != "get") return std::nullopt;

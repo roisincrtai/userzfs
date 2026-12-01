@@ -50,6 +50,7 @@ private:
     json::Value datasets(const std::string& pool) const;   // array of dataset objects
     json::Value create(const std::vector<std::string>& argv);
     json::Value zfsCreate(const std::vector<std::string>& argv);
+    json::Value zfsDestroy(const std::vector<std::string>& argv);
     void syncLoop();
 
     const Config& m_config;
