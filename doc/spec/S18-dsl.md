@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 4 |
+| Revision | 5 |
 | Status | draft |
 | Needed by | M1 (reading); M6 (writing) |
 
@@ -43,6 +43,13 @@ after a snapshot (§6.11), snapshot destroy with user holds and deferred
 destroy (§6.12), `free_bpobj` processing (§6.13), rollback (§6.14), clone
 creation (§6.15) and worked examples (§6.17). Promotion and rename remain
 open (§6.16, Q3, Q9).
+
+Revision 5 answers Q9: clone promotion (§6.16), renaming a filesystem or
+volume, including moving it to another parent (§6.18), and renaming
+snapshots, singly or recursively (§6.19), each with preconditions, every
+record change, history records, feature effects, worked examples and checks.
+No deadlist operation is added: promotion and rename change no deadlist
+(S19 unchanged).
 
 Not covered here:
 
@@ -774,8 +781,9 @@ snapshot txg `s`):
   set; a writer of a pool of version ≥ 9 always sets it at creation.
 - The used breakdown is maintained only in directories with flags bit 0.
 - Snapshot creation (§6.10), snapshot destroy (§6.12), rollback (§6.14) and
-  clone creation (§6.15) move space between records in other ways; clone
-  promotion is not yet specified (§6.16, Q9).
+  clone creation (§6.15) move space between records in other ways; so do
+  clone promotion (§6.16) and moving a directory to another parent (§6.18),
+  which move space between directories without writing or freeing blocks.
 
 ### 6.10 Snapshot creation
 
@@ -1297,12 +1305,291 @@ object-set root, §4.5).
 
 ### 6.16 Clone promotion
 
-Not specified in this revision (Q9). Promotion moves the snapshots before a
-clone's branch point from the origin's directory to the clone's directory,
-exchanges the origin relation of the two directories, splits and moves
-deadlist contents and the space of those snapshots, and rewrites next-clones
-and clones ZAPs. A writer of this revision must not promote; a reader needs
-nothing beyond §3 and §4 to read a promoted pool.
+Promoting the head K of a clone directory E (`zfs promote`) in txg t, as an
+administrative change of pass 1 (S16 §5.6). Promotion gives E the history
+that E shares with its origin's directory: the origin snapshot and every
+older snapshot of the origin's directory move to E, and the origin relation
+of the two directories is reversed (the old origin directory becomes a clone
+of the origin snapshot). No block is written, freed or queued, and no
+deadlist changes: only DSL records, maps and directory accounting change.
+Pool of version 5000 with no features unless stated; §6.16.8 lists feature
+effects. A reader needs nothing beyond §3 and §4 to read a promoted pool.
+
+#### 6.16.1 Notation
+
+All values are taken before the change.
+
+| Symbol | Meaning |
+|---|---|
+| O | E.origin: the origin snapshot, a snapshot of directory D (the **origin directory**) whose head is H |
+| G | D.origin (the origin's origin): `$ORIGIN@$ORIGIN` when D is a plain filesystem or volume, a snapshot of a third directory when D is itself a clone, 0 in pools of version < 11 |
+| g | G.creation txg; 0 when G = 0 |
+| o | O.creation txg |
+| M | the **moved snapshots**: O and every snapshot of D older than O, i.e. the datasets visited from O by following previous snapshot, up to but excluding G. Written S₁ (the oldest, S₁.previous snapshot = G) … S_m = O. |
+| R | the datasets that stay in D: H and the snapshots of D newer than O |
+| N | O.next snapshot: the oldest dataset of R (the oldest snapshot of D newer than O, or H if there is none) |
+| C₁ | the oldest dataset of E: E's oldest snapshot, or K if E has no snapshot. C₁.previous snapshot = O. |
+| A | the datasets of E: K and its snapshots |
+| ⟨X⟩ | the header (used, comp, uncomp) of dl(X) (S19 3.1) |
+| space(L; keys ≥ m) | as in S19 §2. For an old-form deadlist (S19 3.2): the sums over its blocks with allocation birth > m. |
+
+#### 6.16.2 Preconditions
+
+| Rule | Detail | Reference error |
+|---|---|---|
+| clone | K is a head dataset and E is a clone: E.origin ≠ 0 and E.origin ≠ `$ORIGIN@$ORIGIN` (§4.4). A filesystem created without a clone source cannot be promoted. | EINVAL |
+| promotable | K's flags bit 1 (must not be promoted) is clear | EXDEV |
+| snapshot names fit | for every S ∈ M with name s in H's snapshot map: the full name `name(E)@s` is at most 255 bytes | ENAMETOOLONG |
+| no snapshot name conflict | no s of M is already a key of K's snapshot map (exact comparison, or case-insensitive when K's flags bit 16 is set, §4.3). All conflicts are found before failing; the reference reports every conflicting name. | EEXIST |
+| bookmark names fit, no conflict | for every bookmark b of H with creation txg ≤ o (these move, §6.16.5): `name(E)#b` is at most 255 bytes, and b is not already in K's bookmark ZAP (case-insensitive when K's flags bit 16 is set). Conflicts are reported together with the snapshot conflicts. | ENAMETOOLONG, EEXIST |
+| not in use | the object sets of the moved snapshots are not in use (reference: not mounted, not held) | EBUSY |
+| encryption | S28: if D is encrypted, is not a clone and is not its own encryption root, the encryption roots of D's parent and of E's parent must be the same | EACCES |
+| space | u (§6.16.3) must be available to E, counting the release of u from D up to the closest common ancestor of D and E (available-space rules of S20; quotas of E and its ancestors count) | ENOSPC |
+| snapshot limit | feature `filesystem_limits`: for E and each ancestor of E below the closest common ancestor of D and E that has `com.joyent:snapshot_count`: that count + m must not exceed its `snapshot_limit` (unless the requester may change that limit, S20) | EDQUOT |
+| consistency (writer rule) | K and H have flags bit 0 (inconsistent) clear. The reference does not test this in the DSL; it refuses names containing `%` (temporary receive datasets) instead. | — |
+
+User holds and deferred destroy (flags bit 3) on any snapshot are not
+preconditions; they stay with their snapshots. The order in which errors
+are detected is not part of the format. The reference writer lets a
+promotion use the pool's reserved slop space (S16, S20).
+
+#### 6.16.3 Amounts
+
+Computed from the state before the change:
+
+- **Moved space** (u, k, x) = (O.referenced, O.compressed, O.uncompressed)
+  − (G.referenced, G.compressed, G.uncompressed) + Σ over S ∈ M of ⟨S⟩,
+  with G's values 0 when G = 0. This is the space of the blocks with
+  allocation birth in (g, o] that at least one snapshot of M references;
+  their charge moves from D to E (the D.compressed identity of S16 5.9.7).
+  Reason: the blocks born in the interval of a snapshot S and kept by S
+  amount to S.referenced − S.previous.referenced + ⟨S⟩; summed over M this
+  telescopes to the expression above.
+- **E's new usedbysnapshots** U_E = Σ over X ∈ M ∪ A of used of
+  space(dl(X); keys ≥ g). (dl(S₁) contributes 0: all its keys are below
+  S₁.previous snapshot txg = g.)
+- **D's new usedbysnapshots** U_D = Σ over X ∈ R of used of
+  space(dl(X); keys ≥ o). (dl(N) contributes 0 for the same reason.)
+- **O's new unique** q = used of space(dl(C₁); keys ≥ O.previous snapshot
+  txg). This is the snapshot-unique identity of S19 §6 with O.next = C₁.
+
+#### 6.16.4 Record changes
+
+All in txg t. Afterwards the state is exactly as listed; the order is the
+reference order and is not normative.
+
+1. **Origin snapshot O.**
+   - next snapshot = C₁;
+   - if O.next clones ≠ 0 (pool version ≥ 11): hex(C₁) is removed from O's
+     next-clones ZAP and hex(N) is added (the ZAP keeps listing the oldest
+     dataset of each directory whose origin is O; D is now one of them);
+   - unique = q;
+   - children unchanged (E is replaced by D among O's clones); every other
+     field unchanged.
+2. **Directory origins.** E.origin = G; D.origin = O. (E becomes a clone of
+   G, or a plain filesystem when G = `$ORIGIN@$ORIGIN`; D becomes a clone of
+   O.)
+3. **Directory clones ZAPs** (pool version ≥ 26):
+   - D.clones: remove hex(K);
+   - the clones ZAP of G's directory: remove hex(H), add hex(K);
+   - E.clones: create it (type 52, micro ZAP) if E.clones = 0; add hex(H);
+   - for each S ∈ M whose next clones ≠ 0, and each entry Y of S's
+     next-clones ZAP other than N (for S = O; C₁ was removed in step 1): let
+     Y' be the head dataset of Y's directory; remove hex(Y') from D.clones and
+     add it to E.clones. These are the other clones of the moved snapshots;
+     their directories keep their origin and their records are unchanged.
+   A clones ZAP left with no entries is kept (not freed).
+4. **Moved snapshots.** For each S ∈ M, with s its key in H's snapshot map:
+   - the entry s is removed from H's snapshot map (exact match, or the map's
+     case-insensitive match when H's flags bit 16 is set);
+   - the entry s → S is added to K's snapshot map, with the spelling stored
+     in H's map;
+   - S.directory = E.
+   No other field of S changes (deadlist, previous and next snapshot except
+   for O as above, next clones, user holds, snapshot properties, flags,
+   unique except for O, GUIDs, root block pointer).
+5. **Bookmarks**: §6.16.5.
+6. **Space**: §6.16.6.
+7. **Livelists.** If E has `com.delphix:livelist`, that livelist is freed
+   (S19 §5.4 op 7), the entry is removed and the `livelist` refcount −1. The
+   same for D if D has one (D was itself a clone). No livelist is created for
+   D (S19 §5.9.3).
+8. **History**: §6.16.7.
+
+Unchanged by promotion:
+
+- every deadlist (object, entries, keys, header). No dataset's previous
+  snapshot changes, so every key set stays K_chain (S19 §5.1);
+- the records of K and H, other than their snapshot maps and bookmark ZAPs
+  (§6.16.5);
+- unique of every dataset other than O; in particular K.unique and H.unique
+  (their previous snapshots are unchanged), and S.unique of every other
+  snapshot (its next snapshot and previous snapshot txg are unchanged);
+- G: its next-clones ZAP still names S₁, which is still the oldest dataset of
+  the directory whose origin is G (now E); G.children and G.unique;
+- children counts, flags and per-dataset feature entries of all datasets;
+- breakdown[2], [3] and [4] of E and D (their ancestors change, §6.16.6);
+- properties ZAPs. Inherited property values of the moved snapshots now come
+  from E and its ancestors (§5.3), without any stored change.
+
+#### 6.16.5 Bookmarks
+
+- Every bookmark of H with creation txg ≤ o moves to K: its entry is removed
+  from H's bookmark ZAP and added to K's bookmark ZAP with the same name and
+  record (same length). H's bookmark ZAP stays, even when empty; the
+  `bookmarks` refcount does not change for it. If K has no bookmark ZAP, one
+  is created (§3.5, case-folding normalisation), K is extended if needed and
+  gets `com.delphix:bookmarks`, and the `bookmarks` refcount +1.
+- Bookmarks of H with creation txg > o stay with H.
+- Moved bookmarks with creation txg = o and flags bit 0 set (they describe O,
+  whose next snapshot changed) get their record rewritten as a 12-word
+  record: word 0 = O.GUID; 1 = o; 2 = O.creation time; 3 = its previous
+  redaction list (kept); 4 = 0x3 (bits 0 and 1); 5–7 = O.referenced,
+  compressed, uncompressed; 8–10 = ⟨C₁⟩ (the whole header of dl(C₁), the
+  space freed between O and its new next snapshot); 11 = O's
+  `com.datto:ivset_guid` when E is encrypted and `bookmark_v2` is enabled,
+  else 0. Other moved bookmarks are unchanged.
+- `bookmark_v2` refcount: a moved record keeps its form, so a writer leaves
+  the refcount unchanged. The reference writer adds 1 for every moved
+  version-2 record without subtracting 1 for its removal from H (Q16); a
+  checker accepts a refcount ≥ the number of version-2 records.
+- Deadlist keys are not changed. With `bookmark_written`, a key kept for a
+  moved bookmark (S19 §5.1) may remain in dl(H) and in deadlists derived from
+  it although the bookmark now belongs to K (Q17); such a key only splits a
+  range.
+
+#### 6.16.6 Space
+
+With b₁(E), b₁(D) = breakdown[1] of E and D before:
+
+| Directory | Change |
+|---|---|
+| E | used += u; compressed += k; uncompressed += x; breakdown[1] = U_E; breakdown[0] += u − (U_E − b₁(E)) |
+| D | used −= u; compressed −= k; uncompressed −= x; breakdown[1] = U_D; breakdown[0] −= u − (b₁(D) − U_D) |
+| ancestors of E | E's change (u, k, x) is propagated from E by S16 5.9.6 (with E's reservation) |
+| ancestors of D | D's change (−u, −k, −x) is propagated from D by S16 5.9.6 (with D's reservation) |
+
+- Directories without flags bit 0 change only used, compressed and
+  uncompressed.
+- Above the closest common ancestor of D and E the two propagations cancel
+  except where a reservation absorbs part of one of them; the result does
+  not depend on which is applied first. One of D and E may be an ancestor of
+  the other; the rules apply unchanged.
+- In a consistent pool U_E ≥ b₁(E), U_D ≤ b₁(D), and both new breakdown[0]
+  values are ≥ 0; anything else means the state before was inconsistent.
+- Afterwards S16 5.9.7 holds for E with origin txg g and for D with origin
+  txg o, and the snapshot-space identity of S19 §6 gives breakdown[1] of
+  both. When G = `$ORIGIN@$ORIGIN`, E is no longer a clone and
+  E.breakdown[0] = K.referenced.
+- breakdown[4] of E and D does not change, because K.unique and H.unique do
+  not.
+
+#### 6.16.7 History, error logs, encryption
+
+- **History** (S08 3.6): one internal record, `internal_name` = `promote`,
+  `dsname` = K's full name (unchanged by the promotion), `dsid` = K's object,
+  `history txg` = t, `history internal str` = a single space.
+- **Error logs** (feature `head_errlog`, S08 3.7.2): in each of `errlog_last`
+  and `errlog_scrub` that exists and has an entry for H: the entries of H's
+  error ZAP whose `birth` is < o are moved to K's error ZAP, which is created
+  (type 28) and entered under hex(K) if absent. Other entries stay with H.
+- **Encryption** (S28): when D is encrypted, is not a clone and is its own
+  encryption root, the encryption root moves from D to E: the DSL crypto key
+  is re-attached to E, `keylocation` is stored as a local property of E with
+  D's value and removed from D. Otherwise nothing changes.
+
+#### 6.16.8 With features enabled
+
+| Feature | Change to promotion |
+|---|---|
+| `extensible_dataset` | D's `com.ixsystems:snapshots_changed` is set to the current time (D extended if needed), once per moved snapshot as its name is removed. The reference writer does not update E's entry (Q19). K is extended when its bookmark ZAP is created (§6.16.5). |
+| `filesystem_limits` | For each moved snapshot: `com.joyent:snapshot_count` −1 in D and each ancestor upwards, stopping at the first without the entry; +1 in E and upwards likewise. `filesystem_count` does not change. Precondition: §6.16.2. |
+| `bookmarks`, `bookmark_v2`, `bookmark_written` | §6.16.5. |
+| `livelist` | §6.16.4 step 7. |
+| `head_errlog` | §6.16.7. |
+| `encryption` | §6.16.7, §6.16.2. |
+| `empty_bpobj`, `async_destroy` | No change (no deadlist entry is created, merged or freed; nothing is queued). |
+
+#### 6.16.9 Worked example
+
+Single disk, U = C = X for every block, no reservations, no features.
+`pool/fs`: directory D (object 69), head H (70), origin G = `$ORIGIN@$ORIGIN`
+(g = 1). Blocks: a (birth 50, 100 bytes), b (birth 60, 200), c (birth 150,
+400), d (birth 250, 800), e (birth 350, 1 600).
+
+History before the promotion:
+
+- txg 100: H = {a, b}; snapshot `@a` = S₁ (object 80): dl(S₁) = {0},
+  dl(H) = {0, 1}.
+- txg 150: H kills b (entry 1 of dl(H); S₁.unique = 200) and writes c.
+- txg 200: snapshot `@b` = O (object 81): O.previous snapshot = 80,
+  previous snapshot txg 100, referenced 500 (a, c); dl(O) = {0: ∅, 1: b};
+  dl(H) = {0, 1, 64}.
+- txg 250: H kills c (entry 64; O.unique = 400) and writes d. H.referenced =
+  900 (a, d), H.unique = 800.
+- D: used 1 500, breakdown[0] 900, breakdown[1] 600 (b in dl(O), c in dl(H)).
+- txg 300: `zfs clone pool/fs@b pool/c`: directory E (90), head K (91),
+  dl(K) = {0, 1, 64}, O.children = 2, O.next-clones = {5b}, D.clones = {5b}.
+- txg 350: K kills a (entry 1 of dl(K); no unique or breakdown change, a ≤
+  o) and writes e. K.referenced = 2 000 (c, e), K.unique = 1 600. E: used =
+  breakdown[0] = 1 600.
+
+`zfs promote pool/c` in txg 400. M = {S₁, O}, R = {H}, N = H, C₁ = K, A =
+{K}.
+
+- u = 500 − 0 + (200 + 0) = 700 (a, b, c: the blocks born in (1, 200] that a
+  moved snapshot references).
+- U_E = space(dl(S₁); ≥ 1) + space(dl(O); ≥ 1) + space(dl(K); ≥ 1) = 0 + 200
+  + 100 = 300 (b only in S₁; a only in S₁ and O).
+- U_D = space(dl(H); keys ≥ 200) = 0.
+- q = space(dl(K); keys ≥ 100) = 0 (c is referenced by O and K, so no
+  longer unique to O).
+
+Records after txg 400:
+
+- O: next snapshot 91; next-clones {46} (was {5b}); unique 0; children 2.
+- E.origin = `$ORIGIN@$ORIGIN`; D.origin = 81.
+- D.clones = {} (kept, empty); `$ORIGIN` clones: 46 removed, 5b added;
+  E.clones = new ZAP {46}. G's next-clones still holds 50 (S₁, now E's
+  oldest snapshot).
+- H's snapshot map: empty; K's: `a` → 80, `b` → 81; S₁.directory =
+  O.directory = 90.
+- E: used 2 300; breakdown[0] = 1 600 + 700 − 300 = 2 000 = K.referenced;
+  breakdown[1] = 300.
+- D: used 800; breakdown[0] = 900 − (700 − 600) = 800 (d, born after o = 200);
+  breakdown[1] = 0.
+- The root directory: breakdown[2] −700 +700, unchanged.
+- History: `promote`, `pool/c`, dsid 91.
+- All deadlists, K.unique (1 600), H.unique (800 = 900 − (500 − 400)) and
+  S₁.unique (200) are unchanged.
+
+If H later kills a (birth 50 ≤ H.previous snapshot txg 200): it goes to
+entry 1 of dl(H); O.unique does not change (O.next ≠ H) and no breakdown
+moves (50 ≤ D's new origin txg 200): a stays charged to E, whose snapshots
+reference it.
+
+#### 6.16.10 Checks after a promotion
+
+- E.origin = G, D.origin = O; O.next snapshot = C₁; following previous
+  snapshot from K visits E's own snapshots, O, the rest of M, then G.
+- Every value of K's snapshot map is a snapshot with directory E; H's map
+  holds exactly the snapshots of D newer than O; the total number of entries
+  of the two maps is unchanged.
+- The revision-4 invariants on children, next-clones and clones ZAPs hold
+  (§7), in particular: O's next-clones lists N and not C₁; the clones ZAP of
+  G's directory lists K and not H; E.clones lists H and the heads of the
+  other clones of M; D.clones lists only heads of clones of snapshots in R.
+- O.unique = used of space(dl(C₁); keys ≥ O.previous snapshot txg); no other
+  unique changed.
+- D.used + E.used and the sums of compressed and uncompressed over D and E
+  are unchanged; S16 5.9.7 and S19 §6 hold for D, E and their ancestors.
+- No deadlist object or header differs from before; no livelist on D or E.
+- No bookmark of H has creation txg ≤ o.
+- A second promotion, of H, restores every record and value of the state
+  before the first, except: empty clones, next-clones and bookmark ZAPs
+  created by the first remain; `snapshots_changed` times; the
+  `bookmark_v2` refcount of the reference writer (Q16). Checkers can use this
+  as a round-trip test.
 
 ### 6.17 Worked examples
 
@@ -1382,6 +1669,222 @@ needs 104 857 600 bytes available to D; afterwards D.breakdown[4] =
 1 073 741 824 and D.used = 1 178 599 424; the parent's breakdown[2] and used
 grow by 104 857 600.
 
+### 6.18 Renaming a filesystem or volume
+
+Renaming directory E (head K) from `P/n` to `P'/n'` in txg t (`zfs rename`),
+as an administrative change of pass 1 (S16 §5.6). P' may be P (rename in
+place) or another directory (a **move**). The whole subtree below E goes
+with it: the names of its descendants, snapshots and bookmarks are derived
+from the tree (§6.1) and nothing is stored for them. Pool of version 5000,
+no features unless stated.
+
+#### 6.18.1 Preconditions
+
+Name rules used here (the same as for creation, §6.6, §6.15): a full
+filesystem or volume name is the pool name followed by components separated
+by `/`; each component is non-empty, consists only of `A–Z a–z 0–9 - _ . :`
+and space, and is neither `.` nor `..`; there is no leading or trailing `/`;
+the whole name is at most 255 bytes (§4.1).
+
+| Rule | Detail | Reference error |
+|---|---|---|
+| source | the old name names an existing filesystem or volume (no `@`, no `#`) | ENOENT |
+| not the root | E is not the root directory. The root directory is named by the pool name, which is changed only by importing the pool under another name (S05, S08); a request to rename it fails as a move under its own descendant. | EINVAL |
+| new name valid | the new name obeys the name rules above and contains no `@` or `#`. Neither name may contain `%` (temporary receive datasets, §4.1). | EINVAL |
+| same pool | the first component of the new name is the pool's name | EXDEV |
+| new parent exists | every component of the new name except the last names an existing directory; P' is the last of them. (`zfs rename -p` first creates missing parents, each by §6.6 in its own operation.) | ENOENT |
+| target free | n' is not a key of P''s child map (comparison is exact: child maps have no normalisation) | EEXIST |
+| parent kind | P''s head dataset is a filesystem (object-set type 2, §4.5); a volume cannot have children | a distinct "wrong parent" error |
+| lengths | if the new name is longer than the old one, or has more `/` characters: after the rename the full name of E, of every descendant directory and of every snapshot of all of them must be at most 255 bytes; and if it has more `/` characters, every one of those names must have fewer than 50 `/` characters before any `@` (reference default nesting limit, the same as at creation). Bookmark names are not checked by the reference writer (Q18). | ENAMETOOLONG |
+| no cycle (move only) | P' is neither E nor a descendant of E | EINVAL |
+| encryption (move only) | if E is encrypted and is not its own encryption root, P' must have the same encryption root as E (S28) | EACCES |
+| space (move only) | max(E.used, E.reservation) must be available to P', counting the release of that amount from P up to the closest common ancestor of P and P' (available-space rules of S20; quotas of P' and its ancestors below that ancestor count) | ENOSPC |
+| limits (move only) | feature `filesystem_limits`: for P' and each ancestor of P' below the closest common ancestor of P and P' that has the count entries: `filesystem_count` + f must not exceed its `filesystem_limit`, and `snapshot_count` + s its `snapshot_limit`, with f and s as in 6.18.2 step 5 (unless the requester may change those limits, S20) | EDQUOT |
+| not in use | reference: filesystems are unmounted first; no on-disk condition | — |
+
+There is no restriction from clones or origins: E may be a clone, the
+directory of other clones' origins, or both, and may be moved anywhere in
+the pool; every link between datasets is an object number. E's snapshot
+names cannot conflict with anything (they stay in K's snapshot map). The
+reference writer lets a rename use the pool's reserved slop space.
+
+#### 6.18.2 Record changes
+
+All in txg t:
+
+1. **History** (written first, with the old name): §6.18.3.
+2. **Counts initialisation** (feature `filesystem_limits` active, reference
+   writer, on every rename including in place): if E has no
+   `com.joyent:filesystem_count`, E and every descendant directory without
+   it are extended (§6.8) and given `com.joyent:filesystem_count` = the
+   number of its descendant directories whose names do not begin with `$`,
+   and `com.joyent:snapshot_count` = the number of snapshots of itself and of
+   those descendants whose names do not begin with `%` (S20). A directory
+   that already has the entry is assumed correct, with its whole subtree.
+3. **Name.** The entry n is removed from P's child map and the entry n' → E
+   (uint64) is added to P''s child map, with n' exactly as given. For a
+   rename in place both happen in the same child map.
+4. **Parent.** E.parent = P' (unchanged in place).
+5. **Accounting** (move only). Let (v, c, x) = E's used, compressed,
+   uncompressed; w = E.reservation; r = max(w − v, 0) (the unused part of
+   E's reservation, held in P's breakdown[3]).
+
+   | Directory | Change |
+   |---|---|
+   | P | used −= v + r; compressed −= c; uncompressed −= x; breakdown[2] −= v; breakdown[3] −= r |
+   | P' | used += v + r; compressed += c; uncompressed += x; breakdown[2] += v; breakdown[3] += r |
+   | ancestors | P's change (−(v + r), −c, −x) is propagated from P by S16 5.9.6 (with P's own reservation), and P''s change (v + r, c, x) from P' likewise |
+
+   E's own record (used, compressed, uncompressed, breakdown, quota,
+   reservation) does not change. The result does not depend on the order of
+   the two propagations; it is the state in which S16 5.9.7 holds for P, P'
+   and every ancestor with E counted under P' instead of P. Above the
+   closest common ancestor the changes cancel, except that the root's (and
+   any common ancestor's) used can change when a reservation on one of the
+   two paths absorbs part of the move.
+6. **Limit counts** (move only, feature `filesystem_limits` active). Let
+   f = E's `filesystem_count` + 1 (E itself) and s = E's `snapshot_count`
+   (after step 2). Subtract f from `com.joyent:filesystem_count` and s from
+   `com.joyent:snapshot_count` of P and of each ancestor upwards, stopping at
+   the first directory without the entry; add f and s to P' and its
+   ancestors in the same way. When the feature is not active nothing is
+   changed.
+
+Nothing else changes: E's other fields, properties ZAP and delegations;
+every dataset record, snapshot map, bookmark, deadlist and livelist; origin
+fields and next-clones and clones ZAPs; the pool property `bootfs` (it holds
+an object number); `com.ixsystems:snapshots_changed` (a dataset rename is
+not a snapshot rename). Inherited property values of E's subtree now come
+from P' and its ancestors (§5.3), without any stored change.
+
+#### 6.18.3 History
+
+One internal record (S08 3.6): `internal_name` = `rename`, `dsname` = the
+old full name, `dsid` = K's object, `history txg` = t, `history internal
+str` = `-> ` followed by the new full name.
+
+#### 6.18.4 Volumes
+
+The same rules apply; a volume can be renamed or moved, but can never be P'.
+Nothing on disk records a volume's device name: device paths are derived
+from the dataset name at run time and are changed in memory only, for the
+volume and its snapshots. The volume's object set (including the `size`
+entry, §6.7) is not touched.
+
+#### 6.18.5 Worked example
+
+Directories under the root directory T: A (used 1 200: breakdown[0] 200,
+breakdown[2] 300, breakdown[3] 700) with child E (used 300, reservation
+1 000, compressed 300, uncompressed 600), and B (used 500, all breakdown[0]).
+No other reservations. `zfs rename pool/A/E pool/B/E` in txg t:
+
+- r = 1 000 − 300 = 700.
+- A: used 1 200 − 1 000 = 200; breakdown[2] 0; breakdown[3] 0; compressed
+  −300, uncompressed −600.
+- B: used 500 + 1 000 = 1 500; breakdown[2] 300; breakdown[3] 700.
+- T: breakdown[2] −1 000 + 1 000, unchanged.
+- A's child map loses `E`, B's gains `E` → E; E.parent = B.
+- With `filesystem_limits` active and E's counts filesystem 2, snapshot 5:
+  A and its ancestors with entries lose 3 and 5; B and its ancestors gain 3
+  and 5 (T: net 0).
+
+If instead A had a reservation of 2 000, T would have charged max(1 200,
+2 000) = 2 000 for A before and still 2 000 after; B's increase of 1 000
+would then raise T.used by 1 000. The space check (6.18.1) covers this.
+
+#### 6.18.6 Checks after a rename
+
+- Child maps still form a tree; E appears only in P''s child map, under n',
+  and E.parent = P'.
+- No dataset record and no snapshot map changed; E's record changed only in
+  `parent`.
+- S16 5.9.7 holds for P, P' and all their ancestors (breakdown[2] = Σ child
+  used, breakdown[3] = Σ unused child reservations).
+- Every full name of a directory and snapshot in the pool is at most 255
+  bytes.
+- With `filesystem_limits`: in every directory that has the entries,
+  `filesystem_count` = number of its descendant directories not beginning
+  with `$`, and `snapshot_count` = number of snapshots, not beginning with
+  `%`, of itself and its descendants. The set of directories with the
+  entries is closed downwards (a directory's descendants have them when it
+  does).
+
+### 6.19 Renaming snapshots
+
+Renaming snapshot `F@s` to `F@s'` (`zfs rename F@s F@s'`), or, recursively
+(`zfs rename -r`), the snapshot named s of F and of every descendant, in one
+txg t, as an administrative change of pass 1.
+
+#### 6.19.1 Preconditions
+
+| Rule | Detail | Reference error |
+|---|---|---|
+| same dataset | both names have the same part before `@`; a snapshot cannot be moved to another dataset by renaming | EXDEV |
+| new name valid | s' is non-empty, consists only of `A–Z a–z 0–9 - _ . :` and space (no `/`, `@`, `#`), and is neither `.` nor `..`. Neither name may contain `%`. Names beginning with `$` therefore cannot be given. | EINVAL |
+| source exists | `F@s` exists (for `-r`, at F itself) | ENOENT |
+| scope | single: F only. Recursive: F and every directory below F reached through child maps, skipping entries beginning with `$` together with their subtrees; directories beginning with `%` are included. A dataset of the scope without a snapshot s is skipped silently. | — |
+| target free | in every dataset of the scope that has snapshot s: s' is not a key of its head's snapshot map, compared exactly, or case-insensitively when that head's flags bit 16 is set (§4.3). Renaming a snapshot to its own name, or, in a case-insensitive dataset, to a spelling that differs only in case, is therefore refused. | EEXIST |
+| length | in every dataset of the scope that has snapshot s: `name(directory)@s'` is at most 255 bytes | ENAMETOOLONG |
+
+**All or nothing.** Every check is made, for every dataset of the scope,
+before anything is changed; if any fails, nothing is renamed. All renames of
+one request are made in the same txg t; their order does not matter (each
+touches a different snapshot map).
+
+User holds, deferred destroy, clones of the snapshot and bookmarks made from
+it do not prevent a rename.
+
+#### 6.19.2 Record changes
+
+For each renamed snapshot S of head H in directory D, in txg t:
+
+1. **History** (written first, with the old name): §6.19.3.
+2. **Name.** The entry s is removed from H's snapshot map (exact match, or
+   the map's case-insensitive match when H's flags bit 16 is set) and the
+   entry s' → S (uint64) is added, with s' exactly as given.
+3. **`snapshots_changed`.** When `extensible_dataset` is enabled, D is
+   extended if needed (§6.8) and `com.ixsystems:snapshots_changed` is set to
+   the current time (seconds, nanoseconds).
+
+Unchanged: S's record (GUIDs, creation, deadlist, unique, holds, snapshot
+properties, next clones, flags), every other record and map, the
+`filesystem_limits` counts (no snapshot is created or destroyed), bookmarks
+(they record the snapshot's GUID and creation txg, not its name), clones'
+origin fields (object numbers; the `origin` property shows the new name),
+`tmp_userrefs` entries (keyed by object number) and `bootfs`.
+
+#### 6.19.3 History
+
+One internal record per renamed snapshot (S08 3.6): `internal_name` =
+`rename`, `dsname` = the old full snapshot name, `dsid` = S's object,
+`history txg` = t, `history internal str` = `-> @` followed by s'.
+
+#### 6.19.4 Volumes
+
+The same rules. A snapshot of a volume may have a device node; its name is
+not stored on disk and changes in memory only.
+
+#### 6.19.5 Worked example
+
+`pool/fs` (case-sensitive) has snapshots `a` and `b`; `pool/fs/x` has `a`;
+`pool/fs/y` has `b` only. `zfs rename -r pool/fs@a pool/fs@c` in txg t:
+`pool/fs` and `pool/fs/x` are renamed (`a` removed, `c` added in each head's
+snapshot map, both directories get a new `snapshots_changed`, two history
+records `rename` with detail `-> @c`); `pool/fs/y` is skipped. The same
+request with `@b` as the new name fails with EEXIST because of `pool/fs`
+(`pool/fs/y` alone would not be checked: it has no `a`), and nothing is
+renamed.
+
+#### 6.19.6 Checks after a snapshot rename
+
+- Each renamed snapshot object appears exactly once in its head's snapshot
+  map, under the new name; the old name is absent; the number of entries is
+  unchanged.
+- No two keys of a snapshot map are equal under that head's comparison
+  (exact, or case-insensitive when flags bit 16 is set).
+- No dataset or directory record changed, apart from the
+  `snapshots_changed` entries (and extension) of the affected directories.
+
 ## 7. Invariants
 
 - The bonus type of a DSL directory is 12 with length ≥ 256; of a DSL dataset
@@ -1444,6 +1947,30 @@ Write invariants (revision 4):
 - Snapshot creation changes no directory's used, compressed, uncompressed or
   breakdown[0…3]; only breakdown[4] (refreservation) and used may grow.
 
+Write invariants (revision 5):
+
+- Promotion and rename change no deadlist, livelist content, block pointer,
+  dataset `referenced`/`compressed`/`uncompressed`, head `unique`, previous
+  snapshot field or per-dataset feature entry. Promotion changes exactly one
+  `unique` (the origin snapshot's) and removes the livelists of the two
+  directories involved.
+- Every snapshot S satisfies S.directory = the directory whose head's
+  snapshot map contains S (checked after a promotion for every moved
+  snapshot).
+- For every directory D with origin O ≠ 0: O is a snapshot of another
+  directory D'; O.next snapshot is a dataset of D' (the oldest snapshot of
+  D' newer than O, or D''s head), never a dataset of D; the oldest dataset
+  of D is listed in O's next-clones ZAP (pool version ≥ 11) and D's head in
+  the clones ZAP of D' (pool version ≥ 26).
+- Snapshot names in one snapshot map are distinct under the head's
+  comparison; every full name of a directory and snapshot is at most 255
+  bytes.
+- A move changes no directory's own used, compressed or uncompressed other
+  than those of the old and new parents and their ancestors; a rename in
+  place changes no accounting at all.
+- The checks of §6.16.10, §6.18.6 and §6.19.6 hold after the respective
+  operation.
+
 ## 8. Examples
 
 To be filled from golden reference pools.
@@ -1454,19 +1981,25 @@ To be filled from golden reference pools.
 |---|---|---|
 | Q1 | Is the root block pointer of `$ORIGIN@$ORIGIN` a hole in pools created by current software, or does it reference an empty object set? Readers must accept both; confirm on a golden pool. (Revision 2: the reference writer's creation sequence, §6.5, creates no object set for `$ORIGIN`, so a hole is expected.) | open |
 | Q2 | `fsid GUID`: confirm that the stored value always fits in 56 bits on golden pools (writers generate it so; readers do not depend on it). | open |
-| Q3 | Write rules (space accounting deltas, snapshot and clone creation order, promote, destroy) are deferred to revision 2 for M6. | partly answered in revision 2 (pool creation, filesystem and volume creation, feature activation, block accounting: §6.5–§6.9, S16 §5.9); snapshot and clone creation, rename, promote, rollback, destroy still open (M6). Revision 4: snapshot creation, snapshot destroy, holds, rollback and clone creation answered (§6.10–§6.15); rename and promote still open (Q9) |
+| Q3 | Write rules (space accounting deltas, snapshot and clone creation order, promote, destroy) are deferred to revision 2 for M6. | partly answered in revision 2 (pool creation, filesystem and volume creation, feature activation, block accounting: §6.5–§6.9, S16 §5.9); snapshot and clone creation, rename, promote, rollback, destroy still open (M6). Revision 4: snapshot creation, snapshot destroy, holds, rollback and clone creation answered (§6.10–§6.15); rename and promote still open (Q9). Revision 5: promotion and rename answered (§6.16, §6.18, §6.19) |
 | Q4 | Delegated-permission "who" key format and permission names: to be specified in S20. | open (S20) |
 | Q5 | §6.5: confirm on a golden pool the full DSL contents after pool creation: the children count of `$ORIGIN@$ORIGIN` (2), its next-clones and the `$ORIGIN` clones ZAP holding the root dataset, the `$ORIGIN` head's single deadlist key 0, and the root dataset's single key-0 deadlist entry (revision 3 corrected key 1 and the empty root-dataset deadlist stated in revision 2; S19 Q1). | open |
 | Q6 | §6.5 notes: whether pools created by current tools have any extended DSL object, or `userobj_accounting`/`project_quota` entries on the root dataset, right after creation depends on when the creating software enables features and when it runs the accounting upgrade. Record what golden pools show; readers accept every combination. | open |
 | Q7 | The root dataset never has flag bit 16 set by the reference writer, even for a case-insensitive root filesystem; snapshot lookups in it are then case-sensitive. Confirm on a golden pool created with `casesensitivity=insensitive`. | open |
 | Q8 | §6.6 step 7: properties given at creation are set in a later txg by the reference writer. A writer may set them in the creation txg; confirm that no reader depends on either. | open |
-| Q9 | Clone promotion (§6.16) and snapshot/dataset rename are not specified. Promotion is large (moves snapshots and their deadlist space between directories, exchanges origins, recomputes `usedbysnapshots`, next-clones and clones ZAPs, removes livelists, adjusts bookmarks); to be specified in a later revision before any writer promotes. | open (M6) |
+| Q9 | Clone promotion (§6.16) and snapshot/dataset rename are not specified. Promotion is large (moves snapshots and their deadlist space between directories, exchanges origins, recomputes `usedbysnapshots`, next-clones and clones ZAPs, removes livelists, adjusts bookmarks); to be specified in a later revision before any writer promotes. | answered in revision 5: promotion §6.16, filesystem and volume rename (including moves) §6.18, snapshot rename (single and recursive) §6.19. No deadlist operation was needed (S19 unchanged). Follow-up points: Q16–Q21 |
 | Q10 | §6.14: rollback of a clone that has no snapshots of its own goes to the origin O, a snapshot of another directory (possible only through the programmatic interface). The reference writer then recomputes O.unique from the rolled-back head's empty deadlist, setting it to 0, which contradicts the snapshot-unique identity (S19 §6) when O.next is in O's own directory. This spec leaves O.unique unchanged. Confirm on a golden pool; a writer may simply refuse such a rollback. | open |
 | Q11 | §6.13: the reference writer processes `free_bpobj` (and the bptree) in pass 1 of every txg after the administrative changes, so blocks queued by a destroy in txg t can be freed in t. S16 5.5.1 case 3 and 5.5.4 say "a later txg"; they should read "the same or a later txg" (S16 not edited by this revision). Either is valid on disk. | open (S16) |
 | Q12 | §6.14.3: confirm on a golden pool the reference rollback's side effects (empty next-clones ZAP on S and empty clones ZAP on S's directory when they did not exist, history records of the temporary clone), and that readers and checkers accept empty next-clones and clones ZAPs. | open |
 | Q13 | §6.10.3: at pool version ≥ 27 a snapshot keeps the head's intent-log header; the log blocks it names are freed later by the head without any change to the snapshot. Confirm with S17 that readers and checkers ignore a snapshot's log header and do not count those blocks as allocated. | open (S17) |
 | Q14 | §6.12.4: the reference writer destroys the snapshots of one request in separate txgs. Confirm that applying several destroys in sequence within one txg gives the same records (believed so: each step leaves a state satisfying every invariant). | open |
 | Q15 | §6.17 examples are derived from the rules, not read from golden pools (no stock ZFS was available when revision 4 was written). Confirm them on golden pools, including the next-clones replacement of §6.10.5 and the refreservation change of §6.10.6. | open |
+| Q16 | §6.16.5: when promotion moves a version-2 bookmark record from H to K, the reference writer adds 1 to the `bookmark_v2` refcount and does not subtract 1 for the removal, so the refcount ends above the number of version-2 records (and the feature cannot become inactive again). This spec has a writer leave the refcount unchanged and checkers accept refcount ≥ count. Confirm on a golden pool. | open |
+| Q17 | §6.16.5: with `bookmark_written`, a deadlist key kept for a bookmark that promotion moves to K may remain in dl(H) and in deadlists derived from it. S19 §6 says every key other than K_chain is the creation txg of a bookmark "with flags bit 0"; it should read "of a bookmark of that head or of a head sharing that history". S19 is not edited by this revision. | open (S19) |
+| Q18 | §6.18.1: the reference writer checks the 255-byte limit for directories and snapshots of the renamed subtree but not for bookmarks, so a rename can leave a bookmark whose full name `fs#b` exceeds 255 bytes. A writer should refuse such a rename (ENAMETOOLONG); readers must not fail on such a name. Confirm the reader behaviour of current tools. | open |
+| Q19 | §6.16.8: promotion sets `snapshots_changed` on the origin directory D (snapshots removed) but the reference writer does not set it on E (snapshots added). A writer may set it on E too; confirm no reader depends on either. | open |
+| Q20 | §6.16.9, §6.18.5, §6.19.5 are derived from the rules, not read from golden pools. Confirm them, in particular O.unique, both directories' breakdown[0] and [1] after a promotion, the clones/next-clones ZAP changes, and the round trip of §6.16.10. | open |
+| Q21 | §6.16.7: the `head_errlog` move uses `birth` < o (strictly), so error entries for blocks born in txg o stay with H although O (which holds them) now belongs to E. Confirm with S08 3.7.2 whether checkers should treat that as acceptable. | open (S08) |
 
 ## 10. Revision history
 
@@ -1476,3 +2009,4 @@ To be filled from golden reference pools.
 | 2 | 2026-12-01 | scope note on write rules; new 6.5: pool creation; new 6.6: creating a filesystem or volume; new 6.7: volume object set at creation; new 6.8: extending DSL objects and activating per-dataset features; new 6.9: accounting when blocks are born and freed (equations in S16); write invariants added to 7; Q1 note, Q3 partly answered, Q5–Q8 added |
 | 3 | 2026-12-01 | §6.5: `$ORIGIN` head deadlist entry key is 0, not 1; a dataset created from `$ORIGIN@$ORIGIN` gets one empty entry with key 0, not an empty deadlist (S19 §5.3); notes on own vs shared empty bpobj; §6.6 step 3 states the new dataset's deadlist; Q5 updated |
 | 4 | 2026-12-01 | new 6.10: snapshot creation (record by record, preconditions, order in the txg, several snapshots per txg, volumes, history, feature effects); new 6.11: head writes after a snapshot; new 6.12: snapshot destroy (preconditions, deferred destroy, record changes, freeing S's objects, user holds, features); new 6.13: `free_bpobj` processing; new 6.14: rollback (normative result, reference method, features); new 6.15: clone creation (flags, intent-log reset, accounting, features); 6.16: promotion left open; 6.17: worked examples; 6.9 last note updated; revision-4 write invariants; Q3 updated; Q9–Q15 added |
+| 5 | 2026-12-01 | 6.16: clone promotion specified (notation, preconditions, moved space and new usedbysnapshots/unique formulas, record changes, bookmarks, space, history, error logs, encryption, features, worked example, checks); new 6.18: renaming or moving a filesystem or volume (preconditions, child maps, parent, accounting with reservations, limit counts, history, volumes, example, checks); new 6.19: single and recursive snapshot rename (all-or-nothing rule, `snapshots_changed`, history, example, checks); 6.9 note updated; revision-5 write invariants; Q3 and Q9 answered; Q16–Q21 added |

@@ -9,6 +9,7 @@
 # OUTDIR/<pool>.features (zpool get feature@* output) and the zdb -C config.
 set -euo pipefail
 OUT=${1:?usage: make-native-features.sh OUTDIR}
+mkdir -p "$OUT"
 SCRATCH=$(mktemp -d /var/tmp/nfeat.XXXXXX)
 trap 'for p in f-default f-raidz; do zpool export -f $p 2>/dev/null || true; done; rm -rf "$SCRATCH"' EXIT
 make_pool() {   # make_pool NAME LAYOUT COUNT

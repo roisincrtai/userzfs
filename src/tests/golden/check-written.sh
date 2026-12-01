@@ -40,6 +40,19 @@ export_pool() {
     for _ in 1 2 3 4 5 6 7 8 9 10; do zpool export "$1" 2>/dev/null && return 0; sleep 1; done
     zpool export "$1"
 }
+# Destroys may meet a zvol device of the dataset (or a snapshot's, with
+# snapdev=visible) that udev still holds: retry while "busy".
+destroy_retry() {
+    local out
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        udevadm settle 2>/dev/null
+        out=$(zfs destroy "$@" 2>&1) && return 0
+        echo "$out"
+        grep -q "is busy" <<< "$out" || return 1
+        sleep 1
+    done
+    return 1
+}
 drop_loops() {
     for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null; done
     LOOPS=()
@@ -111,10 +124,10 @@ for d in "$DIR"/*/; do
         # destroys walk the deadlists libuserzfs wrote.
         if zpool import -N -d "$src" "$p" >> "$log" 2>&1; then
             for c in $(zfs list -H -o name,origin -t volume,filesystem -r "$p" | awk '$2 != "-" {print $1}'); do
-                zfs destroy -r "$c" >> "$log" 2>&1 || fail+=("native destroy of clone $c")
+                destroy_retry -r "$c" >> "$log" 2>&1 || fail+=("native destroy of clone $c")
             done
             for s in $(zfs list -H -o name -t snapshot -r "$p"); do
-                zfs destroy "$s" >> "$log" 2>&1 || fail+=("native destroy of $s")
+                destroy_retry "$s" >> "$log" 2>&1 || fail+=("native destroy of $s")
             done
             zpool sync "$p"; sleep 1; zpool sync "$p"
             export_pool "$p" >> "$log" 2>&1 || fail+=("export after native destroys")

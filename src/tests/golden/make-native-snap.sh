@@ -9,6 +9,7 @@
 # snapshot, which must never change).
 set -euo pipefail
 OUT=${1:?usage: make-native-snap.sh OUTDIR}
+mkdir -p "$OUT"
 SCRATCH=$(mktemp -d /var/tmp/nsnap.XXXXXX)
 trap 'for p in n-snap n-snapm; do zpool export -f $p 2>/dev/null || true; done; rm -rf "$SCRATCH"' EXIT
 
