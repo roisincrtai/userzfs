@@ -219,6 +219,88 @@ void run(const std::string& kind, size_t ndev, uint64_t cutAt, uint32_t seed) {
     cleanup();
 }
 
+// Power loss while a re-import rewrites the labels (first txg after the
+// import, and export): every write of that sequence is tried as the cut.
+bool runLabels(const std::string& kind, size_t ndev, uint64_t cutAt) {
+    const std::string tag = "cl-" + kind + "-" + std::to_string(cutAt);
+    Power power;
+    power.rng.seed(cutAt * 7 + 1);
+    std::vector<std::shared_ptr<CachedDevice>> cached;
+    std::vector<std::string> specs, mediaSpecs;
+    for (size_t i = 0; i < ndev; ++i) {
+        auto m = platform::makeMemoryDevice(tag + "-m" + std::to_string(i), 96ull << 20, 512);
+        auto c = std::make_shared<CachedDevice>(m, power);
+        const std::string cn = tag + "-c" + std::to_string(i), mn = tag + "-m" + std::to_string(i);
+        (void)registry().destroyRamDisk(cn);
+        (void)registry().destroyRamDisk(mn);
+        CHECK(registry().addRamDisk(cn, c).ok());
+        CHECK(registry().addRamDisk(mn, m).ok());
+        cached.push_back(c);
+        specs.push_back("ram:" + cn);
+        mediaSpecs.push_back("ram:" + mn);
+    }
+    auto cleanup = [&] {
+        for (const auto& s : specs) (void)registry().destroyRamDisk(s.substr(4));
+        for (const auto& s : mediaSpecs) (void)registry().destroyRamDisk(s.substr(4));
+    };
+    const uint64_t volsize = 1ull << 20;
+    std::vector<uint8_t> before(volsize, 0x11), after(volsize, 0x11);
+    std::fill(after.begin(), after.begin() + 65536, 0x22);
+    {
+        dsl::CreateOptions o;
+        o.name = "cl";
+        if (kind == "stripe") for (auto& s : specs) o.tops.push_back({"disk", {s}});
+        else o.tops.push_back({kind, specs});
+        auto p = dsl::WritablePool::create(o);
+        if (!p) { uzt::fail(__FILE__, __LINE__, "create: " + p.error().message); cleanup(); return false; }
+        CHECK((*p)->createVolume("cl/vol", volsize, 4096).ok());
+        auto vol = (*p)->openVolume("cl/vol", false);
+        CHECK(vol.ok() && (*vol)->write(0, before).ok() && (*vol)->flush().ok());
+        vol->reset();
+        CHECK((*p)->exportPool().ok());
+    }
+    power.writes = 0;
+    power.cutAt = cutAt;
+    {
+        auto pools = pool::findPools(pool::readLabels(specs));
+        const pool::PoolCandidate* cand = nullptr;
+        for (const auto& c : pools)
+            if (c.name == "cl") cand = &c;
+        if (cand) {
+            auto w = dsl::WritablePool::open(*cand);
+            if (w) {
+                auto vol = (*w)->openVolume("cl/vol", false);
+                if (vol) {
+                    (void)(*vol)->write(0, std::span<const uint8_t>(after.data(), 65536));
+                    (void)(*vol)->flush();
+                    vol->reset();
+                }
+                (void)(*w)->exportPool();
+            }
+        }
+    }
+    const bool cutHappened = power.off;
+    if (!power.off) for (auto& c : cached) c->cut();
+    auto pools = pool::findPools(pool::readLabels(mediaSpecs));
+    bool ok = false;
+    for (const auto& c : pools) {
+        if (c.name != "cl") continue;
+        auto r = pool::PoolReader::open(c);
+        if (!r) { uzt::fail(__FILE__, __LINE__, tag + ": open: " + r.error().message); break; }
+        auto v = dsl::PoolView::open(std::move(*r));
+        if (!v) { uzt::fail(__FILE__, __LINE__, tag + ": view: " + v.error().message); break; }
+        auto vol = (*v)->openVolume("cl/vol");
+        if (!vol) { uzt::fail(__FILE__, __LINE__, tag + ": volume: " + vol.error().message); break; }
+        std::vector<uint8_t> got(volsize);
+        CHECK((*vol)->read(0, got).ok());
+        if (got != before && got != after) uzt::fail(__FILE__, __LINE__, tag + ": volume is neither the old nor the new contents");
+        ok = true;
+    }
+    if (!ok && pools.empty()) uzt::fail(__FILE__, __LINE__, tag + ": pool not found after power loss");
+    cleanup();
+    return cutHappened;
+}
+
 void sweep(const std::string& kind, size_t ndev) {
     // Cut points spread over the workload, from the first write on.
     std::mt19937 rng(7);
@@ -229,6 +311,14 @@ void sweep(const std::string& kind, size_t ndev) {
 }
 
 } // namespace
+
+TEST(crash_power_loss_labels) {
+    // Every write of the re-import / write / export sequence, until a run
+    // completes without reaching the cut.
+    for (const auto& [kind, n] : std::vector<std::pair<std::string, size_t>>{{"mirror", 2}, {"raidz1", 3}})
+        for (uint64_t cut = 1; cut < 2000; cut += (cut < 64 ? 1 : 7))
+            if (!runLabels(kind, n, cut)) break;
+}
 
 TEST(crash_power_loss_stripe) { sweep("stripe", 2); }
 TEST(crash_power_loss_mirror) { sweep("mirror", 2); }

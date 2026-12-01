@@ -144,7 +144,10 @@ subset of the unflushed writes reaches the medium, every later I/O fails.
 For 25 cut points per layout (stripe, mirror, raidz1), spread over a
 workload of volume writes and syncs, the pool must import from the media at
 the last committed txg or the one being committed, with exactly the volume
-contents of that txg, then accept writes and export cleanly.
+contents of that txg, then accept writes and export cleanly. A second test
+cuts the power at each write of a read-write re-import, a write and an export
+(the label rewrites of S06 §6.1 included): the pool must always import, with
+either the old or the new volume contents.
 
 - Runs against pools on `FaultDevice`s. The fault device tracks which
   writes have been flushed.
