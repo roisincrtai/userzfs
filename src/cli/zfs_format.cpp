@@ -155,7 +155,7 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
         }
         return;
     }
-    if (sub == "export" || sub == "create" || sub == "sync") return;
+    if (sub == "export" || sub == "create" || sub == "sync" || sub == "destroy") return;
     if (sub == "list" || sub == "iostat") {
         if (r.get("pools").items().empty()) { std::printf("no pools available\n"); return; }
         std::string cols = optionValue(args, "-o");
@@ -241,7 +241,7 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
 }
 
 void printZfs(const std::string& sub, const std::vector<std::string>& args, const Value& r) {
-    if (sub == "create") return;
+    if (sub == "create" || sub == "destroy") return;
     bool scripted = hasFlag(args, 'H'), parsable = hasFlag(args, 'p');
     const auto& list = r.get("datasets").items();
     if (sub == "list") {

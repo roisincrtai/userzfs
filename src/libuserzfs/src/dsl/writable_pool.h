@@ -79,12 +79,16 @@ public:
     // zfs create -V: a volume `name` (pool/a/b) of `volsize` bytes.
     Result<void> createVolume(const std::string& name, uint64_t volsize, uint32_t volblocksize);
     Result<std::unique_ptr<WritableVolume>> openVolume(const std::string& name, bool readOnly);
+    // zfs destroy of a volume without snapshots (S19 §5.7, §5.8 in one txg).
+    Result<void> destroyVolume(const std::string& name);
 
     // Syncs and commits the open txg if anything changed.
     Result<void> sync();
     // Syncs, then writes the labels with state "exported" (S05 §7.1).
     // Nothing may be used afterwards.
     Result<void> exportPool();
+    // zpool destroy: like export, with the labels marked destroyed (state 2).
+    Result<void> destroyPool();
 
     // Datasets as the read-only view describes them (names, kinds, space).
     Result<std::vector<DatasetInfo>> datasets();
@@ -128,6 +132,7 @@ private:
 
     Result<void> syncLocked();
     Result<void> processSyncBplist(uint64_t txg);
+    Result<void> collectTree(const format::BlockPointer& bp, std::vector<format::BlockPointer>& out);
     Result<void> commit(uint64_t txg, const format::BlockPointer& rootBp, bool configChanged);
 
     std::mutex m_mutex;

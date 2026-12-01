@@ -57,6 +57,7 @@ private:
     std::map<std::string, uzfs_pool_t*> m_pools;
     std::map<std::string, int> m_servedVolumes;   // pool -> volumes open in services
     std::map<std::string, bool> m_writable;       // pool -> imported read-write
+    std::map<std::string, int> m_servedNames;     // volume -> handles open in services
     // Periodic txg sync of writable pools (every 5 s).
     std::thread m_syncThread;
     std::mutex m_syncMutex;

@@ -136,14 +136,16 @@ Served today (milestones M1–M3; `userzfsd/pools.cpp`):
 | Command | Options | Notes |
 |---|---|---|
 | `zpool create` | `-f`, `-d`, `-o ashift=N`, `pool` `vdev`… | devices, `mirror`, `raidz1`–`raidz3`; version 5000 with no features enabled (`-o feature@…=enabled` is refused); log, cache, spare, special and dedup vdevs are refused |
-| `zpool import` | `-d dir`…, `-o readonly=on\|off`, `-a`, `pool` or GUID | read-write by default; a pool the writer cannot handle (enabled features) is imported read-only unless `readonly=off` was asked. No name: lists importable pools; without `-d` it looks at the `scan` list and the configured pools' devices (never a sweep of `/dev`) |
+| `zpool import` | `-d dir`…, `-o readonly=on\|off`, `-a`, `-D`, `pool` or GUID | read-write by default; a pool the writer cannot handle (enabled features) is imported read-only unless `readonly=off` was asked. No name: lists importable pools; without `-d` it looks at the `scan` list and the configured pools' devices (never a sweep of `/dev`) |
 | `zpool export` | `pool`… | writable pools are synced and their labels marked exported; refused while volumes are served |
+| `zpool destroy` | `-f`, `pool` | writable pools; the labels are marked destroyed; refused while volumes are served |
 | `zpool sync` | `pool`… | commits a txg now (writable pools also sync every 5 s) |
 | `zpool list` | `-H`, `-p`, `-o` | SIZE, ALLOC, FREE (writable pools), HEALTH, READONLY |
 | `zpool status` | `pool`… | vdev tree with health (ONLINE / DEGRADED / UNAVAIL from the open devices and the redundancy) |
 | `zpool get` | `prop,…\|all` | size, health, guid, version, readonly, txg |
 | `zfs list` | `-H`, `-p`, `-r`, `-d`, `-t`, `-o` | name, type, used, refer, volsize, volblocksize, origin, guid, creation, … |
 | `zfs get` | `prop,…\|all`, `-H`, `-p`, `-r` | the properties M1 can report; source `-` |
+| `zfs destroy` | `-f`, `pool/volume` | volumes without snapshots, in one txg; refused while the volume is served |
 | `zfs create -V` | `size`, `-b size`, `-o volblocksize=size`, `-s` | volumes (sparse: no refreservation yet); filesystems are refused until the ZPL exists |
 
 Pools named in `pools:` with `import: true` are imported at startup,

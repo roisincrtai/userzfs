@@ -176,13 +176,51 @@ void roundTrip(const std::string& kind) {
             vol->reset();
         }
         CHECK((*p)->createVolume(pname + "/vol2", 1 << 20, 4096).ok());
+        // A volume filled and destroyed gives its space back.
+        auto before = (*p)->spaceStats().allocated;
+        CHECK((*p)->createVolume(pname + "/gone", 4 << 20, 16384).ok());
+        {
+            auto g = (*p)->openVolume(pname + "/gone", false);
+            CHECK(g.ok());
+            if (g) {
+                auto d = pattern(4 << 20, 5);
+                CHECK((*g)->write(0, d).ok());
+                CHECK((*g)->flush().ok());
+            }
+        }
+        const auto filled = (*p)->spaceStats().allocated;
+        CHECK(filled >= before + (4u << 20));
+        CHECK((*p)->destroyVolume(pname + "/gone").ok());
+        CHECK((*p)->destroyVolume(pname + "/gone").error().code == UZFS_ENOENT);
+        CHECK(!(*p)->destroyVolume(pname));   // not a volume
+        // Freed space is no longer allocated; it stays deferred for two
+        // txgs (S16 §5.5.2), then is free again.
+        auto st = (*p)->spaceStats();
+        CHECK(st.allocated + (4u << 20) <= filled);
+        CHECK(st.deferred >= (4u << 20));
+        for (int i = 0; i < 3; ++i) {
+            auto v2 = (*p)->openVolume(pname + "/vol2", false);
+            CHECK(v2.ok());
+            if (v2) {
+                auto d = pattern(512, 40 + i);
+                CHECK((*v2)->write(0, d).ok());
+                CHECK((*v2)->flush().ok());
+            }
+        }
+        CHECK((*p)->spaceStats().deferred < (4u << 20));
         CHECK((*p)->exportPool().ok());
     }
     {
         auto v = openReadOnly(disks, pname);
         if (v) {
             checkVolume(*v, pname + "/vol", image);
-            checkVolume(*v, pname + "/vol2", std::vector<uint8_t>(1 << 20, 0));
+            std::vector<uint8_t> vol2(1 << 20, 0);
+            auto last = pattern(512, 42);
+            std::copy(last.begin(), last.end(), vol2.begin());
+            checkVolume(*v, pname + "/vol2", vol2);
+            auto ds = v->datasets();
+            CHECK(ds.ok());
+            if (ds) CHECK_EQ(ds->size(), size_t(3));   // root, vol, vol2 (gone is gone)
         }
     }
     dropRamDisks(disks);

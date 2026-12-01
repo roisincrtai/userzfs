@@ -7,6 +7,7 @@
 #include "../zap/zap_writer.h"
 
 #include <algorithm>
+#include "../format/objtype.h"
 #include <cstring>
 #include <ctime>
 #include <random>
@@ -744,6 +745,123 @@ Result<void> WritablePool::exportPool() {
     if (auto r = syncLocked(); !r) return r;
     m_exported = true;
     return {};
+}
+
+Result<void> WritablePool::destroyPool() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (auto r = syncLocked(); !r) return r;
+    m_state = 2;   // destroyed (S05 §7.1)
+    m_configDirty = true;
+    if (auto r = syncLocked(); !r) return r;
+    m_exported = true;
+    return {};
+}
+
+Result<void> WritablePool::collectTree(const format::BlockPointer& bp, std::vector<format::BlockPointer>& out) {
+    if (bp.isHole() || bp.embedded) return {};
+    if (bp.isGang()) return makeError(UZFS_ENOTSUP, "freeing gang blocks is not supported yet");
+    out.push_back(bp);
+    const bool walkData = bp.level > 0 || bp.type == format::objtype::kDnode || bp.type == format::objtype::kObjset;
+    if (!walkData) return {};
+    auto data = m_blocks->read(bp);
+    if (!data) return data.error();
+    std::span<const uint8_t> b(data->data(), data->size());
+    auto childBps = [&](const dmu::DnodeInfo& d) -> Result<void> {
+        if (!d.allocated()) return {};
+        for (const auto& c : d.blkptr)
+            if (auto r = collectTree(c, out); !r) return r;
+        if (d.spill)
+            if (auto r = collectTree(*d.spill, out); !r) return r;
+        return {};
+    };
+    if (bp.level > 0) {
+        for (size_t off = 0; off + format::kBlockPointerSize <= b.size(); off += format::kBlockPointerSize) {
+            auto c = format::decodeBlockPointer(std::span<const uint8_t, format::kBlockPointerSize>(b.data() + off, format::kBlockPointerSize), data->order);
+            if (!c) return c.error();
+            if (auto r = collectTree(*c, out); !r) return r;
+        }
+        return {};
+    }
+    if (bp.type == format::objtype::kDnode) {
+        auto slots = dmu::dnodeSlotMap(b);
+        if (!slots) return slots.error();
+        for (size_t i = 0; i < slots->size(); ++i) {
+            int n = (*slots)[i];
+            if (n <= 0) continue;
+            auto d = dmu::decodeDnode(b.subspan(i * 512, size_t(n) * 512), data->order, 0);
+            if (!d) return d.error();
+            if (auto r = childBps(*d); !r) return r;
+        }
+        return {};
+    }
+    // Object-set root: meta-dnode, then the accounting dnodes when present (S09).
+    for (size_t off : {size_t(0), size_t(1024), size_t(1536), size_t(2048)}) {
+        if (off + 512 > b.size()) break;
+        if (off == 0 || std::any_of(b.begin() + off, b.begin() + off + 512, [](uint8_t x) { return x != 0; })) {
+            auto d = dmu::decodeDnode(b.subspan(off, 512), data->order, 0);
+            if (!d) return d.error();
+            if (auto r = childBps(*d); !r) return r;
+        }
+    }
+    return {};
+}
+
+Result<void> WritablePool::destroyVolume(const std::string& name) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    Dataset* d = findDataset(name);
+    if (!d) return makeError(UZFS_ENOENT, "dataset does not exist: " + name);
+    if (d->snapshot) return makeError(UZFS_ENOTSUP, "destroying snapshots is not supported yet");
+    if (d->objsetType != dmu::kObjsetTypeZvol) return makeError(UZFS_ENOTSUP, "only volumes can be destroyed so far");
+    for (auto& [n, o] : m_datasets)
+        if (n.rfind(name + "@", 0) == 0) return makeError(UZFS_EBUSY, name + " has snapshots");
+    auto pre = ds(d->dsObj);
+    if (!pre) return pre.error();
+    if (pre->prevSnap != m_originSnap) return makeError(UZFS_ENOTSUP, "destroying clones is not supported yet");
+    // Everything written so far is committed first; the volume's tree is then
+    // released in one txg together with its DSL objects.
+    if (auto r = syncLocked(); !r) return r;
+    d->os.reset();
+    const uint64_t t = m_openTxg;
+    auto h = ds(d->dsObj);
+    if (!h) return h.error();
+    auto e = dir(d->dirObj);
+    if (!e) return e.error();
+    std::vector<format::BlockPointer> blocks;
+    if (auto r = collectTree(h->rootBp, blocks); !r) return r;
+    for (const auto& bp : blocks) m_writer->free(bp, t);
+    // The directory's space leaves its ancestors (S16 §5.9.3 case A for every block).
+    if (auto r = chargeDirectory(d->dirObj, -int64_t(e->used), -int64_t(e->compressed), -int64_t(e->uncompressed), true); !r)
+        return r;
+    // S19 §5.7: unlink from the origin snapshot.
+    auto o = ds(h->prevSnap);
+    if (!o) return o.error();
+    o->children -= 1;
+    if (o->nextClones)
+        if (auto r = zap::ZapWriter(*m_mos, o->nextClones).remove(hexKey(d->dsObj)); !r) return r;
+    if (auto r = putDs(h->prevSnap, *o); !r) return r;
+    if (auto od = dir(o->directory); od && od->clones)
+        if (auto r = zap::ZapWriter(*m_mos, od->clones).remove(hexKey(d->dsObj)); !r) return r;
+    // The deadlist and its (empty) entry bpobjs.
+    std::vector<uint64_t> bpobjs;
+    if (auto r = zapForEach(h->deadlist, [&](const std::string&, uint64_t v) { bpobjs.push_back(v); }); !r) return r;
+    for (uint64_t b : bpobjs) {
+        auto bb = m_mos->bonus(b);
+        if (bb && bb->size() >= 8 && load64(bb->data(), m_mos->order()) != 0)
+            return makeError(UZFS_ENOTSUP, "deadlist of " + name + " is not empty");
+        if (auto r = m_mos->destroyObject(b); !r) return r;
+    }
+    for (uint64_t obj : {h->deadlist, h->snapMap, e->childMap, e->props, e->delegations, e->clones, d->dsObj})
+        if (obj)
+            if (auto r = m_mos->destroyObject(obj); !r) return r;
+    auto parent = dir(e->parent);
+    if (!parent) return parent.error();
+    const std::string leaf = name.substr(name.rfind('/') + 1);
+    if (auto r = zap::ZapWriter(*m_mos, parent->childMap).remove(leaf); !r) return r;
+    if (auto r = m_mos->destroyObject(d->dirObj); !r) return r;
+    m_datasets.erase(name);
+    m_adminDirty = true;
+    return syncLocked();
 }
 
 WritablePool::~WritablePool() = default;

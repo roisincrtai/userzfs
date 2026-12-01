@@ -134,6 +134,9 @@ UZFS_API int uzfs_pool_export(uzfs_pool_t *pool);
  * imported for writing. */
 UZFS_API int uzfs_pool_create(const char *name, const char *const *vdevs, size_t nvdevs,
                               uint32_t ashift, int force, uzfs_pool_t **out);
+/* zpool destroy: syncs, marks the labels destroyed and closes the pool.  The
+ * handle is freed even when an error is returned. */
+UZFS_API int uzfs_pool_destroy(uzfs_pool_t *pool);
 /* Writes and commits everything changed so far (one txg). */
 UZFS_API int uzfs_pool_sync(uzfs_pool_t *pool);
 /* zfs create -V: a volume `name` (pool/.../vol) of `volsize` bytes with
@@ -153,6 +156,8 @@ UZFS_API int uzfs_pool_datasets(uzfs_pool_t *pool, char **out_json);
 /* Opens a volume (or a volume snapshot) for reading. */
 UZFS_API int uzfs_volume_open(uzfs_pool_t *pool, const char *name, uzfs_volume_t **out,
                               uint64_t *size, uint32_t *block_size);
+/* zfs destroy of a volume (one without snapshots); no handle may be open. */
+UZFS_API int uzfs_volume_destroy(uzfs_pool_t *pool, const char *name);
 /* Opens a volume of a writable pool for reading and writing. */
 UZFS_API int uzfs_volume_open_rw(uzfs_pool_t *pool, const char *name, uzfs_volume_t **out,
                                  uint64_t *size, uint32_t *block_size);

@@ -273,6 +273,29 @@ int uzfs_pool_create(const char* name, const char* const* vdevs, size_t nvdevs, 
     return UZFS_OK;
 }
 
+int uzfs_pool_destroy(uzfs_pool_t* pool) {
+    if (!pool) return uzfsFail(UZFS_EINVAL, "pool handle missing");
+    if (!pool->writer) {
+        delete pool;
+        return uzfsFail(UZFS_EROFS, "pool is imported read-only");
+    }
+    std::string name = pool->writer->name();
+    auto r = pool->writer->destroyPool();
+    delete pool;
+    if (!r) return uzfsFail(r.error().code, name + ": " + r.error().message);
+    uzfsLog(UZFS_LOG_INFO, "pool", "destroyed " + name);
+    return UZFS_OK;
+}
+
+int uzfs_volume_destroy(uzfs_pool_t* pool, const char* name) {
+    if (!pool || !name) return uzfsFail(UZFS_EINVAL, "pool and name are required");
+    if (!pool->writer) return uzfsFail(UZFS_EROFS, "pool is imported read-only");
+    auto r = pool->writer->destroyVolume(name);
+    if (!r) return uzfsFail(r.error().code, r.error().message);
+    uzfsLog(UZFS_LOG_INFO, "pool", std::string("destroyed volume ") + name);
+    return UZFS_OK;
+}
+
 int uzfs_pool_sync(uzfs_pool_t* pool) {
     if (!pool) return uzfsFail(UZFS_EINVAL, "pool handle missing");
     if (!pool->writer) return UZFS_OK;

@@ -131,6 +131,7 @@ a second time.
 |---|---|---|
 | mkpool | stripe of 2, mirror, raidz1, raidz2, raidz3; volblocksize 4K–128K | pass |
 | natively modified, re-written by libuserzfs | the same five | pass |
+| mkpool with lzjb metadata and a filled volume destroyed before export | stripe, mirror, raidz1 | pass (no leaks: the freed space is back in the space maps) |
 | `write.sh` through userzfsd | stripe, mirror, raidz2 at ashift 12; NBD-written data | pass |
 | raw block devices in `uzfs-linux` (`linux-write-*.sh`) | raidz1 of four disks; ext4 written by open-iscsi, data by the kernel NBD client (16/16 client checks) | pass (disk leaves imported natively through loop devices) |
 

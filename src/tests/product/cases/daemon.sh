@@ -116,7 +116,7 @@ contains "zpool list wording" "no pools available"
 expect "zpool status with no imported pools" 0 "$CLI" -s "$SOCK" zpool status
 expect "zfs list with no datasets" 0 "$CLI" -s "$SOCK" zfs list
 contains "zfs list wording" "no datasets available"
-expect "zpool destroy reports not implemented" 1 "$CLI" -s "$SOCK" zpool destroy tank
+expect "zpool scrub reports not implemented" 1 "$CLI" -s "$SOCK" zpool scrub tank
 contains "not implemented message" "not implemented yet"
 expect "zfs snap alias maps to snapshot" 1 "$CLI" -s "$SOCK" zfs snap tank@a
 contains "alias resolved" "zfs snapshot"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# covers: ZPOO-009 ZPOO-011 ZPOO-013 ZPOO-017 ZPOO-026 ZFS-004
+# covers: ZPOO-009 ZPOO-011 ZPOO-012 ZPOO-013 ZPOO-017 ZPOO-026 ZFS-004 ZFS-005
 #
 # write.sh — the write path through userzfsd (milestone M3): zpool create
 # (stripe, mirror, raidz), zfs create -V, export and read-write re-import,
@@ -56,6 +56,19 @@ expect "zfs list volumes" 0 c zfs list -H -p -o name,type,volsize,volblocksize -
 contains "ws/vol 32 MiB" $'ws/vol\tvolume\t33554432\t16384'
 contains "wm/vol 8K blocks" $'wm/vol\tvolume\t16777216\t8192'
 contains "wr/vol 128K blocks" $'wr/vol\tvolume\t33554432\t131072'
+expect "zfs create -V scratch" 0 c zfs create -V 8M ws/scratch
+expect "zfs destroy of a volume" 0 c zfs destroy ws/scratch
+expect "zfs destroy of a missing volume" 1 c zfs destroy ws/scratch
+expect "zfs destroy of the root dataset is refused" 1 c zfs destroy ws
+expect "zfs destroy -r (not yet)" 1 c zfs destroy -r ws/vol
+expect "scratch gone from zfs list" 0 c zfs list -H -o name -r ws
+if [[ "$OUT" != *scratch* ]]; then ok "destroyed volume not listed"; else bad "destroyed volume not listed" "$OUT"; fi
+mkdir -p "$DEV/wd"; c mkfile 128M "$DEV/wd/d0.img" > /dev/null
+expect "zpool create for destroy" 0 c zpool create wd "$DEV/wd/d0.img"
+expect "zpool destroy" 0 c zpool destroy wd
+expect "destroyed pool not importable by name" 1 c zpool import -d "$DEV/wd" wd
+expect "zpool create on a destroyed pool's device needs no -f" 0 c zpool create wd2 "$DEV/wd/d0.img"
+expect "zpool destroy wd2" 0 c zpool destroy wd2
 expect "zpool sync" 0 c zpool sync
 expect "zpool export" 0 c zpool export ws wm wr
 expect "nothing imported after export" 0 c zpool list -H -o name
@@ -93,6 +106,8 @@ ISCSI_PORT=$((20000 + RANDOM % 20000))
 start_daemon "$WORK/rw.yaml"
 expect "iscsi status (json)" 0 c --json iscsi status
 if [[ "$OUT" == *'"readonly": false'* ]]; then ok "volume LUN is writable"; else bad "volume LUN is writable" "$OUT"; fi
+expect "zfs destroy of a served volume is refused" 1 c zfs destroy ws/vol
+contains "busy" "busy"
 
 if command -v qemu-img > /dev/null; then
     head -c $((32 << 20)) /dev/urandom > "$WORK/vol.src"

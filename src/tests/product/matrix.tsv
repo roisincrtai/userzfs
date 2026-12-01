@@ -34,7 +34,7 @@ ZPOO-008	zpool	version	M1	-
 ZPOO-009	zpool	create: single-device pools (files, raw disks)	M3	write.sh
 ZPOO-010	zpool	create -o/-O properties, -m, -R, -t, -n	M3	-
 ZPOO-011	zpool	create mirror (2-way, 3-way)	M3	write.sh
-ZPOO-012	zpool	destroy (-f)	M3	-
+ZPOO-012	zpool	destroy (-f)	M3	write.sh
 ZPOO-013	zpool	export (-f) and re-import	M3	write.sh
 ZPOO-014	zpool	set (writable pool properties)	M3	-
 ZPOO-015	zpool	add (data vdevs, -n, -f)	M3	-
@@ -76,7 +76,7 @@ ZFS-001	zfs	list (-r, -d, -t, -o, -s, -S, -H, -p)	M1	golden.sh
 ZFS-002	zfs	get (-r, -d, -H, -p, -o, -s, all properties)	M1	golden.sh
 ZFS-003	zfs	version	M1	-
 ZFS-004	zfs	create -V (thick), -s (sparse), -b volblocksize, -o properties, -p	M3	write.sh
-ZFS-005	zfs	destroy (-f, -n, -v, -p)	M3	-
+ZFS-005	zfs	destroy (-f, -n, -v, -p)	M3	write.sh
 ZFS-006	zfs	set/inherit (volume properties)	M3	-
 ZFS-007	zfs	snapshot (-r, -o, multiple names atomically)	M6	-
 ZFS-008	zfs	rollback (-r, -R, -f)	M6	-

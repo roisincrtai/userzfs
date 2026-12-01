@@ -145,6 +145,16 @@ int main(int argc, char** argv) {
         auto p = dsl::WritablePool::create(o);
         if (!p) die("create: " + p.error().message);
         uint32_t seed = 1;
+        // A scratch volume, filled and destroyed: its space must come back.
+        {
+            Vol tmp{name + "/scratch", 8 << 20, 16384, std::vector<uint8_t>(8 << 20)};
+            if (auto r = (*p)->createVolume(tmp.name, tmp.size, tmp.block); !r) die("create scratch: " + r.error().message);
+            auto h = (*p)->openVolume(tmp.name, false);
+            if (!h) die("open scratch: " + h.error().message);
+            scribble(**h, tmp, 999, 20);
+            h->reset();
+            if (auto r = (*p)->destroyVolume(tmp.name); !r) die("destroy scratch: " + r.error().message);
+        }
         for (auto& v : vols) {
             if (auto r = (*p)->createVolume(v.name, v.size, v.block); !r) die("create " + v.name + ": " + r.error().message);
             auto h = (*p)->openVolume(v.name, false);

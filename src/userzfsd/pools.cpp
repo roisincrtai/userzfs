@@ -195,11 +195,13 @@ bool PoolManager::openVolume(const std::string& name, bool readOnly, VolumeIo& o
     }
     if (!readOnly && !writable) logInfo("pool", name + ": served read-only (pool imported read-only)");
     ++m_servedVolumes[pool];
+    ++m_servedNames[name];
     // The handle closes the volume when the service lets go of it.
-    std::shared_ptr<uzfs_volume_t> handle(vol, [this, pool](uzfs_volume_t* v) {
+    std::shared_ptr<uzfs_volume_t> handle(vol, [this, pool, name](uzfs_volume_t* v) {
         uzfs_volume_close(v);
         std::lock_guard<std::mutex> l(m_mutex);
         if (--m_servedVolumes[pool] <= 0) m_servedVolumes.erase(pool);
+        if (--m_servedNames[name] <= 0) m_servedNames.erase(name);
     });
     out.size = size;
     out.blockSize = 512;
@@ -242,7 +244,7 @@ Value PoolManager::datasets(const std::string& name) const {
 // zpool import [-d dir]... [-o prop=value]... [-a] [-N] [-f] [pool|guid [newname]]
 Value PoolManager::import(const std::vector<std::string>& argv) {
     std::vector<std::string> dirs, positional;
-    bool all = false;
+    bool all = false, destroyed = false;
     int readonlyOpt = -1;   // -1 not given, 0 off, 1 on
     for (size_t i = 0; i < argv.size(); ++i) {
         const std::string& a = argv[i];
@@ -256,6 +258,8 @@ Value PoolManager::import(const std::vector<std::string>& argv) {
             ++i;
         } else if (a == "-a") {
             all = true;
+        } else if (a == "-D") {
+            destroyed = true;   // only destroyed pools (S05 state 2)
         } else if (a == "-N" || a == "-f" || a == "-F" || a == "-m" || a == "-n" || a == "-X" || a == "-s" || a == "-l") {
             // accepted; no effect for read-only imports
         } else if (!a.empty() && a[0] == '-') {
@@ -273,6 +277,21 @@ Value PoolManager::import(const std::vector<std::string>& argv) {
     int rc = uzfs_pool_scan(c.data(), c.size(), &text);
     if (rc != UZFS_OK) return libError(rc);
     Value scan = fromLibJson(text);
+    // Destroyed pools are listed and imported only with -D, and then only they.
+    {
+        Value kept = Value::array();
+        for (const Value& p : scan.get("pools").items())
+            if ((p.get("state").asString() == "DESTROYED") == destroyed) kept.push(p);
+        scan.set("pools", kept);
+    }
+    if (!positional.empty()) {
+        bool found = false;
+        for (const Value& p : scan.get("pools").items())
+            if (p.get("name").asString() == positional[0] || p.get("guid").asString() == positional[0]) found = true;
+        if (!found)
+            return control::makeError(std::string("cannot import '") + positional[0] + "': no such pool available" +
+                                          (destroyed ? "" : " (a destroyed pool needs -D)"), UZFS_ENOENT);
+    }
 
     std::vector<std::string> names;
     if (!positional.empty()) names.push_back(positional[0]);
@@ -435,6 +454,22 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
     if (sub == "import") return import(argv);
     if (sub == "create") return create(argv);
 
+    if (sub == "destroy") {
+        if (names.size() != 1) return control::makeError("usage: zpool destroy [-f] pool", UZFS_EINVAL);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pools.find(names[0]);
+        if (it == m_pools.end()) return control::makeError("no such pool: " + names[0], UZFS_ENOENT);
+        if (!m_writable[names[0]]) return control::makeError("pool " + names[0] + " is imported read-only", UZFS_EROFS);
+        if (m_servedVolumes.count(names[0]))
+            return control::makeError("pool " + names[0] + " is busy: its volumes are served over iSCSI or NBD", UZFS_EBUSY);
+        int rc = uzfs_pool_destroy(it->second);
+        m_pools.erase(it);
+        m_writable.erase(names[0]);
+        if (rc != UZFS_OK) return libError(rc);
+        logInfo("pool", names[0] + ": destroyed");
+        return control::makeOk();
+    }
+
     if (sub == "sync") {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& [n, p] : m_pools) {
@@ -508,6 +543,30 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
 // zfs get [-H] [-p] [-r] [-t type] all|prop[,prop] [name...]
 std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<std::string>& argv) {
     if (sub == "create") return zfsCreate(argv);
+    if (sub == "destroy") {
+        std::vector<std::string> names;
+        for (const auto& a : argv) {
+            if (a == "-f" || a == "-p" || a == "-v") continue;
+            if (a == "-r" || a == "-R" || a == "-n" || a == "-d")
+                return control::makeError("zfs destroy " + a + " is not supported yet", UZFS_ENOTSUP);
+            if (!a.empty() && a[0] == '-') return control::makeError("zfs destroy: unsupported option " + a, UZFS_EINVAL);
+            names.push_back(a);
+        }
+        if (names.size() != 1) return control::makeError("usage: zfs destroy [-f] pool/volume", UZFS_EINVAL);
+        const std::string& name = names[0];
+        const std::string pool = name.substr(0, name.find_first_of("/@"));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pools.find(pool);
+        if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+        if (name == pool) return control::makeError("the root dataset cannot be destroyed (zpool destroy)", UZFS_EINVAL);
+        if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
+        if (m_servedNames.count(name))
+            return control::makeError(name + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
+        int rc = uzfs_volume_destroy(it->second, name.c_str());
+        if (rc != UZFS_OK) return libError(rc);
+        logInfo("pool", name + ": destroyed");
+        return control::makeOk();
+    }
     if (sub != "list" && sub != "get") return std::nullopt;
     std::set<std::string> types;
     std::vector<std::string> names;
