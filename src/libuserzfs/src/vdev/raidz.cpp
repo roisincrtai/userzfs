@@ -134,6 +134,27 @@ void addScaled(std::vector<uint8_t>& dst, const std::vector<uint8_t>& src, uint8
 
 } // namespace
 
+uint64_t raidzAllocatedSize(uint32_t n, uint32_t p, uint32_t ashift, uint64_t psize) {
+    const uint64_t S = uint64_t(1) << ashift;
+    if (n <= p || p == 0) return (psize + S - 1) / S * S;
+    const uint64_t d = n - p;
+    const uint64_t s = (psize + S - 1) / S;
+    const uint64_t tot = s + p * ((s + d - 1) / d);
+    return (tot + p) / (p + 1) * (p + 1) * S;
+}
+
+void raidzComputeParity(uint32_t p, std::vector<std::vector<uint8_t>>& columns, uint64_t L) {
+    const unsigned m = unsigned(columns.size() - p);
+    for (uint32_t i = 0; i < p; ++i) {
+        columns[i].assign(size_t(L), 0);
+        for (unsigned j = 0; j < m; ++j) {
+            const auto& data = columns[p + j];
+            if (data.size() > L) continue;   // never: data columns are at most L long
+            addScaled(columns[i], data, gf::parityCoefficient(i, m, j));
+        }
+    }
+}
+
 Result<void> raidzRebuild(uint32_t p, std::vector<std::vector<uint8_t>>& columns, const std::vector<bool>& usable,
                           const std::vector<uint32_t>& rebuild) {
     if (columns.size() <= p || usable.size() != columns.size())

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -578,7 +579,12 @@ TEST(pool_synthetic_uberblock_selection) {
     auto r5 = pool::PoolReader::open(cand, {true, 5});
     CHECK(r5.ok() && r5.value()->uberblock().txg == 5);
     CHECK_EQ(pool::PoolReader::open(cand, {true, 4}).error().code, int(UZFS_ENOENT));
-    CHECK_EQ(pool::PoolReader::open(cand, {false, 0}).error().code, int(UZFS_EROFS));
+    {
+        // Read-write opens (M3) open the devices writable; nextTxg follows S16 §5.1.
+        auto rw = pool::PoolReader::open(cand, {false, 0});
+        CHECK(rw.ok());
+        if (rw) CHECK_EQ(rw.value()->nextTxg(), uint64_t(9));
+    }
 
     // A label written after every uberblock (S06 §6.2) cannot describe them.
     writeLabels(*dev, labelConfig("synth", poolGuid, 20, leafGuid, leafGuid, 1, tree));
@@ -681,7 +687,7 @@ TEST(pool_vdev_builder_checks) {
     CHECK_EQ(vdev::VdevTreeBuilder::build(expanding, registryOpener()).error().code, int(UZFS_ENOTSUP));
     NvList p4 = rz;
     p4.addUint64("nparity", 4);
-    CHECK_EQ(vdev::VdevTreeBuilder::build(p4, registryOpener()).error().code, int(UZFS_ENOTSUP));
+    CHECK_EQ(vdev::VdevTreeBuilder::build(p4, registryOpener()).error().code, int(UZFS_ECORRUPT));   // S05 §6.4
     // Child ids must equal their positions.
     NvList badId = rz;
     badId.addNvListArray("children", {fileLeaf(0, 1, "a"), fileLeaf(2, 2, "b"), fileLeaf(1, 3, "c")});
@@ -1069,4 +1075,262 @@ TEST(pool_golden_missing_device) {
             if (s.verified == 0) uzt::fail(__FILE__, __LINE__, std::string(name) + ": degraded read did not verify");
         }
     }
+}
+
+// ===========================================================================
+// Revision-2 rules (S05 §2.3, §6.3, §6.4; S06 §5.1, §5.3, §5.5; S21 §2.1)
+
+namespace {
+
+NvList raidzTree(std::optional<uint64_t> nparity, size_t children) {
+    NvList rz;
+    rz.addString("type", "raidz");
+    rz.addUint64("id", 0);
+    rz.addUint64("guid", 5);
+    rz.addUint64("ashift", 9);
+    if (nparity) rz.addUint64("nparity", *nparity);
+    std::vector<NvList> kids;
+    for (size_t i = 0; i < children; ++i) kids.push_back(fileLeaf(i, 100 + i, "ram:pooltest-absent"));
+    rz.addNvListArray("children", kids);
+    return rz;
+}
+
+vdev::VdevTreeBuilder::Options atVersion(uint64_t v) {
+    vdev::VdevTreeBuilder::Options o;
+    o.poolVersion = v;
+    return o;
+}
+
+} // namespace
+
+TEST(pool_rev2_raidz_nparity_rules) {
+    const auto open = registryOpener();
+    // Absent nparity: invalid from version 3 on, also when the version is unknown.
+    CHECK_EQ(vdev::VdevTreeBuilder::build(raidzTree(std::nullopt, 3), open).error().code, int(UZFS_ECORRUPT));
+    CHECK_EQ(vdev::VdevTreeBuilder::build(raidzTree(std::nullopt, 3), open, atVersion(5000)).error().code,
+             int(UZFS_ECORRUPT));
+    auto old = vdev::VdevTreeBuilder::build(raidzTree(std::nullopt, 3), open, atVersion(2));
+    CHECK(old.ok() && old.value()->nparity() == 1);
+    CHECK_EQ(vdev::VdevTreeBuilder::build(raidzTree(0, 3), open).error().code, int(UZFS_ECORRUPT));
+    CHECK_EQ(vdev::VdevTreeBuilder::build(raidzTree(2, 3), open, atVersion(2)).error().code, int(UZFS_ECORRUPT));
+    CHECK_EQ(vdev::VdevTreeBuilder::build(raidzTree(3, 4), open, atVersion(16)).error().code, int(UZFS_ECORRUPT));
+    CHECK(vdev::VdevTreeBuilder::build(raidzTree(3, 4), open, atVersion(17)).ok());
+    // Fewer than nparity + 1 children: built, but the vdev is unavailable.
+    auto few = vdev::VdevTreeBuilder::build(raidzTree(2, 2), open);
+    CHECK(few.ok());
+    if (few) {
+        std::vector<uint8_t> buf(512);
+        format::Dva dva;
+        CHECK_EQ(few.value()->readDva(dva, buf, 0).error().code, int(UZFS_EIO));
+        CHECK_EQ(few.value()->readDva(dva, buf, 1).error().code, int(UZFS_ENOENT));
+    }
+}
+
+TEST(pool_rev2_flagged_leaves) {
+    auto dev = makeRam("pooltest-flag-0");
+    NvList tree = fileLeaf(0, 0xf1, "ram:pooltest-flag-0");
+    tree.addUint64("ashift", 9);
+    writeLabels(*dev, labelConfig("f", 0x1, 3, 0xf1, 0xf1, 1, tree));
+    struct Case {
+        const char* flag;
+        const char* aux;
+        bool opened;
+    };
+    for (const Case& c : {Case{"offline", nullptr, false}, Case{"faulted", "external", false},
+                          Case{"faulted", "err_exceeded", true}, Case{"faulted", nullptr, true},
+                          Case{"degraded", "external", true}, Case{"removed", nullptr, true},
+                          Case{"not_present", nullptr, true}}) {
+        NvList t = tree;
+        t.addUint64(c.flag, 1);
+        if (c.aux) t.addString("aux_state", c.aux);
+        auto v = vdev::VdevTreeBuilder::build(t, registryOpener());
+        CHECK(v.ok());
+        if (v && v.value()->state().open != c.opened)
+            uzt::fail(__FILE__, __LINE__, std::string(c.flag) + (c.aux ? std::string("/") + c.aux : "") + ": wrong open state");
+    }
+    (void)registry().destroyRamDisk("pooltest-flag-0");
+}
+
+TEST(pool_rev2_leaf_size_and_dva_bound) {
+    auto dev = makeRam("pooltest-sz-0");   // 72 MiB: allocatable 72 MiB − 4.5 MiB
+    const uint64_t allocatable = (72ULL << 20) - 4718592;
+    auto leafTop = [&](uint64_t asize, uint64_t shift) {
+        NvList t = fileLeaf(0, 0x51, "ram:pooltest-sz-0");
+        t.addUint64("ashift", 12);
+        t.addUint64("asize", asize);
+        t.addUint64("metaslab_shift", shift);
+        return t;
+    };
+    writeLabels(*dev, labelConfig("s", 0x1, 3, 0x51, 0x51, 1, leafTop(allocatable, 24)));
+    // Requirement M = ⌊asize / 2^s⌋ · 2^s (S05 §2.3): a too-large tail is fine.
+    auto ok = vdev::VdevTreeBuilder::build(leafTop(allocatable + (1 << 20), 24), registryOpener());
+    CHECK(ok.ok() && ok.value()->state().open);
+    auto small = vdev::VdevTreeBuilder::build(leafTop(80ULL << 20, 24), registryOpener());
+    CHECK(small.ok() && !small.value()->state().open);
+    // The same requirement through a mirror; raidz children need ⌈M / n⌉.
+    {
+        NvList m;
+        m.addString("type", "mirror");
+        m.addUint64("id", 0);
+        m.addUint64("guid", 0x52);
+        m.addUint64("ashift", 12);
+        m.addUint64("asize", 80ULL << 20);
+        m.addUint64("metaslab_shift", 24);
+        m.addNvListArray("children", {fileLeaf(0, 0x51, "ram:pooltest-sz-0")});
+        auto mv = vdev::VdevTreeBuilder::build(m, registryOpener());
+        CHECK(mv.ok() && !mv.value()->children()[0]->state().open);
+        NvList rz = m;
+        rz.addString("type", "raidz");
+        rz.addUint64("nparity", 1);
+        rz.addNvListArray("children", {fileLeaf(0, 0x51, "ram:pooltest-sz-0"), fileLeaf(1, 0x53, "ram:pooltest-absent")});
+        auto rv = vdev::VdevTreeBuilder::build(rz, registryOpener());   // needs 40 MiB per child
+        CHECK(rv.ok() && rv.value()->children()[0]->state().open);
+    }
+
+    // DVA bound (S05 §2.3 rule 1): offset + extent ≤ top-level asize.
+    NvList root;
+    root.addString("type", "root");
+    root.addUint64("id", 0);
+    root.addUint64("guid", 0x1);
+    root.addNvListArray("children", {leafTop(8ULL << 20, 24)});
+    auto r = vdev::VdevTreeBuilder::build(root, registryOpener());
+    CHECK(r.ok());
+    if (r) {
+        std::vector<uint8_t> buf(4096);
+        format::Dva dva;
+        dva.offset = (8ULL << 20) - 4096;
+        dva.asize = 4096;
+        CHECK(r.value()->readDva(dva, buf, 0).ok());
+        dva.asize = 8192;
+        CHECK_EQ(r.value()->readDva(dva, buf, 0).error().code, int(UZFS_ECORRUPT));
+        CHECK_EQ(r.value()->readDva(dva, buf, 1).error().code, int(UZFS_ENOENT));
+        CHECK_EQ(r.value()->writeDva(dva, buf).error().code, int(UZFS_ECORRUPT));
+        dva.offset = 8ULL << 20;
+        dva.asize = 0;
+        dva.gang = true;   // a gang DVA is checked with the 512-byte header allocation
+        CHECK_EQ(r.value()->readDva(dva, std::span<uint8_t>(buf.data(), 512), 0).error().code, int(UZFS_ECORRUPT));
+    }
+    (void)registry().destroyRamDisk("pooltest-sz-0");
+}
+
+TEST(pool_rev2_label_features_and_guid_sum) {
+    NvList cfg;
+    NvList features;
+    features.addBoolean("com.delphix:hole_birth");
+    cfg.addNvList("features_for_read", features);
+    CHECK(pool::checkLabelFeatures(cfg, 5000).ok());
+    CHECK(pool::checkLabelFeatures(cfg, 28).ok());
+    CHECK_EQ(pool::checkLabelFeatures(cfg, 29).error().code, int(UZFS_ENOTSUP));
+    CHECK_EQ(pool::checkLabelFeatures(NvList(), 5000).error().code, int(UZFS_ECORRUPT));
+    features.addBoolean("com.delphix:device_removal");   // known, not readable
+    cfg.addNvList("features_for_read", features);
+    CHECK_EQ(pool::checkLabelFeatures(cfg, 5000).error().code, int(UZFS_EFEATURE));
+    NvList unknown;
+    unknown.addBoolean("com.example:not_a_feature");
+    cfg.addNvList("features_for_read", unknown);
+    CHECK_EQ(pool::checkLabelFeatures(cfg, 5000).error().code, int(UZFS_EFEATURE));
+
+    // A pool whose label needs an unknown feature is refused before any block is read.
+    auto dev = makeRam("pooltest-feat-0");
+    NvList tree = fileLeaf(0, 0x61, "/x");
+    tree.addUint64("ashift", 9);
+    NvList lc = labelConfig("feat", 0x60, 4, 0x61, 0x61, 1, tree);
+    lc.addNvList("features_for_read", unknown);
+    writeLabels(*dev, lc);
+    writeUberblock(*dev, 0, 5, 9, {5, 0x60 + 0x61, 1});
+    auto pools = pool::findPools(pool::readLabels({"ram:pooltest-feat-0"}));
+    CHECK_EQ(pools.size(), size_t(1));
+    CHECK_EQ(pool::PoolReader::open(pools.at(0)).error().code, int(UZFS_EFEATURE));
+    (void)registry().destroyRamDisk("pooltest-feat-0");
+
+    // S06 §5.1 vector through the import-layer check (§5.6).
+    NvList m;
+    m.addString("type", "mirror");
+    m.addUint64("guid", 0x8000000000000002ULL);
+    m.addNvListArray("children", {fileLeaf(0, 0x1111111111111111ULL, "x"), fileLeaf(1, 0x2222222222222222ULL, "y")});
+    NvList root;
+    root.addString("type", "root");
+    root.addUint64("guid", 0xF000000000000001ULL);
+    root.addNvListArray("children", {m});
+    pool::Uberblock ub;
+    ub.guidSum = 0xa333333333333336ULL;
+    CHECK(pool::checkGuidSum(root, ub).ok());
+    ub.guidSum += 1;
+    CHECK_EQ(pool::checkGuidSum(root, ub).error().code, int(UZFS_ECORRUPT));
+}
+
+TEST(pool_rev2_rings_and_extreme_rewind) {
+    const uint64_t poolGuid = 0x70, leafGuid = 0x71;
+    auto dev = makeRam("pooltest-ring-0");
+    NvList tree = fileLeaf(0, leafGuid, "/x");
+    tree.addUint64("ashift", 12);
+    writeLabels(*dev, labelConfig("ring", poolGuid, 4, leafGuid, leafGuid, 1, tree));
+    writeUberblock(*dev, 1, 5, 12, {5, poolGuid + leafGuid, 1});
+    writeUberblock(*dev, 2, 7, 12, {7, poolGuid + leafGuid, 1});
+    // Label 2's nvlist area is destroyed: its ring is still read (S06 §5.3),
+    // with the slot size of the configuration in use.
+    std::vector<uint8_t> junk(vdev::kLabelNvSize, 0xee);
+    CHECK(dev->write(vdev::labelOffset(2, vdev::alignedDeviceSize(dev->info().size)) + vdev::kLabelNvOffset, junk).ok());
+    auto pools = pool::findPools(pool::readLabels({"ram:pooltest-ring-0"}));
+    CHECK_EQ(pools.size(), size_t(1));
+    auto pr = pool::PoolReader::open(pools.at(0));
+    CHECK(pr.ok() && pr.value()->uberblock().txg == 7 && pr.value()->uberblock().label == 2);
+
+    // Labels newer than every uberblock: only an extreme rewind (explicit
+    // bound) may fall back to them (S06 §5.5 step 5).
+    writeLabels(*dev, labelConfig("ring", poolGuid, 30, leafGuid, leafGuid, 1, tree));
+    pools = pool::findPools(pool::readLabels({"ram:pooltest-ring-0"}));
+    CHECK_EQ(pool::PoolReader::open(pools.at(0)).error().code, int(UZFS_ECORRUPT));
+    auto rewound = pool::PoolReader::open(pools.at(0), {true, 6});
+    CHECK(rewound.ok() && rewound.value()->uberblock().txg == 5 && rewound.value()->nextTxg() == 8);
+    (void)registry().destroyRamDisk("pooltest-ring-0");
+}
+
+TEST(pool_rev2_raidz_replacing_child_sources) {
+    // raidz1 of three children; child 1 is a replacing vertex (S21 §2.1).
+    // P lands on child 0 (offset 0), which is then absent; the replacing
+    // vertex's first child holds a stale column: only its second child
+    // supplies the block.
+    std::vector<std::string> names = {"pooltest-rp-0", "pooltest-rp-1a", "pooltest-rp-1b", "pooltest-rp-2"};
+    for (const auto& n : names) makeRam(n);
+    auto leaf = [](uint64_t id, uint64_t guid, const std::string& name) { return fileLeaf(id, guid, "ram:" + name); };
+    NvList rep;
+    rep.addString("type", "replacing");
+    rep.addUint64("id", 1);
+    rep.addUint64("guid", 0x81);
+    rep.addNvListArray("children", {leaf(0, 0x82, names[1]), leaf(1, 0x83, names[2])});
+    NvList rz;
+    rz.addString("type", "raidz");
+    rz.addUint64("id", 0);
+    rz.addUint64("guid", 0x80);
+    rz.addUint64("nparity", 1);
+    rz.addUint64("ashift", 9);
+    rz.addNvListArray("children", {leaf(0, 0x84, names[0]), rep, leaf(2, 0x85, names[3])});
+    const uint64_t guids[] = {0x84, 0x82, 0x83, 0x85};
+    for (size_t i = 0; i < names.size(); ++i)
+        writeLabels(*registry().findRamDisk(names[i]), labelConfig("rp", 0x1, 4, 0x80, guids[i], 1, rz));
+
+    auto full = vdev::VdevTreeBuilder::build(rz, registryOpener());
+    CHECK(full.ok());
+    if (!full) return;
+    const auto data = randomBytes(1024, 77);
+    format::Dva dva;
+    dva.asize = full.value()->allocatedSize(1024);
+    CHECK(full.value()->writeDva(dva, data).ok());
+    // Stale column on the replacing vertex's first child.
+    std::vector<uint8_t> stale(512, 0x5a);
+    CHECK(registry().findRamDisk(names[1])->write(vdev::kDataAreaStart, stale).ok());
+
+    NvList degraded = rz;
+    degraded.addNvListArray("children", {leaf(0, 0x84, "pooltest-absent"), rep, leaf(2, 0x85, names[3])});
+    auto d = vdev::VdevTreeBuilder::build(degraded, registryOpener());
+    CHECK(d.ok());
+    if (d) {
+        int good = -1;
+        CHECK(sweepFinds(*d.value(), dva, data, &good));
+        CHECK(good > 0);
+    }
+    full = Result<std::unique_ptr<vdev::Vdev>>(makeError(UZFS_EINVAL, "released"));
+    d = Result<std::unique_ptr<vdev::Vdev>>(makeError(UZFS_EINVAL, "released"));
+    for (const auto& n : names) (void)registry().destroyRamDisk(n);
 }

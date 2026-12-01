@@ -20,17 +20,21 @@ Zap::Zap(std::shared_ptr<ZapCore> core)
       m_flags(m_core->flags()),
       m_blockSize(m_core->blockSize()) {}
 
-Result<Zap> Zap::open(BlockFetcher fetch, uint32_t blockSize) {
-    auto core = ZapCore::open(std::move(fetch), blockSize);
+Result<Zap> Zap::open(BlockFetcher fetch, uint32_t blockSize) { return open(std::move(fetch), blockSize, ZapOpenOptions{}); }
+
+Result<Zap> Zap::open(BlockFetcher fetch, uint32_t blockSize, const ZapOpenOptions& options) {
+    auto core = ZapCore::open(std::move(fetch), blockSize, options);
     if (!core) return core.error();
     return Zap(std::move(*core));
 }
 
-Result<Zap> Zap::open(dmu::Dnode dnode) {
+Result<Zap> Zap::open(dmu::Dnode dnode) { return open(std::move(dnode), ZapOpenOptions{}); }
+
+Result<Zap> Zap::open(dmu::Dnode dnode, const ZapOpenOptions& options) {
     // The ZAP's blocks are the object's level-0 data blocks (S11 §2.1).
     auto dn = std::make_shared<dmu::Dnode>(std::move(dnode));
     const uint32_t blockSize = dn->info().dataBlockSize;
-    return open([dn](uint64_t blockId) { return dn->block(0, blockId); }, blockSize);
+    return open([dn](uint64_t blockId) { return dn->block(0, blockId); }, blockSize, options);
 }
 
 Result<ZapEntry> Zap::lookup(const std::string& name) { return lookup(name, MatchMode::Exact); }
@@ -61,5 +65,7 @@ Result<uint64_t> Zap::lookupUint64(const std::string& name) {
 Result<void> Zap::forEach(const std::function<bool(const ZapEntry&)>& fn) { return m_core->forEach(fn); }
 
 Result<uint64_t> Zap::count() { return m_core->count(); }
+
+Result<void> Zap::verify() { return m_core->verify(); }
 
 } // namespace userzfs::zap

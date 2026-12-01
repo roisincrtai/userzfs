@@ -51,6 +51,16 @@ struct RaidzMap {
 Result<RaidzMap> raidzMapBlock(uint32_t children, uint32_t parity, uint32_t ashift, uint64_t offset,
                                uint64_t psize);
 
+// S21 §4.7: allocated size of a block of `psize` bytes on a never-expanded
+// raidz vdev of `children` children (multiple of (parity + 1) sectors).
+uint64_t raidzAllocatedSize(uint32_t children, uint32_t parity, uint32_t ashift, uint64_t psize);
+
+// Computes the parity columns of a block (S21 §6).
+//   columns:  one buffer per map column; columns[0 .. parity-1] are resized to
+//             the size of column 0 and overwritten with P, Q, R; the data
+//             columns (index ≥ parity) are read, counting as zero past their end.
+void raidzComputeParity(uint32_t parity, std::vector<std::vector<uint8_t>>& columns, uint64_t parityLength);
+
 // Rebuilds data columns from parity (S21 §7).
 //   columns:  one buffer per map column, each of that column's size; the
 //             columns listed in `rebuild` are overwritten.

@@ -2,6 +2,7 @@
 // (spec S05 §8, S06 §5).
 #include "pool_reader.h"
 
+#include "../codec/features.h"
 #include "../platform/device.h"
 #include "../vdev/label.h"
 
@@ -254,7 +255,6 @@ bool sameUberblock(const Uberblock& a, const Uberblock& b) {
 } // namespace
 
 Result<std::unique_ptr<PoolReader>> PoolReader::open(const PoolCandidate& candidate, const OpenOptions& options) {
-    if (!options.readOnly) return makeError(UZFS_EROFS, "pools can only be opened read-only");
     const NvList* tree = candidate.config.getNvList("vdev_tree");
     if (!tree) return makeError(UZFS_EINVAL, "pool configuration has no vdev_tree");
 
@@ -265,9 +265,11 @@ Result<std::unique_ptr<PoolReader>> PoolReader::open(const PoolCandidate& candid
     auto opener = [&](const std::string& path) -> Result<std::shared_ptr<platform::Device>> {
         if (!allowed.empty() && !allowed.count(path))
             return makeError(UZFS_ENOENT, "device not found by the scan");
-        return platform::DeviceRegistry::instance().open(path, /*readOnly*/ true);
+        return platform::DeviceRegistry::instance().open(path, options.readOnly);
     };
-    auto root = vdev::VdevTreeBuilder::build(*tree, opener);
+    vdev::VdevTreeBuilder::Options buildOptions;
+    buildOptions.poolVersion = candidate.config.getUint64("version").value_or(1);   // S05 §5.1: absent = 1
+    auto root = vdev::VdevTreeBuilder::build(*tree, opener, buildOptions);
     if (!root) return root.error();
 
     auto reader = std::unique_ptr<PoolReader>(new PoolReader());
@@ -291,11 +293,10 @@ Result<std::unique_ptr<PoolReader>> PoolReader::open(const PoolCandidate& candid
         }
         auto labels = vdev::readDeviceLabels(*dev);
         if (!labels) continue;
-        // §3.1: the slot size follows the top-level ashift named in the label.
-        uint64_t ashift = topAshift;
-        if (const auto* l = vdev::chooseLabel(labels->labels))
-            if (const auto* vt = l->config.getNvList("vdev_tree")) ashift = vt->getUint64("ashift").value_or(ashift);
-        const uint32_t shift = vdev::uberblockSlotShift(ashift);
+        // §3.1, §5.3 (rev. 2): the slot size follows the top-level ashift of
+        // the configuration in use, not the label being read, so rings of
+        // labels whose nvlist area is invalid are read too.
+        const uint32_t shift = vdev::uberblockSlotShift(topAshift);
         const uint64_t slotSize = uint64_t(1) << shift;
         for (int l : labels->ringLabels()) {
             const uint64_t ringStart = vdev::labelOffset(l, labels->alignedSize) + vdev::kLabelRingOffset;
@@ -338,14 +339,18 @@ Result<std::unique_ptr<PoolReader>> PoolReader::open(const PoolCandidate& candid
     if (best->ub.reflowInfo != latest.ub.reflowInfo)
         return makeError(UZFS_ENOTSUP, "cannot rewind across raidz expansion progress (S06 §5.5)");
 
+    reader->m_nextTxg = latest.ub.txg + 1;
+
     // Step 5: the label configuration of a leaf that holds the chosen uberblock,
-    // no newer than its txg (S05 §8.3, §8.5 item 2).
+    // no newer than its txg (S05 §8.3, §8.5 item 2).  Only an extreme rewind
+    // (an explicit txg bound, or a caller retrying below t_latest − 2) may
+    // fall back to a label without the bound.
     const vdev::LabelRecord* label = nullptr;
     for (const auto& path : best->devices) {
         auto it = labelsByDevice.find(path);
         if (it != labelsByDevice.end() && (label = vdev::chooseLabel(it->second.labels, best->ub.txg))) break;
     }
-    if (!label && options.extremeRewind) {
+    if (!label && (options.extremeRewind || options.maxTxg != 0)) {
         for (const auto& path : best->devices) {
             auto it = labelsByDevice.find(path);
             if (it != labelsByDevice.end() && (label = vdev::chooseLabel(it->second.labels))) break;
@@ -356,29 +361,30 @@ Result<std::unique_ptr<PoolReader>> PoolReader::open(const PoolCandidate& candid
     if (label->config.getUint64("pool_guid") != candidate.guid)
         return makeError(UZFS_ECORRUPT, "label of the chosen uberblock names another pool");
 
-    // Step 6: pool version, and the features the MOS needs.
-    const uint64_t version = best->ub.version;
-    if (!((version >= 1 && version <= 28) || version == 5000))
-        return makeError(UZFS_ENOTSUP, "pool version " + std::to_string(version) + " is not supported");
-    if (version >= 5000) {
-        const NvList* features = label->config.getNvList("features_for_read");
-        if (!features) return makeError(UZFS_ECORRUPT, "label has no features_for_read");
-        for (const auto& p : features->pairs()) reader->m_featuresForRead.push_back(p.name);
-    }
+    // Step 6: pool version, and the features the MOS needs, refused here
+    // at label level before any block is read (rev. 2).
+    if (auto r = checkLabelFeatures(label->config, best->ub.version); !r) return r.error();
+    if (best->ub.version >= 5000)
+        for (const auto& p : label->config.getNvList("features_for_read")->pairs())
+            reader->m_featuresForRead.push_back(p.name);
 
-    // S06 §5.1: the chosen uberblock's GUID sum against the assembled tree.  A
-    // mismatch means vdevs are missing from it; the MOS configuration is
-    // checked again by the layer above (§5.6).
+    // S06 §5.1: informative only.  The assembled tree is untrusted; the
+    // binding check is checkGuidSum() on the MOS tree (§5.6), made by the
+    // import layer.  No uberblock was chosen or skipped because of it.
     const uint64_t sum = vdevGuidSum(*reader->m_root);
     if (sum != best->ub.guidSum)
         reader->m_warnings.push_back("vdev guid sum " + std::to_string(sum) + " differs from the uberblock's " +
                                      std::to_string(best->ub.guidSum) + ": some vdevs are missing");
 
     // Step 7: an active pool with multihost on may be in use by another host.
-    // Writers must run the activity check (S32); a read-only open only reports it.
-    if (label->config.getUint64("state").value_or(0) == 0 && best->ub.mmpValid() && best->ub.mmpDelay != 0)
+    // Writers must run the activity check (S32), which this library does not
+    // implement: a read-write open is refused, a read-only open reports it.
+    if (label->config.getUint64("state").value_or(0) == 0 && best->ub.mmpValid() && best->ub.mmpDelay != 0) {
+        if (!options.readOnly)
+            return makeError(UZFS_EBUSY, "pool is active with multihost on; the activity check (S32) is not supported");
         reader->m_warnings.push_back("pool is active with multihost on: it may be imported on host '" +
                                      label->config.getString("hostname").value_or("?") + "'");
+    }
 
     reader->m_uberblock = best->ub;
     reader->m_config = label->config;

@@ -21,8 +21,6 @@ using format::BlockPointer;
 
 constexpr size_t kCoreSize = 64;                      // S10 §2.1
 constexpr size_t kBp = format::kBlockPointerSize;     // 128
-constexpr unsigned kMinIndirectShift = 12, kMaxIndirectShift = 17;   // S10 §3.1
-constexpr unsigned kMaxLevels = 12;
 constexpr unsigned kBpShift = 7;                      // log2(128)
 
 // S09 §2.1 offsets of the object-set root.
@@ -73,11 +71,12 @@ Result<DnodeInfo> decodeDnode(std::span<const uint8_t> raw, ByteOrder order, uin
     if (size > raw.size()) return corrupt(where + "extends past the bytes given (extra slots " + std::to_string(d.extraSlots) + ")");
     if (!format::isValidObjectType(d.type)) return corrupt(where + "invalid type " + std::to_string(d.type));
     if (!format::isValidObjectType(d.bonusType)) return corrupt(where + "invalid bonus type " + std::to_string(d.bonusType));
-    if (d.levels < 1 || d.levels > kMaxLevels) return corrupt(where + "levels " + std::to_string(d.levels) + " out of range");
     if (d.nblkptr < 1 || d.nblkptr > 3) return corrupt(where + "nblkptr " + std::to_string(d.nblkptr) + " out of range");
+    // S10 §3.1 rev. 2: shifts 10 … 17 occur over all writers; others are corrupt.
     if (d.indirectShift < kMinIndirectShift || d.indirectShift > kMaxIndirectShift)
-        return makeError(UZFS_ENOTSUP, where + "indirect block shift " + std::to_string(d.indirectShift) +
-                                           " outside 12..17 (S10 §3.1, Q1)");
+        return corrupt(where + "indirect block shift " + std::to_string(d.indirectShift) + " outside 10..17 (S10 §3.1)");
+    if (d.levels < 1 || d.levels > maxLevelsForShift(d.indirectShift))
+        return corrupt(where + "levels " + std::to_string(d.levels) + " out of range");
     if (d.dataBlockSize == 0) return corrupt(where + "data block size 0");
 
     // Tail layout (S10 §4.1).
@@ -119,6 +118,50 @@ Result<std::vector<int>> dnodeSlotMap(std::span<const uint8_t> block) {
         i += extra + 1;
     }
     return map;
+}
+
+Result<void> encodeDnode(const DnodeInfo& d, std::span<uint8_t> out, ByteOrder order) {
+    const size_t size = kDnodeSlotSize * d.slots();
+    if (out.size() < size) return makeError(UZFS_EINVAL, "encodeDnode: buffer smaller than the dnode");
+    std::memset(out.data(), 0, size);
+    if (!d.allocated()) return {};   // S10 §5: a free slot is all zero
+
+    const std::string where = "encodeDnode " + std::to_string(d.object) + ": ";
+    if (d.nblkptr < 1 || d.nblkptr > 3 || d.blkptr.size() != d.nblkptr) return makeError(UZFS_EINVAL, where + "bad nblkptr");
+    if (d.dataBlockSize == 0 || d.dataBlockSize % 512 || d.dataBlockSize / 512 > 0xFFFF)
+        return makeError(UZFS_EINVAL, where + "bad data block size");
+    const size_t bonusOff = kCoreSize + kBp * d.nblkptr;
+    const size_t bonusEnd = d.hasSpill() ? size - kBp : size;
+    if (bonusOff > bonusEnd || d.bonus.size() > bonusEnd - bonusOff || d.bonusLength != d.bonus.size())
+        return makeError(UZFS_EINVAL, where + "bonus does not fit");
+    if (d.hasSpill() != d.spill.has_value()) return makeError(UZFS_EINVAL, where + "spill flag and pointer disagree");
+
+    uint8_t* p = out.data();
+    p[0] = d.type;                 // S10 §2.1
+    p[1] = d.indirectShift;
+    p[2] = d.levels;
+    p[3] = d.nblkptr;
+    p[4] = d.bonusType;
+    p[5] = d.checksum;
+    p[6] = d.compression;
+    p[7] = d.flags;
+    codec::store16(p + 8, uint16_t(d.dataBlockSize / 512), order);
+    codec::store16(p + 10, d.bonusLength, order);
+    p[12] = d.extraSlots;
+    codec::store64(p + 16, d.maxBlockId, order);
+    codec::store64(p + 24, d.used, order);
+    for (unsigned i = 0; i < d.nblkptr; ++i) {   // S10 §2.2 tail
+        auto raw = format::encodeBlockPointer(d.blkptr[i], order);
+        if (!raw) return makeError(raw.error().code, where + "blkptr[" + std::to_string(i) + "]: " + raw.error().message);
+        std::memcpy(p + kCoreSize + kBp * i, raw->data(), kBp);
+    }
+    if (!d.bonus.empty()) std::memcpy(p + bonusOff, d.bonus.data(), d.bonus.size());
+    if (d.spill) {
+        auto raw = format::encodeBlockPointer(*d.spill, order);
+        if (!raw) return makeError(raw.error().code, where + "spill: " + raw.error().message);
+        std::memcpy(p + size - kBp, raw->data(), kBp);
+    }
+    return {};
 }
 
 // --- block trees (S10 §4.3, §4.4) ------------------------------------------
@@ -248,7 +291,11 @@ Result<std::unique_ptr<ObjectSet>> ObjectSet::open(BlockReader& reader, const fo
 
     auto meta = decodeDnode(std::span<const uint8_t>(p + kRootMetaDnode, kDnodeSlotSize), order, 0);
     if (!meta) return makeError(meta.error().code, "meta-dnode: " + meta.error().message);
-    if (meta->allocated() && meta->type != format::objtype::kDnode)
+    // S09 §4.1 rev. 2: a non-hole root always has an allocated type-10
+    // meta-dnode (nblkptr and levels ≥ 1 are checked by decodeDnode).  A free
+    // one is corruption, not an empty set.  (Flags 0 are valid, §3.3.)
+    if (!meta->allocated()) return corrupt("meta-dnode is free in a non-hole object-set root (S09 §4.1)");
+    if (meta->type != format::objtype::kDnode)
         return corrupt("meta-dnode has type " + std::to_string(meta->type) + ", not DMU dnode");
     os->m_meta.m_info = std::move(*meta);
 
@@ -263,6 +310,12 @@ Result<std::unique_ptr<ObjectSet>> ObjectSet::open(BlockReader& reader, const fo
         os->m_accounting[i] = std::move(*a);
     }
     return os;
+}
+
+bool ObjectSet::empty() const {
+    const DnodeInfo& m = m_meta.info();
+    if (!m.allocated()) return true;
+    return std::all_of(m.blkptr.begin(), m.blkptr.end(), [](const BlockPointer& bp) { return bp.isHole(); });
 }
 
 uint64_t ObjectSet::maxObject() const {

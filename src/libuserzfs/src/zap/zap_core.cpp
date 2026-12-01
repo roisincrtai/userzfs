@@ -1,6 +1,7 @@
 // zap_core.cpp — micro and fat ZAP decoding over plain blocks (spec S11).
 #include "zap_core.h"
 #include "zap_format.h"
+#include "zap_view.h"
 
 #include "../codec/byteorder.h"
 
@@ -9,191 +10,14 @@
 
 namespace userzfs::zap {
 
-using codec::load16;
-using codec::load32;
-using codec::load64;
-
-namespace {
-
-Error corrupt(const std::string& what) { return makeError(UZFS_ECORRUPT, "ZAP: " + what); }
-
-bool isPowerOfTwo(uint64_t v) { return v != 0 && (v & (v - 1)) == 0; }
-
-int log2Exact(uint64_t v) {
-    int s = 0;
-    while ((uint64_t(1) << s) < v) ++s;
-    return s;
-}
-
-// The largest block a fat ZAP may use here.  S11 §4.7 allows up to the pool's
-// maximum block size, which this layer does not know; 16 MiB bounds it.
-constexpr uint32_t kFatMaxBlock = 1u << 24;
-
-// Big-endian integers of `size` bytes packed in an array payload (S11 §3.7).
-uint64_t loadBigEndian(const uint8_t* p, unsigned size) {
-    uint64_t v = 0;
-    for (unsigned i = 0; i < size; ++i) v = (v << 8) | p[i];
-    return v;
-}
-
-} // namespace
-
-// ---------------------------------------------------------------------------
-// Fat ZAP leaf (S11 §3.5, §3.6)
-
-struct EntryChunk {
-    uint8_t intSize = 0;
-    uint16_t next = kChainEnd, nameChunk = kChainEnd, nameLength = 0, valueChunk = kChainEnd, valueLength = 0;
-    uint32_t cd = 0;
-    uint64_t hash = 0;
-};
-
-class LeafView {
-public:
-    static Result<LeafView> parse(dmu::BlockData block, uint32_t blockSize, int blockShift) {
-        LeafView v;
-        v.m_block = std::move(block);
-        v.m_order = v.m_block.order;
-        v.m_bucketBits = blockShift - 5;                       // w = bs - 5 (S11 §3.5.2)
-        v.m_chunks = uint16_t(5 * (blockSize / 128) - 2);      // C = 5B/128 - 2 (S11 §3.5)
-        v.m_chunkBase = kLeafHeaderSize + blockSize / 16;
-        const uint8_t* p = v.m_block.data();
-        if (load64(p + leafhdr::blockType, v.m_order) != kBlockTypeLeaf) return corrupt("leaf block type");
-        if (load32(p + leafhdr::magic, v.m_order) != kLeafMagic) return corrupt("leaf magic");
-        // S11 §8 question 1: a chained-leaf link is not part of the current format.
-        if (load64(p + leafhdr::reserved, v.m_order) != 0)
-            return makeError(UZFS_ENOTSUP, "ZAP: chained leaves are not supported");
-        v.m_prefix = load64(p + leafhdr::prefix, v.m_order);
-        v.m_prefixLen = load16(p + leafhdr::prefixLen, v.m_order);
-        v.m_entries = load16(p + leafhdr::entries, v.m_order);
-        v.m_flags = p[leafhdr::flags];
-        if (v.m_flags & ~kLeafFlagCdSorted) return makeError(UZFS_ENOTSUP, "ZAP: unknown leaf flags");
-        if (v.m_prefixLen > 63 || v.m_prefix >= (uint64_t(1) << v.m_prefixLen)) return corrupt("leaf prefix");
-        return v;
-    }
-
-    uint64_t prefix() const { return m_prefix; }
-    unsigned prefixLen() const { return m_prefixLen; }
-    uint16_t entries() const { return m_entries; }
-    uint16_t chunks() const { return m_chunks; }
-    unsigned bucketBits() const { return m_bucketBits; }
-    bool cdSorted() const { return (m_flags & kLeafFlagCdSorted) != 0; }
-
-    // Does hash H fall in this leaf's prefix (S11 §5.4.2 step 4)?
-    bool covers(uint64_t hash) const { return m_prefixLen == 0 || (hash >> (64 - m_prefixLen)) == m_prefix; }
-
-    // The w hash bits after the p prefix bits (S11 §3.5.2).  Written as a
-    // left then right shift so that p + w > 64 yields zero low bits.
-    uint64_t bucket(uint64_t hash) const { return (hash << m_prefixLen) >> (64 - m_bucketBits); }
-
-    uint16_t bucketHead(uint64_t b) const { return load16(m_block.data() + kLeafHeaderSize + 2 * b, m_order); }
-
-    Result<EntryChunk> entry(uint16_t c) const {
-        if (c >= m_chunks) return corrupt("chunk index out of range");
-        const uint8_t* p = chunk(c);
-        if (p[0] != kChunkEntry) return corrupt("expected an entry chunk");
-        EntryChunk e;
-        e.intSize = p[1];
-        e.next = load16(p + 2, m_order);
-        e.nameChunk = load16(p + 4, m_order);
-        e.nameLength = load16(p + 6, m_order);
-        e.valueChunk = load16(p + 8, m_order);
-        e.valueLength = load16(p + 10, m_order);
-        e.cd = load32(p + 12, m_order);
-        e.hash = load64(p + 16, m_order);
-        if (e.intSize != 1 && e.intSize != 2 && e.intSize != 4 && e.intSize != 8) return corrupt("value integer size");
-        if (e.nameLength == 0) return corrupt("empty key");
-        return e;
-    }
-
-    // Concatenated payload of the array chain starting at `first`, exactly
-    // `length` bytes (S11 §3.7).  The chain must have ceil(length / 21) chunks.
-    Result<std::vector<uint8_t>> array(uint16_t first, uint64_t length) const {
-        std::vector<uint8_t> out;
-        out.reserve(length);
-        uint16_t c = first;
-        while (out.size() < length) {
-            if (c == kChainEnd) return corrupt("array chain too short");
-            if (c >= m_chunks) return corrupt("chunk index out of range");
-            const uint8_t* p = chunk(c);
-            if (p[0] != kChunkArray) return corrupt("expected an array chunk");
-            const uint64_t take = std::min<uint64_t>(kChunkPayload, length - out.size());
-            out.insert(out.end(), p + 1, p + 1 + take);
-            c = load16(p + 22, m_order);
-        }
-        if (c != kChainEnd) return corrupt("array chain too long");
-        return out;
-    }
-
-private:
-    const uint8_t* chunk(uint16_t c) const { return m_block.data() + m_chunkBase + kChunkSize * uint32_t(c); }
-
-    dmu::BlockData m_block;
-    ByteOrder m_order = ByteOrder::Little;
-    uint64_t m_prefix = 0;
-    unsigned m_prefixLen = 0, m_bucketBits = 0;
-    uint16_t m_entries = 0, m_chunks = 0;
-    uint32_t m_chunkBase = 0;
-    uint8_t m_flags = 0;
-};
-
-// ---------------------------------------------------------------------------
-// Pointer table (S11 §3.4): embedded in block 0, or external blocks.  Keeps
-// the last external block it read.
-
-class PointerTable {
-public:
-    explicit PointerTable(ZapCore& core) : m_core(core) {}
-
-    uint64_t size() const { return uint64_t(1) << m_core.m_header.tableShift; }
-
-    Result<uint64_t> entry(uint64_t j) {
-        const uint32_t B = m_core.m_blockSize;
-        const FatHeader& h = m_core.m_header;
-        if (h.tableBlocks == 0)   // S11 §3.4.1: entry j at B/2 + 8j of block 0
-            return load64(m_core.m_block0.data() + B / 2 + 8 * j, m_core.m_block0.order);
-        auto block = tableBlock(j);
-        if (!block) return block.error();
-        const dmu::BlockData& tb = **block;
-        return load64(tb.data() + 8 * (j % (B / 8)), tb.order);
-    }
-
-    // First index >= j whose entry is non-zero, or size() if none.  Scans
-    // each table block once.
-    Result<uint64_t> nextNonZero(uint64_t j) {
-        for (; j < size(); ++j) {
-            auto e = entry(j);
-            if (!e) return e.error();
-            if (*e != 0) return j;
-        }
-        return j;
-    }
-
-private:
-    // S11 §3.4.2: entry j is word j mod (B/8) of block table block + j / (B/8).
-    Result<dmu::BlockData*> tableBlock(uint64_t j) {
-        const uint64_t id = m_core.m_header.tableBlock + j / (m_core.m_blockSize / 8);
-        if (!m_cached || m_cachedId != id) {
-            auto b = m_core.fetch(id);
-            if (!b) return b.error();
-            m_cached = std::move(*b);
-            m_cachedId = id;
-        }
-        return &*m_cached;
-    }
-
-    ZapCore& m_core;
-    std::optional<dmu::BlockData> m_cached;
-    uint64_t m_cachedId = 0;
-};
-
 // ---------------------------------------------------------------------------
 // Opening
 
-Result<std::shared_ptr<ZapCore>> ZapCore::open(BlockFetcher fetch, uint32_t blockSize) {
+Result<std::shared_ptr<ZapCore>> ZapCore::open(BlockFetcher fetch, uint32_t blockSize, const ZapOpenOptions& options) {
     if (!fetch) return makeError(UZFS_EINVAL, "ZAP: no block source");
     if (blockSize < 512) return corrupt("block size below 512");
     std::shared_ptr<ZapCore> core(new ZapCore(std::move(fetch), blockSize));
+    core->m_options = options;
     auto b0 = core->fetch(0);
     if (!b0) return b0.error();
     core->m_block0 = std::move(*b0);
@@ -214,8 +38,10 @@ Result<dmu::BlockData> ZapCore::fetch(uint64_t blockId) {
 }
 
 Result<void> ZapCore::openMicro() {
-    // S11 §3.2, §6: one block, a multiple of 512 bytes, at most 1 MiB.
-    if (m_blockSize % 512 != 0 || m_blockSize > kMicroMaxBlock) return corrupt("micro ZAP block size");
+    // S11 §3.2, §6: one block, a multiple of 512 bytes, at most 1 MiB, and
+    // at most 128 KiB where large_microzap cannot apply (S11 §8 question 6).
+    const uint32_t limit = std::min(kMicroMaxBlock, m_options.maxMicroBlock);
+    if (m_blockSize % kMicroBlockStep != 0 || m_blockSize > limit) return corrupt("micro ZAP block size");
     const uint8_t* p = m_block0.data();
     const ByteOrder o = m_block0.order;
     m_micro = true;
@@ -228,6 +54,7 @@ Result<void> ZapCore::openMicro() {
 }
 
 Result<void> ZapCore::openFat() {
+    // S11 §4.7: a power of two up to 1 MiB (16-bit chunk numbers).
     if (!isPowerOfTwo(m_blockSize) || m_blockSize > kFatMaxBlock) return corrupt("fat ZAP block size");
     m_blockShift = log2Exact(m_blockSize);
     const uint8_t* p = m_block0.data();
@@ -378,6 +205,7 @@ Result<ZapEntry> ZapCore::microLookup(const ZapQuery& query) {
 Result<void> ZapCore::microForEach(const std::function<bool(const ZapEntry&)>& fn) {
     const uint8_t* p = m_block0.data();
     const ByteOrder o = m_block0.order;
+    std::vector<ZapEntry> entries;
     for (uint32_t i = 1; i < m_blockSize / kMicroSlotSize; ++i) {
         const uint8_t* slot = p + kMicroSlotSize * i;
         if (slot[kMicroNameOffset] == 0) continue;
@@ -387,11 +215,19 @@ Result<void> ZapCore::microForEach(const std::function<bool(const ZapEntry&)>& f
         e.name = std::string(*name);
         e.intSize = 8;
         e.values = {load64(slot, o)};
-        e.cd = load32(slot + 8, o);
+        e.cd = load32(slot + kMicroEntryCd, o);
+        // S11 §5.6: the order is by the hash of each name, so it must be known.
         auto h = zapHashChecked(*name, m_salt, m_normFlags);
-        e.hash = h ? zapTruncateHash(*h, 28) : 0;
-        if (!fn(e)) break;
+        if (!h) return h.error();
+        e.hash = zapTruncateHash(*h, 28);
+        entries.push_back(std::move(e));
     }
+    // S11 §5.6: ascending (H, cd); slot positions do not matter.
+    std::sort(entries.begin(), entries.end(), [](const ZapEntry& a, const ZapEntry& b) {
+        return a.hash != b.hash ? a.hash < b.hash : a.cd < b.cd;
+    });
+    for (const ZapEntry& e : entries)
+        if (!fn(e)) break;
     return {};
 }
 
@@ -502,12 +338,9 @@ Result<void> ZapCore::fatForEach(const std::function<bool(const ZapEntry&)>& fn)
     for (uint64_t j = 0; j < table.size();) {
         auto leafBlock = table.entry(j);
         if (!leafBlock) return leafBlock.error();
-        if (*leafBlock == 0) {   // S11 §8 question 5
+        if (*leafBlock == 0) {   // S11 §8 question 5: the iteration ends here
             sawHole = true;
-            auto next = table.nextNonZero(j);
-            if (!next) return next.error();
-            j = *next;
-            continue;
+            break;
         }
         if (*leafBlock >= m_header.freeBlock) return corrupt("pointer table entry beyond free block");
         auto block = fetch(*leafBlock);

@@ -11,6 +11,7 @@
 #include "../space/space_manager.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -36,9 +37,38 @@ public:
     // Frees the block of `bp` in txg `txg` (deferred unless born in `txg`).
     void free(const format::BlockPointer& bp, uint64_t txg);
 
+    // --- additions ---
+
+    // Replaces the block `old` with new contents.  When `allowInPlace` and
+    // S16 §5.6 rule 2 allows it (old born in `txg`, same psize and number of
+    // copies), the new contents go to old's DVAs: births and DVAs are kept,
+    // nothing is allocated or freed, and `inPlace` is true.  Otherwise a new
+    // block is written (or a hole returned) and the caller kills `old`.
+    struct Rewrite {
+        format::BlockPointer bp;
+        bool inPlace = false;
+    };
+    Result<Rewrite> rewrite(const format::BlockPointer& old, std::span<const uint8_t> logical, const Params& p,
+                            uint64_t txg, bool allowInPlace);
+
+    // U(b) of S16 §5.9.1: the sum of the DVAs' asize scaled by each vdev's
+    // deflation ratio (pools at version ≥ 3 have `deflate` = 1).
+    uint64_t chargedSize(const format::BlockPointer& bp) const;
+
+    // Blocks free() could not free (gang or dedup blocks, which need reads or
+    // table updates first, S16 §5.9.4; never written by version 1).
+    uint64_t unfreedBlocks() const { return m_unfreed; }
+
 private:
+    struct Prepared;
+    Result<Prepared> prepare(std::span<const uint8_t> logical, const Params& p) const;
+    Result<void> writeCopies(const std::array<format::Dva, 3>& dvas, const Prepared& prep);
+    vdev::Vdev* topLevel(uint32_t id) const;
+    uint32_t largestAshift() const;
+
     vdev::Vdev& m_root;
     space::SpaceManager& m_space;
+    uint64_t m_unfreed = 0;
 };
 
 // Object-level writes, as the space manager, the ZAP writer and the DSL use them.
@@ -63,6 +93,14 @@ public:
     // The dnode as it is now (dirty state included).
     virtual Result<dmu::DnodeInfo> info(uint64_t object) = 0;
     virtual ByteOrder order() const = 0;
+
+    // --- additions ---
+    // Changes the data block size (S10 §4.5: only while max block id is 0;
+    // the single block keeps its contents, truncated or zero-extended).
+    virtual Result<void> setBlockSize(uint64_t object, uint32_t dataBlockSize) {
+        (void)object, (void)dataBlockSize;
+        return makeError(UZFS_ENOTSUP, "setBlockSize not supported by this object writer");
+    }
 };
 
 class WritableObjectSet : public ObjectWriter {
@@ -81,6 +119,35 @@ public:
     // Bytes of blocks born and freed by the last sync (S16 §5.9 accounting).
     struct Accounting { int64_t used = 0, compressed = 0, uncompressed = 0; };
     virtual Accounting takeAccounting() = 0;
+
+    // --- additions ---
+
+    // Writer policy (not format): algorithms and copies for the blocks this
+    // set writes.  A dnode's own checksum/compression fields, when set and
+    // writable, override the data choices for that object (S10 §2.1).
+    struct Policy {
+        uint8_t checksum = 7;              // fletcher4 (S02 §3)
+        uint8_t dataCompression = 2;       // off
+        uint8_t metadataCompression = 2;   // off
+        int dataCopies = 1;
+        int metadataCopies = 1;
+    };
+    virtual void setPolicy(const Policy& policy) = 0;
+    virtual const Policy& policy() const = 0;
+
+    // Root size class (S09 §4.2): 1024, 2048 or 4096.  New sets start at 2048
+    // (version 5000 without project_quota); a root is never shrunk.
+    virtual Result<void> setRootSize(uint64_t lsize) = 0;
+
+    // What happens to a block killed by sync (replaced or freed).  Default:
+    // BlockWriter::free.  The DSL installs its own handler for datasets with
+    // snapshots (S16 §5.9.3 case B: deadlist instead of free).
+    using KillHandler = std::function<void(const format::BlockPointer& bp, uint64_t txg)>;
+    virtual void setKillHandler(KillHandler handler) = 0;
+
+    virtual uint64_t type() const = 0;                       // S09 §3.2
+    virtual format::BlockPointer rootBp() const = 0;         // last synced root (a hole before the first sync of create())
+    virtual uint64_t syncPass() const = 0;                   // passes made so far in the current txg
 };
 
 } // namespace userzfs::write

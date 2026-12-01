@@ -28,6 +28,22 @@ Result<void> readDeviceBytes(platform::Device& dev, uint64_t offset, std::span<u
     return {};
 }
 
+Result<void> writeDeviceBytes(platform::Device& dev, uint64_t offset, std::span<const uint8_t> data) {
+    if (data.empty()) return {};
+    const uint64_t sector = std::max<uint32_t>(dev.info().logicalSector, 1);
+    if (offset % sector == 0 && data.size() % sector == 0) return dev.write(offset, data);
+    // Widen to whole sectors: read them, overlay the new bytes, write back.
+    const uint64_t first = offset / sector * sector;
+    const uint64_t end = (offset + data.size() + sector - 1) / sector * sector;
+    std::vector<uint8_t> tmp(end - first);
+    if (auto r = dev.read(first, std::span<uint8_t>(tmp.data(), sector)); !r) return r;
+    if (end - first > sector) {
+        if (auto r = dev.read(end - sector, std::span<uint8_t>(tmp.data() + tmp.size() - sector, sector)); !r) return r;
+    }
+    std::copy(data.begin(), data.end(), tmp.begin() + std::ptrdiff_t(offset - first));
+    return dev.write(first, tmp);
+}
+
 namespace {
 
 // S05 §8.2 steps 1–4 for one label.  Returns the record or a reason.

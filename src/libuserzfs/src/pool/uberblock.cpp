@@ -2,6 +2,8 @@
 #include "pool_reader.h"
 
 #include "../codec/checksum.h"
+#include "../codec/features.h"
+#include "pool_writer.h"
 
 #include <cstring>
 
@@ -78,6 +80,30 @@ uint64_t vdevGuidSum(const vdev::Vdev& v) {
     uint64_t sum = v.guid();   // unsigned wraparound is the rule (S06 §5.1)
     for (const auto& child : v.children()) sum += vdevGuidSum(*child);
     return sum;
+}
+
+Result<void> checkGuidSum(const NvList& trustedVdevTree, const Uberblock& ub) {
+    const uint64_t sum = guidSumOf(trustedVdevTree);
+    if (sum != ub.guidSum)
+        return makeError(UZFS_ECORRUPT, "vdev guid sum " + std::to_string(sum) + " of the trusted configuration differs from " +
+                                            std::to_string(ub.guidSum) + " in the uberblock of txg " + std::to_string(ub.txg));
+    return {};
+}
+
+Result<void> checkLabelFeatures(const NvList& labelConfig, uint64_t version) {
+    if (!((version >= 1 && version <= 28) || version == 5000))
+        return makeError(UZFS_ENOTSUP, "pool version " + std::to_string(version) + " is not supported");
+    if (version < 5000) return {};
+    const NvList* features = labelConfig.getNvList("features_for_read");
+    if (!features) return makeError(UZFS_ECORRUPT, "label has no features_for_read");
+    std::string unsupported;
+    for (const auto& p : features->pairs()) {
+        const codec::FeatureInfo* info = codec::featureByGuid(p.name);
+        if (!info || !info->supportedRead) unsupported += (unsupported.empty() ? "" : ", ") + p.name;
+    }
+    if (!unsupported.empty())
+        return makeError(UZFS_EFEATURE, "pool needs features this library cannot read: " + unsupported);
+    return {};
 }
 
 } // namespace userzfs::pool

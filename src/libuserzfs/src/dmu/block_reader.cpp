@@ -38,7 +38,7 @@ BlockData share(std::vector<uint8_t>&& bytes, ByteOrder order) {
 
 class VerifiedRead {
 public:
-    VerifiedRead(DvaSource& source, ReadStats& stats) : m_src(source), m_stats(stats) {}
+    VerifiedRead(DvaSource& source, ReadStats& stats, ConfigTrust trust) : m_src(source), m_stats(stats), m_trust(trust) {}
 
     // psize verified physical bytes of a normal or gang block pointer.
     Result<std::vector<uint8_t>> physical(const BlockPointer& bp, int depth);
@@ -46,9 +46,11 @@ public:
 private:
     DvaSource& m_src;
     ReadStats& m_stats;
+    ConfigTrust m_trust;
 
     Result<void> verify(const BlockPointer& bp, std::span<const uint8_t> data);
-    Result<void> checkDvas(const BlockPointer& bp);
+    Result<void> checkDva(const Dva& dva);
+    Result<void> checkDvas(const BlockPointer& bp, std::array<bool, 3>& usable);
     Result<std::vector<uint8_t>> normalCopy(const BlockPointer& bp, const Dva& dva);
     Result<std::vector<uint8_t>> gangCopy(const BlockPointer& bp, const Dva& dva, int depth);
     Result<std::vector<uint8_t>> assembleGang(const BlockPointer& bp, std::span<const uint8_t> header, int depth);
@@ -76,28 +78,52 @@ Result<void> VerifiedRead::verify(const BlockPointer& bp, std::span<const uint8_
     if (!sum) return sum.error();
     bool equal;
     if (bp.crypt != format::CryptVariant::None && bp.type != format::objtype::kObjset)
-        equal = codec::cryptChecksumEqual(codec::foldForCrypt(*sum, algo), bp.cksum);   // S02 §7
+        // S02 §7, §7.1: the truncated (folded) words w[0..1] over the stored
+        // bytes are the complete integrity check of authenticated and
+        // indirect-MAC blocks; the MAC (authenticity) is S28's business.
+        equal = codec::cryptChecksumEqual(codec::foldForCrypt(*sum, algo), bp.cksum);
     else
         equal = (*sum == bp.cksum);
     if (!equal) return makeError(UZFS_ECKSUM, "checksum mismatch");
     return {};
 }
 
-// Validity check 9 of S07 §4.10: every used DVA names a real, non-hole
+// Validity check 9 of S07 §4.10 for one DVA: it names a real, non-hole
 // top-level vdev and lies inside its allocatable space.
-Result<void> VerifiedRead::checkDvas(const BlockPointer& bp) {
+Result<void> VerifiedRead::checkDva(const Dva& dva) {
+    const TopLevelInfo tl = m_src.topLevel(dva.vdev);
+    if (!tl.exists) return makeError(UZFS_ECKSUM, "DVA names vdev " + std::to_string(dva.vdev) + ", which does not exist");
+    if (tl.hole) return makeError(UZFS_ECKSUM, "DVA names hole vdev " + std::to_string(dva.vdev));
+    if (!tl.sizeKnown) return {};   // a missing vdev cannot be checked
+    // A gang DVA's asize covers the whole gang tree; the check uses the
+    // allocated size of a 512-byte block instead (S07 §4.10 rev. 2): one
+    // sector on a leaf or mirror, p + 1 sectors on raidz with parity p.
+    const uint64_t size = dva.gang ? (uint64_t(tl.nparity) + 1) << tl.ashift : dva.asize;
+    if (dva.offset > tl.asize || size > tl.asize - dva.offset)
+        return makeError(UZFS_ECKSUM, "DVA lies beyond the end of vdev " + std::to_string(dva.vdev));
+    return {};
+}
+
+// Check 9 over the block pointer (S07 §4.10, "scope of a check-9 failure"):
+// with the trusted configuration any failing DVA invalidates the whole
+// pointer; with the untrusted one, failing DVAs are only skipped.
+Result<void> VerifiedRead::checkDvas(const BlockPointer& bp, std::array<bool, 3>& usable) {
+    int left = 0;
+    Error firstFailure;
     for (int d = 0; d < bp.dvaSlots(); ++d) {
-        const Dva& dva = bp.dva[d];
+        usable[size_t(d)] = false;
+        const Dva& dva = bp.dva[size_t(d)];
         if (dva.asize == 0) continue;
-        const TopLevelInfo tl = m_src.topLevel(dva.vdev);
-        if (!tl.exists) return makeError(UZFS_ECKSUM, "DVA names vdev " + std::to_string(dva.vdev) + ", which does not exist");
-        if (tl.hole) return makeError(UZFS_ECKSUM, "DVA names hole vdev " + std::to_string(dva.vdev));
-        if (!tl.sizeKnown) continue;
-        // For a gang DVA only the header's own allocation is known up front.
-        const uint64_t size = dva.gang ? roundUp(kClassicGangHeader, tl.ashift) : dva.asize;
-        if (dva.offset > tl.asize || size > tl.asize - dva.offset)
-            return makeError(UZFS_ECKSUM, "DVA lies beyond the end of vdev " + std::to_string(dva.vdev));
+        auto c = checkDva(dva);
+        if (!c) {
+            if (m_trust == ConfigTrust::Trusted) return c.error();
+            if (left == 0) firstFailure = c.error();
+            continue;
+        }
+        usable[size_t(d)] = true;
+        ++left;
     }
+    if (left == 0 && m_trust == ConfigTrust::Untrusted && !firstFailure.message.empty()) return firstFailure;
     return {};
 }
 
@@ -201,15 +227,16 @@ Result<std::vector<uint8_t>> VerifiedRead::gangCopy(const BlockPointer& bp, cons
 
 Result<std::vector<uint8_t>> VerifiedRead::physical(const BlockPointer& bp, int depth) {
     if (depth > kMaxGangDepth) return makeError(UZFS_ECORRUPT, "gang blocks nested too deeply");
-    if (auto c = checkDvas(bp); !c) {
+    std::array<bool, 3> usable{};
+    if (auto c = checkDvas(bp, usable); !c) {
         ++m_stats.checksumErrors;
         return c.error();
     }
     const uint64_t errorsBefore = m_stats.checksumErrors;
     Error last = makeError(UZFS_ECKSUM, "block pointer has no DVA");
     for (int d = 0; d < bp.dvaSlots(); ++d) {
-        const Dva& dva = bp.dva[d];
-        if (dva.asize == 0) continue;
+        const Dva& dva = bp.dva[size_t(d)];
+        if (!usable[size_t(d)]) continue;
         auto r = dva.gang ? gangCopy(bp, dva, depth) : normalCopy(bp, dva);
         if (r) {
             if (m_stats.checksumErrors != errorsBefore) ++m_stats.repairsNeeded;
@@ -225,7 +252,7 @@ Result<std::vector<uint8_t>> VerifiedRead::physical(const BlockPointer& bp, int 
 
 } // namespace
 
-Result<BlockData> readVerifiedBlock(DvaSource& source, const BlockPointer& bp, ReadStats& stats) {
+Result<BlockData> readVerifiedBlock(DvaSource& source, const BlockPointer& bp, ReadStats& stats, ConfigTrust trust) {
     if (bp.embedded) {
         if (bp.encrypted) return makeError(UZFS_ENOTSUP, "embedded block pointer with the crypt bit set");
         auto payload = format::embeddedPayload(bp);
@@ -239,7 +266,7 @@ Result<BlockData> readVerifiedBlock(DvaSource& source, const BlockPointer& bp, R
     if (bp.crypt == format::CryptVariant::Encrypted)
         return makeError(UZFS_ENOTSUP, "encrypted blocks are not readable yet (M13)");
 
-    VerifiedRead reader(source, stats);
+    VerifiedRead reader(source, stats, trust);
     auto phys = reader.physical(bp, 0);
     if (!phys) return phys.error();
 
@@ -276,6 +303,7 @@ public:
         info.sizeKnown = v->kind() != vdev::VdevKind::Missing && v->asize() > 0;
         info.ashift = v->ashift();
         info.asize = v->asize();
+        info.nparity = v->kind() == vdev::VdevKind::Raidz ? v->nparity() : 0;
         return info;
     }
 
@@ -296,6 +324,8 @@ std::unique_ptr<DvaSource> makePoolDvaSource(pool::PoolReader& pool) { return st
 BlockReader::BlockReader(pool::PoolReader& pool)
     : m_pool(&pool), m_ownSource(makePoolDvaSource(pool)), m_source(m_ownSource.get()) {}
 
-Result<BlockData> BlockReader::read(const format::BlockPointer& bp) { return readVerifiedBlock(*m_source, bp, m_stats); }
+Result<BlockData> BlockReader::read(const format::BlockPointer& bp) {
+    return readVerifiedBlock(*m_source, bp, m_stats, m_trust);
+}
 
 } // namespace userzfs::dmu

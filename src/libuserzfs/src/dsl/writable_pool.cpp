@@ -1,0 +1,901 @@
+// writable_pool.cpp — pool creation, volumes, txg sync and commit
+// (S18 §6.5–6.7, §6.9; S16 §5.1, §5.6, §5.7, §5.9; S19 §5.2–5.3; S08; S03 §4).
+
+#include "writable_pool.h"
+
+#include "../zap/zap.h"
+#include "../zap/zap_writer.h"
+
+#include <algorithm>
+#include <cstring>
+#include <ctime>
+#include <random>
+#include <unistd.h>
+
+namespace userzfs::dsl {
+
+using codec::load64;
+
+namespace {
+
+constexpr uint64_t kObjectDirectory = 1;         // S08 §3.3
+constexpr uint8_t kTypeObjectDirectory = 1;
+constexpr uint8_t kTypePackedNvlist = 3;         // S08 §3.4
+constexpr uint8_t kTypePackedNvlistSize = 4;
+constexpr uint8_t kTypeBpobj = 5;                // S16 §3.1
+constexpr uint8_t kTypeBpobjHeader = 6;
+constexpr uint16_t kBpobjHeaderV2 = 48;
+constexpr uint8_t kTypeFeatureZap = 196;         // S03 §4 (generic ZAP metadata)
+constexpr uint8_t kTypeZvol = 23;                // S18 §6.7
+constexpr uint8_t kTypeZvolProp = 24;
+constexpr uint64_t kVersion = 5000;
+constexpr uint64_t kUberblockMagic = 0x00bab10c; // S06
+constexpr uint32_t kConfigBlock = 16384;
+constexpr uint32_t kMetaBlock = 512;             // data block size of objects without data
+constexpr uint64_t kSnapMapNorm = 0x2;           // S18 §6.5
+constexpr int kMaxPasses = 100;
+constexpr uint64_t kDirtyLimit = 64ull << 20;    // sync when a volume has this much unsynced
+
+uint64_t now() { return static_cast<uint64_t>(std::time(nullptr)); }
+
+uint64_t randomGuid() {
+    static std::mt19937_64 rng{std::random_device{}() ^ (uint64_t(std::random_device{}()) << 32)};
+    uint64_t v;
+    do v = rng(); while (v == 0);
+    return v;
+}
+
+std::string thisHost() {
+    char buf[256] = {};
+    if (gethostname(buf, sizeof buf - 1) != 0) return "localhost";
+    return buf;
+}
+
+// The vdev tree as the block reader's DVA source (pools being created have
+// no PoolReader).
+class VdevDvaSource final : public dmu::DvaSource {
+public:
+    explicit VdevDvaSource(vdev::Vdev& root) : m_root(root) {}
+    vdev::Vdev* top(uint32_t id) {
+        const auto& c = m_root.children();
+        return id < c.size() ? c[id].get() : nullptr;
+    }
+    dmu::TopLevelInfo topLevel(uint32_t id) override {
+        dmu::TopLevelInfo info;
+        vdev::Vdev* v = top(id);
+        if (!v) return info;
+        info.exists = true;
+        info.hole = v->kind() == vdev::VdevKind::Hole;
+        info.sizeKnown = v->kind() != vdev::VdevKind::Missing && v->asize() > 0;
+        info.ashift = v->ashift();
+        info.asize = v->asize();
+        info.nparity = v->kind() == vdev::VdevKind::Raidz ? v->nparity() : 0;
+        return info;
+    }
+    Result<void> readDva(const format::Dva& dva, std::span<uint8_t> out, int variant) override {
+        vdev::Vdev* v = top(dva.vdev);
+        if (!v) return makeError(UZFS_ENOENT, "no such top-level vdev");
+        return v->readDva(dva, out, variant);
+    }
+
+private:
+    vdev::Vdev& m_root;
+};
+
+// A ZAP read through an object writer (dirty state included).
+Result<zap::Zap> zapOn(write::ObjectWriter& os, uint64_t obj, bool mos) {
+    auto info = os.info(obj);
+    if (!info) return info.error();
+    uint32_t bs = info->dataBlockSize;
+    ByteOrder order = os.order();
+    zap::BlockFetcher fetch = [&os, obj, bs, order](uint64_t blockId) -> Result<dmu::BlockData> {
+        auto buf = std::make_shared<std::vector<uint8_t>>(bs);
+        auto r = os.read(obj, blockId * bs, *buf);
+        if (!r) return r.error();
+        dmu::BlockData d;
+        d.bytes = buf;
+        d.order = order;
+        return d;
+    };
+    zap::ZapOpenOptions opts;
+    if (mos) opts.maxMicroBlock = zap::kMosMicroMaxBlock;
+    return zap::Zap::open(std::move(fetch), bs, opts);
+}
+
+bool validComponent(const std::string& n) {
+    if (n.empty() || n.size() > 255) return false;
+    for (char c : n)
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.' || c == ':' || c == ' '))
+            return false;
+    return n[0] != '$' && n[0] != '%';
+}
+
+int64_t maxDelta(uint64_t before, int64_t delta, uint64_t floor) {
+    // max(before + delta, floor) − max(before, floor), in wrapping arithmetic
+    uint64_t after = before + static_cast<uint64_t>(delta);
+    uint64_t a = std::max(after, floor), b = std::max(before, floor);
+    return static_cast<int64_t>(a - b);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Records
+
+Result<DirRecord> WritablePool::dir(uint64_t obj) {
+    auto b = m_mos->bonus(obj);
+    if (!b) return b.error();
+    return DirRecord::decode(*b, m_mos->order());
+}
+
+Result<void> WritablePool::putDir(uint64_t obj, const DirRecord& r) { return m_mos->setBonus(obj, r.encode(m_mos->order())); }
+
+Result<DatasetRecord> WritablePool::ds(uint64_t obj) {
+    auto b = m_mos->bonus(obj);
+    if (!b) return b.error();
+    return DatasetRecord::decode(*b, m_mos->order());
+}
+
+Result<void> WritablePool::putDs(uint64_t obj, const DatasetRecord& r) {
+    auto b = r.encode(m_mos->order());
+    if (!b) return b.error();
+    return m_mos->setBonus(obj, *b);
+}
+
+Result<uint64_t> WritablePool::zapLookup(uint64_t zapObj, const std::string& name) {
+    auto z = zapOn(*m_mos, zapObj, true);
+    if (!z) return z.error();
+    return z->lookupUint64(name);
+}
+
+Result<void> WritablePool::zapForEach(uint64_t zapObj, const std::function<void(const std::string&, uint64_t)>& fn) {
+    auto z = zapOn(*m_mos, zapObj, true);
+    if (!z) return z.error();
+    return z->forEach([&](const zap::ZapEntry& e) {
+        fn(e.name, e.values.empty() ? 0 : e.values[0]);
+        return true;
+    });
+}
+
+Result<void> WritablePool::addHexKey(uint64_t zapObj, uint64_t value) {
+    return zap::ZapWriter(*m_mos, zapObj).setUint64(hexKey(value), value);
+}
+
+// ---------------------------------------------------------------------------
+// Creation steps (S18 §6.5)
+
+Result<uint64_t> WritablePool::newBpobj(uint32_t blockSize, bool compressionOff) {
+    (void)compressionOff;   // the MOS is written without compression in version 1
+    auto obj = m_mos->createObject(kTypeBpobj, blockSize, kTypeBpobjHeader, kBpobjHeaderV2);
+    if (!obj) return obj.error();
+    auto r = m_mos->setBonus(*obj, std::vector<uint8_t>(kBpobjHeaderV2, 0));
+    if (!r) return r.error();
+    return *obj;
+}
+
+Result<uint64_t> WritablePool::newDeadlist(bool withKeyZero) {
+    // S19 §3.1: ZAP of hex txg keys -> bpobj, bonus 51 of 320 bytes.
+    auto obj = m_mos->createObject(kTypeDeadlist, kMetaBlock, kTypeDeadlistHeader, kDeadlistHeaderSize);
+    if (!obj) return obj.error();
+    if (auto r = zap::ZapWriter::createAt(*m_mos, *obj, kTypeDeadlist); !r) return r.error();
+    if (auto r = m_mos->setBonus(*obj, std::vector<uint8_t>(kDeadlistHeaderSize, 0)); !r) return r.error();
+    if (withKeyZero) {
+        // S19 §5.3 / S18 §6.5: one empty entry with key 0, its own bpobj
+        // (empty_bpobj is not enabled).
+        auto bp = newBpobj(131072, false);
+        if (!bp) return bp.error();
+        if (auto r = zap::ZapWriter(*m_mos, *obj).setUint64(hexKey(0), *bp); !r) return r.error();
+    }
+    return *obj;
+}
+
+Result<uint64_t> WritablePool::newDirectory(uint64_t parent, const std::string& name) {
+    auto childMap = zap::ZapWriter::create(*m_mos, kTypeChildMap);
+    if (!childMap) return childMap.error();
+    auto props = zap::ZapWriter::create(*m_mos, kTypeProps);
+    if (!props) return props.error();
+    auto obj = m_mos->createObject(kTypeDslDir, kMetaBlock, kTypeDslDir, kDirRecordSize);
+    if (!obj) return obj.error();
+    DirRecord r;
+    r.creationTime = now();
+    r.parent = parent;
+    r.childMap = *childMap;
+    r.props = *props;
+    r.flags = kDirFlagUsedBreakdown;
+    if (auto w = putDir(*obj, r); !w) return w.error();
+    if (parent) {
+        auto p = dir(parent);
+        if (!p) return p.error();
+        if (auto w = zap::ZapWriter(*m_mos, p->childMap).setUint64(name, *obj); !w) return w.error();
+    }
+    return *obj;
+}
+
+Result<uint64_t> WritablePool::newDataset(uint64_t dirObj, uint64_t originSnap, uint64_t creationTxg) {
+    auto snapMap = zap::ZapWriter::create(*m_mos, kTypeSnapMap, kSnapMapNorm);
+    if (!snapMap) return snapMap.error();
+    auto obj = m_mos->createObject(kTypeDslDataset, kMetaBlock, kTypeDslDataset, kDatasetRecordSize);
+    if (!obj) return obj.error();
+    DatasetRecord h;
+    h.directory = dirObj;
+    h.snapMap = *snapMap;
+    h.creationTime = now();
+    h.creationTxg = creationTxg;
+    h.fsid = randomGuid() & ((uint64_t(1) << 56) - 1);
+    h.guid = randomGuid();
+    h.flags = kDsFlagUniqueAccurate;
+    auto d = dir(dirObj);
+    if (!d) return d.error();
+    if (originSnap) {
+        auto o = ds(originSnap);
+        if (!o) return o.error();
+        h.prevSnap = originSnap;
+        h.prevSnapTxg = o->creationTxg;
+        h.referenced = o->referenced;
+        h.compressed = o->compressed;
+        h.uncompressed = o->uncompressed;
+        h.rootBp = o->rootBp;
+        h.flags |= o->flags & (kDsFlagInconsistent | kDsFlagCaseInsensitive);
+        o->children += 1;
+        if (!o->nextClones) {
+            auto nc = zap::ZapWriter::create(*m_mos, kTypeNextClones);
+            if (!nc) return nc.error();
+            o->nextClones = *nc;
+        }
+        if (auto r = putDs(originSnap, *o); !r) return r.error();
+        if (auto r = addHexKey(o->nextClones, *obj); !r) return r.error();
+        d->origin = originSnap;
+        // The origin's directory gets the clones entry (version >= 26).
+        auto od = dir(o->directory);
+        if (!od) return od.error();
+        if (!od->clones) {
+            auto c = zap::ZapWriter::create(*m_mos, kTypeDirClones);
+            if (!c) return c.error();
+            od->clones = *c;
+            if (auto r = putDir(o->directory, *od); !r) return r.error();
+        }
+        if (auto r = addHexKey(od->clones, *obj); !r) return r.error();
+        // Re-read: the origin directory may be the same object as dirObj's parent chain.
+        auto d2 = dir(dirObj);
+        if (!d2) return d2.error();
+        d2->origin = originSnap;
+        d = d2;
+    }
+    auto dl = newDeadlist(originSnap != 0);
+    if (!dl) return dl.error();
+    h.deadlist = *dl;
+    if (auto r = putDs(*obj, h); !r) return r.error();
+    d->headDataset = *obj;
+    if (auto r = putDir(dirObj, *d); !r) return r.error();
+    return *obj;
+}
+
+NvList WritablePool::buildPoolConfig() const {
+    // An imported pool keeps every key of its MOS configuration (per-vdev
+    // ZAPs, hostid, comment, ...); the keys below are replaced.
+    NvList c = m_config;
+    c.addUint64("version", kVersion);
+    c.addString("name", m_name);
+    c.addUint64("state", m_state);
+    c.addUint64("txg", m_openTxg);
+    c.addUint64("pool_guid", m_guid);
+    if (!c.has("errata")) c.addUint64("errata", 0);
+    c.addString("hostname", m_hostname);
+    uint64_t children = 0;
+    if (const auto* ch = m_vdevTree.getNvListArray("children")) children = ch->size();
+    c.addUint64("vdev_children", children);
+    c.addNvList("vdev_tree", m_vdevTree);
+    if (!c.has("features_for_read")) c.addNvList("features_for_read", NvList());
+    return c;
+}
+
+Result<void> WritablePool::writeConfigObject() {
+    // Top-level vdevs carry their metaslab arrays (S05 §6.2).
+    if (const auto* ch = m_vdevTree.getNvListArray("children")) {
+        std::vector<NvList> kids = *ch;
+        for (size_t i = 0; i < kids.size(); ++i) {
+            kids[i].addUint64("metaslab_array", m_space->metaslabArray(static_cast<uint32_t>(i)));
+            kids[i].addUint64("metaslab_shift", m_space->metaslabShift(static_cast<uint32_t>(i)));
+        }
+        m_vdevTree.addNvListArray("children", std::move(kids));
+    }
+    m_config = buildPoolConfig();
+    auto packed = codec::nvPack(m_config, codec::NvEncoding::Xdr);
+    if (!packed) return packed.error();
+    std::vector<uint8_t> data(*packed);
+    data.resize((data.size() + kConfigBlock - 1) / kConfigBlock * kConfigBlock, 0);
+    // Shrink first so stale blocks past the new end are freed.
+    if (auto info = m_mos->info(m_configObj); info && info->logicalSize() > data.size()) {
+        if (auto r = m_mos->freeRange(m_configObj, data.size(), info->logicalSize() - data.size()); !r) return r.error();
+    }
+    if (auto r = m_mos->write(m_configObj, 0, data); !r) return r.error();
+    std::vector<uint8_t> bonus(8);
+    codec::store64(bonus.data(), packed->size(), m_mos->order());
+    return m_mos->setBonus(m_configObj, bonus);
+}
+
+Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& o) {
+    if (o.name.empty() || !std::isalpha(static_cast<unsigned char>(o.name[0])) || !validComponent(o.name) ||
+        o.name == "mirror" || o.name == "raidz" || o.name == "spare" || o.name == "log")
+        return makeError(UZFS_EINVAL, "invalid pool name '" + o.name + "'");
+    if (o.tops.empty()) return makeError(UZFS_EINVAL, "no devices given");
+
+    std::unique_ptr<WritablePool> p(new WritablePool());
+    p->m_name = o.name;
+    p->m_hostname = o.hostname.empty() ? thisHost() : o.hostname;
+    auto tree = pool::buildNewTree(o.tops, o.ashift, o.force);
+    if (!tree) return tree.error();
+    p->m_ownRoot = std::move(tree->root);
+    p->m_root = p->m_ownRoot.get();
+    p->m_vdevTree = std::move(tree->vdevTree);
+    p->m_guid = p->m_vdevTree.getUint64("guid").value_or(0);
+    p->m_source = std::make_unique<VdevDvaSource>(*p->m_root);
+    p->m_blocks = std::make_unique<dmu::BlockReader>(*p->m_source);
+    auto space = space::SpaceManager::forNewPool(*p->m_root);
+    if (!space) return space.error();
+    p->m_space = std::move(*space);
+    p->m_writer = std::make_unique<write::BlockWriter>(*p->m_root, *p->m_space);
+    p->m_openTxg = pool::kFirstTxg;
+    p->m_newPool = true;
+
+    // Labels of devices being added: txg 0, create_txg 4 (S16 §5.1).
+    if (auto r = pool::writeLabels(*p->m_root, p->buildPoolConfig(), 0); !r) return r.error();
+
+    auto mos = write::WritableObjectSet::create(dmu::kObjsetTypeMeta, *p->m_blocks);
+    if (!mos) return mos.error();
+    p->m_mos = std::move(*mos);
+    write::ObjectWriter& m = *p->m_mos;
+
+    // 1. Object directory.
+    if (auto r = m.createObjectAt(kObjectDirectory, kTypeObjectDirectory, kMetaBlock, 0, 0); !r) return r.error();
+    if (auto r = zap::ZapWriter::createAt(m, kObjectDirectory, kTypeObjectDirectory); !r) return r.error();
+    zap::ZapWriter od(m, kObjectDirectory);
+
+    // 2. Root directory.
+    auto root = p->newDirectory(0, "");
+    if (!root) return root.error();
+    p->m_rootDir = *root;
+    if (auto r = od.setUint64("root_dataset", *root); !r) return r.error();
+    // 3. $MOS.
+    auto mosDir = p->newDirectory(*root, "$MOS");
+    if (!mosDir) return mosDir.error();
+    p->m_mosDir = *mosDir;
+    // 4. $FREE and free_bpobj.
+    auto freeDir = p->newDirectory(*root, "$FREE");
+    if (!freeDir) return freeDir.error();
+    p->m_freeDir = *freeDir;
+    auto freeBp = p->newBpobj(131072, false);
+    if (!freeBp) return freeBp.error();
+    if (auto r = od.setUint64("free_bpobj", *freeBp); !r) return r.error();
+    // 5. $ORIGIN, its head D0 and the snapshot S0.
+    auto originDir = p->newDirectory(*root, "$ORIGIN");
+    if (!originDir) return originDir.error();
+    p->m_originDir = *originDir;
+    auto d0 = p->newDataset(*originDir, 0, 1);
+    if (!d0) return d0.error();
+    auto d0r = p->ds(*d0);
+    if (!d0r) return d0r.error();
+    auto s0 = m.createObject(kTypeDslDataset, kMetaBlock, kTypeDslDataset, kDatasetRecordSize);
+    if (!s0) return s0.error();
+    {
+        DatasetRecord s;
+        s.directory = *originDir;
+        s.nextSnap = *d0;
+        s.children = 1;
+        s.creationTime = now();
+        s.creationTxg = 1;
+        s.deadlist = d0r->deadlist;
+        s.flags = d0r->flags;
+        s.fsid = randomGuid() & ((uint64_t(1) << 56) - 1);
+        s.guid = randomGuid();
+        if (auto r = p->putDs(*s0, s); !r) return r.error();
+    }
+    p->m_originSnap = *s0;
+    {
+        auto dl = p->newDeadlist(true);
+        if (!dl) return dl.error();
+        auto h = p->ds(*d0);
+        if (!h) return h.error();
+        h->deadlist = *dl;
+        h->prevSnap = *s0;
+        h->prevSnapTxg = 1;
+        h->unique = 0;
+        if (auto r = p->putDs(*d0, *h); !r) return r.error();
+        if (auto r = zap::ZapWriter(m, h->snapMap).setUint64("$ORIGIN", *s0); !r) return r.error();
+    }
+    // 6. Feature objects (S03 §4): no features enabled.
+    for (const char* entry : {"features_for_read", "features_for_write", "feature_descriptions"}) {
+        auto z = zap::ZapWriter::create(m, kTypeFeatureZap);
+        if (!z) return z.error();
+        if (auto r = od.setUint64(entry, *z); !r) return r.error();
+    }
+    // 7. The root dataset, a clone of $ORIGIN@$ORIGIN.
+    auto rds = p->newDataset(*root, *s0, 1);
+    if (!rds) return rds.error();
+    // 8. Its object set: an empty filesystem object set (no ZPL contents yet).
+    auto ros = write::WritableObjectSet::create(dmu::kObjsetTypeZfs, *p->m_blocks);
+    if (!ros) return ros.error();
+    auto rootEntry = std::make_unique<Dataset>();
+    rootEntry->name = p->m_name;
+    rootEntry->dirObj = *root;
+    rootEntry->dsObj = *rds;
+    rootEntry->objsetType = dmu::kObjsetTypeZfs;
+    rootEntry->os = std::move(*ros);
+    p->m_datasets[p->m_name] = std::move(rootEntry);
+
+    // Outside the DSL: config, creation_version, deflate, sync_bplist.
+    auto cfg = m.createObject(kTypePackedNvlist, kConfigBlock, kTypePackedNvlistSize, 8);
+    if (!cfg) return cfg.error();
+    p->m_configObj = *cfg;
+    if (auto r = od.setUint64("config", *cfg); !r) return r.error();
+    if (auto r = od.setUint64("creation_version", kVersion); !r) return r.error();
+    if (auto r = od.setUint64("deflate", 1); !r) return r.error();
+    auto syncBp = p->newBpobj(16384, true);
+    if (!syncBp) return syncBp.error();
+    if (auto r = od.setUint64("sync_bplist", *syncBp); !r) return r.error();
+    p->m_syncBplist = *syncBp;
+
+    p->m_configDirty = true;
+    p->m_adminDirty = true;
+    if (auto r = p->syncLocked(); !r) return r.error();
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Read-write import
+
+Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandidate& candidate) {
+    pool::OpenOptions oo;
+    oo.readOnly = false;
+    auto reader = pool::PoolReader::open(candidate, oo);
+    if (!reader) return reader.error();
+    std::unique_ptr<WritablePool> p(new WritablePool());
+    p->m_reader = std::move(*reader);
+    p->m_root = &p->m_reader->root();
+    p->m_name = p->m_reader->name();
+    p->m_guid = p->m_reader->guid();
+    p->m_hostname = thisHost();
+    p->m_blocks = std::make_unique<dmu::BlockReader>(*p->m_reader);
+    const auto& ub = p->m_reader->uberblock();
+    if (ub.version != kVersion) return makeError(UZFS_ENOTSUP, "read-write import needs a pool at version 5000");
+    auto mos = write::WritableObjectSet::open(ub.rootBp, *p->m_blocks);
+    if (!mos) return mos.error();
+    p->m_mos = std::move(*mos);
+
+    auto cfgObj = p->zapLookup(kObjectDirectory, "config");
+    if (!cfgObj) return makeError(UZFS_ECORRUPT, "object directory has no config entry");
+    p->m_configObj = *cfgObj;
+    auto bonus = p->m_mos->bonus(*cfgObj);
+    if (!bonus || bonus->size() < 8) return makeError(UZFS_ECORRUPT, "config object has no size");
+    uint64_t packed = load64(bonus->data(), p->m_mos->order());
+    std::vector<uint8_t> bytes(packed);
+    if (auto r = p->m_mos->read(*cfgObj, 0, bytes); !r) return r.error();
+    auto cfg = codec::nvUnpack(bytes);
+    if (!cfg) return cfg.error();
+    p->m_config = std::move(*cfg);
+    if (auto n = p->m_config.getString("name")) p->m_name = *n;
+    if (p->m_config.getUint64("version").value_or(0) != kVersion)
+        return makeError(UZFS_ENOTSUP, "read-write import needs a pool at version 5000");
+    const NvList* vt = p->m_config.getNvList("vdev_tree");
+    if (!vt) return makeError(UZFS_ECORRUPT, "config has no vdev_tree");
+    p->m_vdevTree = *vt;
+
+    // Version 1 writes pools with no features: refuse any enabled feature.
+    for (const char* entry : {"features_for_read", "features_for_write"}) {
+        auto obj = p->zapLookup(kObjectDirectory, entry);
+        if (!obj) return makeError(UZFS_ECORRUPT, std::string("object directory has no ") + entry);
+        std::string names;
+        if (auto r = p->zapForEach(*obj, [&](const std::string& n, uint64_t) { names += (names.empty() ? "" : ", ") + n; }); !r)
+            return r.error();
+        if (!names.empty())
+            return makeError(UZFS_EFEATURE, "read-write import of pools with enabled features is not supported yet (" + names + ")");
+    }
+    // Frees left in sync_bplist are processed by the first txg (S16 §5.5.3).
+    if (auto sb = p->zapLookup(kObjectDirectory, "sync_bplist"); sb) p->m_syncBplist = *sb;
+
+    std::vector<uint64_t> arrays, shifts;
+    if (const auto* ch = p->m_vdevTree.getNvListArray("children"))
+        for (const auto& c : *ch) {
+            arrays.push_back(c.getUint64("metaslab_array").value_or(0));
+            shifts.push_back(c.getUint64("metaslab_shift").value_or(0));
+        }
+    auto space = space::SpaceManager::load(*p->m_root, *p->m_mos, arrays, shifts, ub.txg);
+    if (!space) return space.error();
+    p->m_space = std::move(*space);
+    p->m_writer = std::make_unique<write::BlockWriter>(*p->m_root, *p->m_space);
+    p->m_lastTxg = ub.txg;
+    p->m_openTxg = p->m_reader->nextTxg();
+
+    if (auto r = p->loadCatalog(); !r) return r.error();
+    // The first txg rewrites the labels (state active, this host).
+    p->m_configDirty = true;
+    return p;
+}
+
+Result<void> WritablePool::loadCatalog() {
+    auto root = zapLookup(kObjectDirectory, "root_dataset");
+    if (!root) return makeError(UZFS_ECORRUPT, "object directory has no root_dataset");
+    m_rootDir = *root;
+    auto rd = dir(m_rootDir);
+    if (!rd) return rd.error();
+    if (auto v = zapLookup(rd->childMap, "$MOS")) m_mosDir = *v;
+    if (auto v = zapLookup(rd->childMap, "$FREE")) m_freeDir = *v;
+    if (auto v = zapLookup(rd->childMap, "$ORIGIN")) {
+        m_originDir = *v;
+        if (auto od = dir(m_originDir); od && od->headDataset)
+            if (auto h = ds(od->headDataset)) m_originSnap = h->prevSnap;
+    }
+    std::function<Result<void>(uint64_t, const std::string&)> walk = [&](uint64_t dirObj, const std::string& name) -> Result<void> {
+        auto d = dir(dirObj);
+        if (!d) return d.error();
+        if (d->headDataset) {
+            auto h = ds(d->headDataset);
+            if (!h) return h.error();
+            uint64_t type = 0;
+            if (!h->rootBp.isHole()) {
+                auto os = dmu::ObjectSet::open(*m_blocks, h->rootBp);
+                if (!os) return os.error();
+                type = (*os)->type();
+            }
+            auto e = std::make_unique<Dataset>();
+            e->name = name;
+            e->dirObj = dirObj;
+            e->dsObj = d->headDataset;
+            e->objsetType = type;
+            std::vector<std::pair<std::string, uint64_t>> snaps;
+            if (h->snapMap)
+                if (auto r = zapForEach(h->snapMap, [&](const std::string& n, uint64_t v) { snaps.emplace_back(n, v); }); !r)
+                    return r.error();
+            m_datasets[name] = std::move(e);
+            for (auto& [sn, so] : snaps) {
+                auto s = std::make_unique<Dataset>();
+                s->name = name + "@" + sn;
+                s->dirObj = dirObj;
+                s->dsObj = so;
+                s->snapshot = true;
+                s->objsetType = type;
+                m_datasets[s->name] = std::move(s);
+            }
+        }
+        std::vector<std::pair<std::string, uint64_t>> kids;
+        if (auto r = zapForEach(d->childMap, [&](const std::string& n, uint64_t v) { kids.emplace_back(n, v); }); !r)
+            return r.error();
+        for (auto& [kn, ko] : kids) {
+            if (!kn.empty() && (kn[0] == '$' || kn[0] == '%')) continue;
+            if (auto r = walk(ko, name + "/" + kn); !r) return r;
+        }
+        return {};
+    };
+    return walk(m_rootDir, m_name);
+}
+
+// ---------------------------------------------------------------------------
+// Accounting (S16 §5.9.2, §5.9.5, §5.9.6)
+
+Result<void> WritablePool::chargeDirectory(uint64_t dirObj, int64_t used, int64_t comp, int64_t uncomp, bool headBorn) {
+    auto d = dir(dirObj);
+    if (!d) return d.error();
+    uint64_t e0 = d->used;
+    d->used += static_cast<uint64_t>(used);
+    d->compressed += static_cast<uint64_t>(comp);
+    d->uncompressed += static_cast<uint64_t>(uncomp);
+    if ((d->flags & kDirFlagUsedBreakdown) && headBorn) d->breakdown[kUsedByDataset] += static_cast<uint64_t>(used);
+    if (auto r = putDir(dirObj, *d); !r) return r;
+    int64_t delta = used;
+    uint64_t parent = d->parent;
+    uint64_t reservation = d->reservation;
+    while (parent) {
+        int64_t d2 = maxDelta(e0, delta, reservation);
+        auto f = dir(parent);
+        if (!f) return f.error();
+        uint64_t f0 = f->used;
+        f->used += static_cast<uint64_t>(d2);
+        f->compressed += static_cast<uint64_t>(comp);
+        f->uncompressed += static_cast<uint64_t>(uncomp);
+        if (f->flags & kDirFlagUsedBreakdown) {
+            f->breakdown[kUsedByChildren] += static_cast<uint64_t>(delta);
+            f->breakdown[kUsedByChildReserv] -= static_cast<uint64_t>(delta - d2);
+        }
+        if (auto r = putDir(parent, *f); !r) return r;
+        e0 = f0;
+        delta = d2;
+        reservation = f->reservation;
+        parent = f->parent;
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Sync and commit (S16 §5.6, §5.7)
+
+Result<void> WritablePool::sync() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return syncLocked();
+}
+
+Result<void> WritablePool::syncLocked() {
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    bool dsDirty = false;
+    for (auto& [n, d] : m_datasets)
+        if (d->os && d->os->dirty()) dsDirty = true;
+    if (!dsDirty && !m_adminDirty && !m_configDirty && !m_mos->dirty()) return {};
+
+    const uint64_t t = m_openTxg;
+    bool configChanged = false;
+    format::BlockPointer rootBp;
+    bool synced = false;
+    for (int pass = 1;; ++pass) {
+        if (pass > kMaxPasses) return makeError(UZFS_EIO, "txg " + std::to_string(t) + " did not converge");
+        if (pass == 1) {
+            // Dataset object sets (S16 §5.6 rule 7), then their records.
+            for (auto& [n, d] : m_datasets) {
+                if (!d->os || !d->os->dirty()) continue;
+                auto nr = d->os->sync(t, *m_writer);
+                if (!nr) return nr.error();
+                auto acc = d->os->takeAccounting();
+                auto rec = ds(d->dsObj);
+                if (!rec) return rec.error();
+                rec->rootBp = *nr;
+                rec->referenced += static_cast<uint64_t>(acc.used);
+                rec->compressed += static_cast<uint64_t>(acc.compressed);
+                rec->uncompressed += static_cast<uint64_t>(acc.uncompressed);
+                rec->unique += static_cast<uint64_t>(acc.used);
+                if (auto r = putDs(d->dsObj, *rec); !r) return r;
+                if (auto r = chargeDirectory(d->dirObj, acc.used, acc.compressed, acc.uncompressed, true); !r) return r;
+                d->pendingBytes = 0;
+            }
+        }
+        if (pass == 1)
+            if (auto r = processSyncBplist(t); !r) return r;
+        // $MOS charges of the previous pass (§5.6 rule 6).
+        if ((m_mosUsed || m_mosComp) && m_mosDir) {
+            if (auto r = chargeDirectory(m_mosDir, m_mosUsed, m_mosComp, m_mosComp, true); !r) return r;
+            m_mosUsed = m_mosComp = 0;
+        }
+        auto spaceDirty = m_space->syncTxg(t, *m_mos);
+        if (!spaceDirty) return spaceDirty.error();
+        if (m_configDirty) {
+            if (auto r = writeConfigObject(); !r) return r;
+            m_configDirty = false;
+            configChanged = true;
+        }
+        if (!m_mos->dirty()) break;
+        auto nr = m_mos->sync(t, *m_writer);
+        if (!nr) return nr.error();
+        rootBp = *nr;
+        synced = true;
+        auto acc = m_mos->takeAccounting();
+        m_mosUsed += acc.used;
+        m_mosComp += acc.compressed;
+    }
+    if (!synced) rootBp = m_mos->rootBp();
+    if (auto r = commit(t, rootBp, configChanged); !r) return r;
+    m_space->txgDone(t);
+    m_lastTxg = t;
+    m_openTxg = t + 1;
+    m_adminDirty = false;
+    m_newPool = false;
+    return {};
+}
+
+Result<void> WritablePool::processSyncBplist(uint64_t txg) {
+    // S16 §5.5.3: in the first non-empty txg every listed block is freed and
+    // the list emptied.  The DSL was charged when the blocks were killed.
+    if (!m_syncBplist) return {};
+    auto b = m_mos->bonus(m_syncBplist);
+    if (!b) return b.error();
+    if (b->size() < 16) return makeError(UZFS_ECORRUPT, "sync_bplist header too short");
+    const ByteOrder order = m_mos->order();
+    uint64_t n = load64(b->data(), order);
+    if (n == 0) return {};
+    std::vector<uint8_t> entries(n * format::kBlockPointerSize);
+    if (auto r = m_mos->read(m_syncBplist, 0, entries); !r) return r;
+    std::vector<format::BlockPointer> bps;
+    for (uint64_t i = 0; i < n; ++i) {
+        auto bp = format::decodeBlockPointer(
+            std::span<const uint8_t, format::kBlockPointerSize>(entries.data() + i * format::kBlockPointerSize, format::kBlockPointerSize),
+            order);
+        if (!bp) return bp.error();
+        if (bp->embedded || bp->isHole()) continue;
+        if (bp->isGang()) return makeError(UZFS_ENOTSUP, "sync_bplist lists a gang block; freeing it is not supported yet");
+        bps.push_back(*bp);
+    }
+    for (const auto& bp : bps)
+        for (const auto& d : bp.dva)
+            if (!d.empty()) m_space->free(d, txg, false);
+    std::vector<uint8_t> header(*b);
+    std::fill(header.begin(), header.begin() + std::min<size_t>(header.size(), 32), 0);   // entries, bytes, comp, uncomp
+    if (auto r = m_mos->setBonus(m_syncBplist, header); !r) return r;
+    if (auto info = m_mos->info(m_syncBplist); info && info->logicalSize())
+        if (auto r = m_mos->freeRange(m_syncBplist, 0, info->logicalSize()); !r) return r;
+    return {};
+}
+
+Result<void> WritablePool::commit(uint64_t txg, const format::BlockPointer& rootBp, bool configChanged) {
+    pool::Uberblock ub;
+    ub.magic = kUberblockMagic;
+    ub.version = kVersion;
+    ub.txg = txg;
+    ub.guidSum = pool::guidSumOf(m_vdevTree);
+    ub.timestamp = now();
+    ub.rootBp = rootBp;
+    ub.softwareVersion = kVersion;
+    ub.order = m_mos->order();
+    return pool::commitTxg(*m_root, ub, configChanged ? &m_config : nullptr);
+}
+
+Result<void> WritablePool::exportPool() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (auto r = syncLocked(); !r) return r;
+    m_state = 1;   // exported (S05 §7.1)
+    m_configDirty = true;
+    if (auto r = syncLocked(); !r) return r;
+    m_exported = true;
+    return {};
+}
+
+WritablePool::~WritablePool() = default;
+
+space::SpaceStats WritablePool::spaceStats() const { return m_space->stats(); }
+
+// ---------------------------------------------------------------------------
+// Datasets and volumes
+
+WritablePool::Dataset* WritablePool::findDataset(const std::string& name) {
+    auto it = m_datasets.find(name);
+    return it == m_datasets.end() ? nullptr : it->second.get();
+}
+
+Result<write::WritableObjectSet*> WritablePool::objsetFor(Dataset& d) {
+    if (d.os) return d.os.get();
+    auto rec = ds(d.dsObj);
+    if (!rec) return rec.error();
+    auto os = write::WritableObjectSet::open(rec->rootBp, *m_blocks);
+    if (!os) return os.error();
+    d.os = std::move(*os);
+    return d.os.get();
+}
+
+Result<void> WritablePool::createVolume(const std::string& name, uint64_t volsize, uint32_t vbs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    if (name.size() > 255) return makeError(UZFS_EINVAL, "name too long");
+    auto slash = name.rfind('/');
+    if (slash == std::string::npos) return makeError(UZFS_EINVAL, "volume name must be pool/name");
+    std::string parentName = name.substr(0, slash), leaf = name.substr(slash + 1);
+    if (!validComponent(leaf)) return makeError(UZFS_EINVAL, "invalid dataset name '" + leaf + "'");
+    if (findDataset(name)) return makeError(UZFS_EEXIST, "dataset already exists");
+    Dataset* parent = findDataset(parentName);
+    if (!parent || parent->snapshot) return makeError(UZFS_ENOENT, "parent does not exist");
+    if (parent->objsetType != dmu::kObjsetTypeZfs) return makeError(UZFS_EINVAL, "parent is not a filesystem");
+    if (vbs < 512 || vbs > 131072 || (vbs & (vbs - 1))) return makeError(UZFS_EINVAL, "volblocksize must be a power of two from 512 to 128K");
+    if (volsize == 0 || volsize % vbs) return makeError(UZFS_EINVAL, "volsize must be a multiple of volblocksize");
+
+    auto e = newDirectory(parent->dirObj, leaf);
+    if (!e) return e.error();
+    auto h = newDataset(*e, m_originSnap, m_openTxg);
+    if (!h) return h.error();
+    // S18 §6.7: the volume object set.
+    auto os = write::WritableObjectSet::create(dmu::kObjsetTypeZvol, *m_blocks);
+    if (!os) return os.error();
+    if (auto r = (*os)->createObjectAt(1, kTypeZvol, vbs, 0, 0, 17); !r) return r;
+    if (auto r = (*os)->createObjectAt(2, kTypeZvolProp, kMetaBlock, 0, 0, 17); !r) return r;
+    if (auto r = zap::ZapWriter::createAt(**os, 2, kTypeZvolProp); !r) return r;
+    if (auto r = zap::ZapWriter(**os, 2).setUint64("size", volsize); !r) return r;
+    auto entry = std::make_unique<Dataset>();
+    entry->name = name;
+    entry->dirObj = *e;
+    entry->dsObj = *h;
+    entry->objsetType = dmu::kObjsetTypeZvol;
+    entry->os = std::move(*os);
+    m_datasets[name] = std::move(entry);
+    m_adminDirty = true;
+    return syncLocked();
+}
+
+Result<std::unique_ptr<WritableVolume>> WritablePool::openVolume(const std::string& name, bool readOnly) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    Dataset* d = findDataset(name);
+    if (!d) return makeError(UZFS_ENOENT, "no such volume '" + name + "'");
+    if (d->objsetType != dmu::kObjsetTypeZvol) return makeError(UZFS_EINVAL, "'" + name + "' is not a volume");
+    if (d->snapshot && !readOnly) return makeError(UZFS_EROFS, "snapshots are read-only");
+    if (!readOnly) {
+        auto rec = ds(d->dsObj);
+        if (!rec) return rec.error();
+        if (rec->prevSnap != m_originSnap)
+            return makeError(UZFS_ENOTSUP, "writing volumes that have snapshots is not supported yet");
+    }
+    auto os = objsetFor(*d);
+    if (!os) return os.error();
+    auto info = (*os)->info(1);
+    if (!info) return info.error();
+    auto z = zapOn(**os, 2, false);
+    if (!z) return z.error();
+    auto size = z->lookupUint64("size");
+    if (!size) return makeError(UZFS_ECORRUPT, "volume has no size");
+    return std::unique_ptr<WritableVolume>(new WritableVolume(*this, name, d->dsObj, *size, info->dataBlockSize, readOnly));
+}
+
+Result<DatasetInfo> WritablePool::describe(Dataset& d) {
+    DatasetInfo i;
+    i.name = d.name;
+    i.object = d.dsObj;
+    i.directory = d.dirObj;
+    i.kind = d.snapshot ? DatasetKind::Snapshot : d.objsetType == dmu::kObjsetTypeZvol ? DatasetKind::Volume : DatasetKind::Filesystem;
+    i.volumeSnapshot = d.snapshot && d.objsetType == dmu::kObjsetTypeZvol;
+    auto rec = ds(d.dsObj);
+    if (!rec) return rec.error();
+    auto dr = dir(d.dirObj);
+    if (!dr) return dr.error();
+    i.used = d.snapshot ? rec->unique : dr->used;
+    i.referenced = rec->referenced;
+    i.compressed = rec->compressed;
+    i.uncompressed = rec->uncompressed;
+    i.creationTime = rec->creationTime;
+    i.creationTxg = rec->creationTxg;
+    i.guid = rec->guid;
+    i.inconsistent = rec->flags & kDsFlagInconsistent;
+    if (!d.snapshot && dr->origin && dr->origin != m_originSnap) {
+        i.originObject = dr->origin;
+        for (auto& [n, o] : m_datasets)
+            if (o->snapshot && o->dsObj == dr->origin) i.origin = n;
+    }
+    if (d.objsetType == dmu::kObjsetTypeZvol && !d.snapshot) {
+        auto os = objsetFor(d);
+        if (!os) return os.error();
+        if (auto info = (*os)->info(1)) i.volblocksize = info->dataBlockSize;
+        if (auto z = zapOn(**os, 2, false))
+            if (auto s = z->lookupUint64("size")) i.volsize = *s;
+    }
+    return i;
+}
+
+Result<std::vector<DatasetInfo>> WritablePool::datasets() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<DatasetInfo> out;
+    for (auto& [n, d] : m_datasets) {
+        auto i = describe(*d);
+        if (!i) return i.error();
+        out.push_back(std::move(*i));
+    }
+    return out;
+}
+
+WritableVolume::~WritableVolume() = default;
+
+Result<void> WritableVolume::read(uint64_t offset, std::span<uint8_t> out) {
+    if (offset > m_size || out.size() > m_size - offset) return makeError(UZFS_EINVAL, "read past the end of the volume");
+    std::lock_guard<std::mutex> lock(m_pool->m_mutex);
+    auto* d = m_pool->findDataset(m_name);
+    if (!d) return makeError(UZFS_ENOENT, "volume is gone");
+    auto os = m_pool->objsetFor(*d);
+    if (!os) return os.error();
+    auto info = (*os)->info(1);
+    if (!info) return info.error();
+    uint64_t logical = info->logicalSize();
+    std::fill(out.begin(), out.end(), 0);
+    if (offset >= logical) return {};
+    size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), logical - offset));
+    return (*os)->read(1, offset, out.subspan(0, n));
+}
+
+Result<void> WritableVolume::write(uint64_t offset, std::span<const uint8_t> data) {
+    if (m_readOnly) return makeError(UZFS_EROFS, "volume is open read-only");
+    if (offset > m_size || data.size() > m_size - offset) return makeError(UZFS_EINVAL, "write past the end of the volume");
+    std::lock_guard<std::mutex> lock(m_pool->m_mutex);
+    auto* d = m_pool->findDataset(m_name);
+    if (!d) return makeError(UZFS_ENOENT, "volume is gone");
+    auto os = m_pool->objsetFor(*d);
+    if (!os) return os.error();
+    if (auto r = (*os)->write(1, offset, data); !r) return r;
+    d->pendingBytes += data.size();
+    if (d->pendingBytes >= kDirtyLimit) return m_pool->syncLocked();
+    return {};
+}
+
+Result<void> WritableVolume::flush() {
+    if (m_readOnly) return {};
+    return m_pool->sync();
+}
+
+} // namespace userzfs::dsl

@@ -39,8 +39,6 @@ bool validNormFlags(uint64_t normFlags) {
 Result<std::string> zapPrepareName(std::string_view name, uint64_t normFlags) {
     if (normFlags == 0) return std::string(name);
     if (!validNormFlags(normFlags)) return makeError(UZFS_EINVAL, "invalid ZAP normalisation flags");
-    // S11 §4.5 names the lower-case bit but §5.2 gives no transform for it.
-    if (normFlags & kNormLower) return makeError(UZFS_ENOTSUP, "ZAP lower-case folding (0x04) is not supported");
     std::string out;
     out.reserve(name.size());
     for (char ch : name) {
@@ -50,10 +48,13 @@ Result<std::string> zapPrepareName(std::string_view name, uint64_t normFlags) {
         // Non-ASCII characters need the Unicode case and normalisation tables
         // (S35), which are not implemented yet.
         if (c >= 0x80) return makeError(UZFS_ENOTSUP, "ZAP name normalisation of non-ASCII names is not supported");
-        // ASCII: step 2 maps a-z to A-Z (S11 §5.2).  Every Unicode
-        // normalisation form leaves ASCII text unchanged (Unicode UAX #15), so
-        // step 3 is the identity here.
-        out.push_back((normFlags & kNormUpper) && c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : char(c));
+        // ASCII: step 2 maps a-z to A-Z, step 2b (bit 0x04) A-Z to a-z
+        // (S11 §5.2).  Every normalisation form leaves pure-ASCII keys
+        // unchanged (S11 §5.2 "ASCII keys"), so step 3 is the identity here.
+        char outc = char(c);
+        if ((normFlags & kNormUpper) && c >= 'a' && c <= 'z') outc = char(c - 'a' + 'A');
+        if ((normFlags & kNormLower) && c >= 'A' && c <= 'Z') outc = char(c - 'A' + 'a');
+        out.push_back(outc);
     }
     return out;
 }

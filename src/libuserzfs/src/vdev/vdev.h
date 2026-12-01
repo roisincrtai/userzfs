@@ -1,4 +1,4 @@
-// vdev.h — the read side of the vdev tree (specs S05, S21).
+// vdev.h — the vdev tree: reads, writes and allocation sizes (specs S05, S21).
 //
 // A top-level vdev turns a DVA into the block's physical bytes.  Redundant
 // layouts can produce the same block in several ways (a mirror child, a raidz
@@ -44,6 +44,9 @@ public:
     std::string typeName() const;                    // "mirror", "raidz2", "file", ...
     uint32_t nparity() const { return m_nparity; }   // raidz parity columns, else 0
     bool isLog() const { return m_isLog; }           // top-level intent-log vdev (S05 §6.2)
+    bool isLeaf() const { return m_kind == VdevKind::Disk || m_kind == VdevKind::File; }
+    // A top-level vdev that can hold blocks (not a hole or missing placeholder).
+    bool isConcrete() const { return m_kind == VdevKind::Mirror || m_kind == VdevKind::Raidz || isLeaf(); }
     // The open device of a leaf, else nullptr.
     virtual std::shared_ptr<platform::Device> device() const { return nullptr; }
 
@@ -67,12 +70,14 @@ public:
     // degraded and the write succeeds).
     virtual Result<void> writeDva(const format::Dva& dva, std::span<const uint8_t> data);
     // Raw write at a byte offset of the allocatable space of a leaf (labels
-    // and uberblocks use writeLabelArea instead).
+    // and uberblocks are written by the pool layer, pool_writer.h).  Interior
+    // mirror-like vertices write every child.
     virtual Result<void> writeLeaf(uint64_t offset, std::span<const uint8_t> data);
     // Makes every completed write of the subtree durable (S16 ordering).
     virtual Result<void> flush();
     // Allocated size of a block of `psize` physical bytes on this top-level
-    // vdev: rounded to 2^ashift, plus raidz parity and padding (S21).
+    // vdev: rounded to 2^ashift, plus raidz parity and padding (S21 §4.7).
+    // The root answers for nothing (2^ashift rounding).
     virtual uint64_t allocatedSize(uint64_t psize) const;
 
     // Number of variants this vdev offers for a block that is not split
@@ -97,7 +102,18 @@ protected:
 class VdevTreeBuilder {
 public:
     using Opener = std::function<Result<std::shared_ptr<platform::Device>>(const std::string& path)>;
+
+    struct Options {
+        // false for devices of a pool being created: no label is expected,
+        // only the device size is checked (S05 §2.5).
+        bool verifyLabels = true;
+        // Pool version of the configuration, for the raidz `nparity` rule of
+        // S05 §6.4.  0 = unknown, treated as a current pool (5000).
+        uint64_t poolVersion = 0;
+    };
+
     static Result<std::unique_ptr<Vdev>> build(const NvList& vdevTree, const Opener& open);
+    static Result<std::unique_ptr<Vdev>> build(const NvList& vdevTree, const Opener& open, const Options& options);
 };
 
 } // namespace userzfs::vdev

@@ -53,6 +53,20 @@ Result<Uberblock> decodeUberblockSlot(std::span<const uint8_t> slot, uint64_t sl
 // S06 §5.1: sum of the GUIDs of every vertex of a vdev tree, modulo 2^64.
 uint64_t vdevGuidSum(const vdev::Vdev& root);
 
+// S06 §5.1, §5.6 (rev. 2): the check the import layer makes once the MOS
+// configuration has replaced the label configuration and the devices were
+// validated against it: the GUID sum of the trusted vdev tree (the MOS
+// `vdev_tree`, root included) must equal the uberblock's.  Absent devices do
+// not change the sum.  UZFS_ECORRUPT on a mismatch (the pool cannot be opened
+// at that uberblock's txg).  Never used to choose an uberblock.
+Result<void> checkGuidSum(const NvList& trustedVdevTree, const Uberblock& ub);
+
+// S06 §5.5 step 6 (rev. 2), at label level: every GUID of a label's
+// `features_for_read` must be a feature the registry marks supportedRead.
+// Pool versions other than 1–28 and 5000 are refused too.  UZFS_EFEATURE /
+// UZFS_ENOTSUP / UZFS_ECORRUPT.
+Result<void> checkLabelFeatures(const NvList& labelConfig, uint64_t uberblockVersion);
+
 // What a device scan found, grouped by pool.
 struct DeviceLabelInfo {
     std::string path;
@@ -79,10 +93,12 @@ std::vector<DeviceLabelInfo> readLabels(const std::vector<std::string>& specs);
 std::vector<PoolCandidate> findPools(const std::vector<DeviceLabelInfo>& devices);
 
 struct OpenOptions {
-    bool readOnly = true;        // M1: always read-only
+    bool readOnly = true;        // false: devices are opened read-write (M3)
     uint64_t maxTxg = 0;         // rewind: ignore uberblocks above this txg (0 = none)
-    // Rewind even when every label is newer than the chosen uberblock: use the
-    // newest label configuration instead (S06 §5.5 step 5).
+    // S06 §5.5 "extreme rewind": set by a caller that is retrying at older
+    // uberblocks below t_latest − 2.  An explicit maxTxg is an extreme rewind
+    // by definition.  Only then may step 5 fall back to the newest label
+    // configuration when no label is old enough.
     bool extremeRewind = false;
 };
 
@@ -102,14 +118,20 @@ public:
     // All valid uberblocks found, newest first (for rewind / diagnostics).
     const std::vector<Uberblock>& uberblocks() const { return m_uberblocks; }
 
-    // GUIDs in the chosen label's features_for_read (S05 §5.1).  The import
-    // layer decides with the MOS feature objects whether they are supported
-    // (S03 §7); this layer does not refuse on them.
+    // GUIDs in the chosen label's features_for_read (S05 §5.1).  open()
+    // refuses GUIDs the registry does not support for reading (S06 §5.5 step
+    // 6, S03 §7 check 1); the MOS checks (S03 §7 checks 2–3) follow in the
+    // import layer.
     const std::vector<std::string>& featuresForRead() const { return m_featuresForRead; }
     // Non-fatal findings: GUID sum mismatch (missing devices), unopened leaves.
     const std::vector<std::string>& warnings() const { return m_warnings; }
 
+    // The first txg a writer may sync after this open: the largest uberblock
+    // txg found on any device + 1 (S16 §5.1, S06 §5.6 rewind rule).
+    uint64_t nextTxg() const { return m_nextTxg; }
+
 private:
+    uint64_t m_nextTxg = 0;
     std::vector<std::string> m_featuresForRead;
     std::vector<std::string> m_warnings;
     std::string m_name;

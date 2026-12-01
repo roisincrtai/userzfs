@@ -67,6 +67,10 @@ struct DeviceLabels {
 // temporary when the request is not aligned to the device's logical sector.
 Result<void> readDeviceBytes(platform::Device& dev, uint64_t offset, std::span<uint8_t> out);
 
+// Writes `data` at any device offset.  Unaligned edges are merged with the
+// sectors' current contents (read-modify-write of the first and last sector).
+Result<void> writeDeviceBytes(platform::Device& dev, uint64_t offset, std::span<const uint8_t> data);
+
 // Reads and validates all four labels and applies the trailing-label rule of
 // S05 §8.3 (labels 2 and 3 of another pool are dropped).  Fails only when the
 // device cannot be used at all (too small); a device without valid labels

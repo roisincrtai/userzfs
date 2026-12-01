@@ -30,7 +30,8 @@ class PointerTable;
 
 class ZapCore {
 public:
-    static Result<std::shared_ptr<ZapCore>> open(BlockFetcher fetch, uint32_t blockSize);
+    static Result<std::shared_ptr<ZapCore>> open(BlockFetcher fetch, uint32_t blockSize,
+                                                 const ZapOpenOptions& options = {});
 
     bool micro() const { return m_micro; }
     uint64_t salt() const { return m_salt; }
@@ -43,6 +44,7 @@ public:
     Result<ZapEntry> lookup(const ZapQuery& query);
     Result<void> forEach(const std::function<bool(const ZapEntry&)>& fn);
     Result<uint64_t> count();
+    Result<void> verify();   // S11 §6 (zap_verify.cpp)
 
 private:
     ZapCore(BlockFetcher fetch, uint32_t blockSize) : m_fetch(std::move(fetch)), m_blockSize(blockSize) {}
@@ -55,6 +57,8 @@ private:
     Result<void> microForEach(const std::function<bool(const ZapEntry&)>& fn);
     Result<ZapEntry> fatLookup(const ZapQuery& query);
     Result<void> fatForEach(const std::function<bool(const ZapEntry&)>& fn);
+    Result<void> verifyMicro();
+    Result<void> verifyFat();
 
     // Truncated hash of a query (S11 §5.1).
     Result<uint64_t> queryHash(const ZapQuery& query) const;
@@ -64,6 +68,7 @@ private:
 
     BlockFetcher m_fetch;
     uint32_t m_blockSize = 0;
+    ZapOpenOptions m_options;
     int m_blockShift = 0;          // bs = log2(B), fat ZAPs only
     dmu::BlockData m_block0;
     bool m_micro = false;

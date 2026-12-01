@@ -187,16 +187,19 @@ Result<BlockPointer> decodeBlockPointer(std::span<const uint8_t, kBlockPointerSi
         serialise(w[15], bp.contentOrder, bp.mac.data() + 8, 8);
     }
 
-    // A hole carries no further obligations (S07 §4.6, §4.10); the header
-    // contract exempts it from the validity checks.
-    if (bp.isHole()) return bp;
-
-    // Validity checks 1–3 and 6–8 (S07 §4.10).  Check 9 needs the vdev
-    // configuration and is made by the block reader.
+    // Validity checks 1–3 (S07 §4.10) apply to every block pointer, holes
+    // included: rev. 2 says every hole a writer produces passes them, so a
+    // hole that fails one is corrupt.  Rejecting it is the defensive reading.
     if (!isValidObjectType(bp.type)) return corrupt("invalid object type " + std::to_string(bp.type));
     if (bp.compression >= codec::kCompressAlgoCount)
         return corrupt("invalid compression " + std::to_string(bp.compression));
     if (bp.lsize > kMaxBlockSize) return corrupt("lsize larger than 16 MiB");
+
+    // A hole has no further obligations (S07 §4.10: no further checks).
+    if (bp.isHole()) return bp;
+
+    // Checks 6–8.  Check 9 needs the vdev configuration and is made by the
+    // block reader.
     if (bp.dva[0].asize == 0) return corrupt("DVA[0] has asize 0");
     if (bp.checksum >= codec::kChecksumAlgoCount) return corrupt("invalid checksum " + std::to_string(bp.checksum));
     if (bp.psize > kMaxBlockSize) return corrupt("psize larger than 16 MiB");
@@ -229,6 +232,108 @@ Result<std::vector<uint8_t>> embeddedPayload(const BlockPointer& bp) {
         return makeError(code, "embedded payload: " + r.error().message);
     }
     return out;
+}
+
+// --- encoding -----------------------------------------------------------------
+
+namespace {
+
+Error invalid(const std::string& why) { return makeError(UZFS_EINVAL, "encode block pointer: " + why); }
+
+// S07 §2.2.  Sizes and offsets are in 512-byte units with no bias.
+Result<std::array<uint64_t, 2>> encodeDva(const Dva& d) {
+    if (d.asize % kSector || d.offset % kSector) return invalid("DVA asize/offset not a multiple of 512");
+    if (d.asize / kSector >= (uint64_t(1) << 24)) return invalid("DVA asize does not fit in 24 bits");
+    if (d.vdev >= (uint32_t(1) << 24)) return invalid("DVA vdev does not fit in 24 bits");
+    if (d.offset / kSector >= (uint64_t(1) << 63)) return invalid("DVA offset does not fit in 63 bits");
+    return std::array<uint64_t, 2>{(d.asize / kSector) | (uint64_t(d.vdev) << 32),
+                                   (d.offset / kSector) | (d.gang ? uint64_t(1) << 63 : 0)};
+}
+
+// Bits shared by every form of the property word (S07 §2.4, §2.6).
+uint64_t commonProps(const BlockPointer& bp) {
+    return (uint64_t(bp.compression) << 32) | (uint64_t(bp.type) << 48) | (uint64_t(bp.level) << 56) |
+           (bp.contentOrder == ByteOrder::Little ? uint64_t(1) << 63 : 0);
+}
+
+// Checks 1–3 of S07 §4.10 and the field widths of the property word.
+Result<void> checkCommon(const BlockPointer& bp) {
+    if (!isValidObjectType(bp.type)) return invalid("invalid object type " + std::to_string(bp.type));
+    if (bp.compression >= codec::kCompressAlgoCount) return invalid("invalid compression " + std::to_string(bp.compression));
+    if (bp.level >= 32) return invalid("level does not fit in 5 bits");
+    return {};
+}
+
+} // namespace
+
+bool describesHole(const BlockPointer& bp) { return !bp.embedded && bp.dva[0].empty() && !bp.dva[0].gang; }
+
+BlockPointer holeBlockPointer() { return BlockPointer{}; }
+
+Result<std::array<uint64_t, 16>> encodeBlockPointerWords(const BlockPointer& bp) {
+    std::array<uint64_t, 16> w{};
+    if (bp.encrypted || bp.crypt != CryptVariant::None)
+        return makeError(UZFS_ENOTSUP, "encode block pointer: crypt forms are not written yet (S07 §2.7, M13)");
+
+    if (bp.embedded) {
+        // S07 §2.6: sizes in bytes with bias 1; payload words kept from `words`.
+        if (auto c = checkCommon(bp); !c) return c.error();
+        if (bp.lsize < 1 || bp.lsize > kMaxBlockSize) return invalid("embedded lsize out of range");
+        if (bp.psize < 1 || bp.psize > kEmbeddedPayloadMax) return invalid("embedded psize out of range");
+        if (bp.embeddedType > kEmbeddedRedacted) return invalid("invalid embedded type");
+        for (int i : kPayloadWords) w[size_t(i)] = bp.words[size_t(i)];
+        w[6] = (bp.lsize - 1) | ((bp.psize - 1) << 25) | (uint64_t(1) << 39) | (uint64_t(bp.embeddedType) << 40) |
+               commonProps(bp);
+        w[10] = bp.logicalBirth;
+        return w;
+    }
+
+    if (describesHole(bp)) {
+        // S07 §4.6: all zero, or (hole birth) lsize, type, level and the
+        // logical birth with every other field 0, B included.
+        if (bp.logicalBirth == 0) return w;
+        if (!isValidObjectType(bp.type) || bp.level >= 32) return invalid("hole with invalid type or level");
+        if (bp.lsize < kSector || bp.lsize % kSector || bp.lsize > kMaxBlockSize) return invalid("hole lsize out of range");
+        w[6] = (bp.lsize / kSector - 1) | (uint64_t(bp.type) << 48) | (uint64_t(bp.level) << 56);
+        w[10] = bp.logicalBirth;
+        return w;
+    }
+
+    // Normal form (S07 §2.3–2.5) with checks 1–3 and 6–8 of §4.10.
+    if (auto c = checkCommon(bp); !c) return c.error();
+    if (bp.checksum >= codec::kChecksumAlgoCount) return invalid("invalid checksum " + std::to_string(bp.checksum));
+    for (uint64_t size : {bp.lsize, bp.psize})
+        if (size < kSector || size % kSector || size > kMaxBlockSize) return invalid("lsize/psize out of range");
+    if (bp.dva[0].asize == 0) return invalid("DVA[0] has asize 0");
+    for (int d = 0; d < 3; ++d) {
+        auto dw = encodeDva(bp.dva[size_t(d)]);
+        if (!dw) return dw.error();
+        w[size_t(2 * d)] = (*dw)[0];
+        w[size_t(2 * d + 1)] = (*dw)[1];
+    }
+    w[6] = (bp.lsize / kSector - 1) | ((bp.psize / kSector - 1) << 16) | (uint64_t(bp.checksum) << 40) |
+           (bp.dedup ? uint64_t(1) << 62 : 0) | commonProps(bp);
+    w[7] = bp.rewrite ? uint64_t(1) << 63 : 0;
+    // S07 §5: word 9 is never written equal to word 10 (0 stands for "same").
+    w[9] = bp.physicalBirth == bp.logicalBirth ? 0 : bp.physicalBirth;
+    w[10] = bp.logicalBirth;
+    w[11] = bp.fill;
+    for (int i = 0; i < 4; ++i) w[size_t(12 + i)] = bp.cksum.w[i];
+    return w;
+}
+
+Result<std::array<uint8_t, kBlockPointerSize>> encodeBlockPointer(const BlockPointer& bp, ByteOrder containerOrder) {
+    auto w = encodeBlockPointerWords(bp);
+    if (!w) return w.error();
+    std::array<uint8_t, kBlockPointerSize> raw{};
+    for (int i = 0; i < 16; ++i) codec::store64(raw.data() + 8 * i, (*w)[size_t(i)], containerOrder);
+    return raw;
+}
+
+Result<BlockPointer> finishBlockPointer(const BlockPointer& bp, ByteOrder containerOrder) {
+    auto raw = encodeBlockPointer(bp, containerOrder);
+    if (!raw) return raw.error();
+    return decodeBlockPointer(std::span<const uint8_t, kBlockPointerSize>(*raw), containerOrder);
 }
 
 } // namespace userzfs::format

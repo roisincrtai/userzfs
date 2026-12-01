@@ -74,8 +74,8 @@ std::string str(const std::vector<uint8_t>& v) { return std::string(v.begin(), v
 
 // S07 §4.11 example 3: "hello\n" in a 512-byte block, lz4, embedded.
 // Word 1 is packed from the example's byte stream (bytes 8–15 =
-// 6C 6F 0A 00 01 00 FF E2); the word value printed in the spec,
-// 0xE2FF00010A006F6C, swaps two of those bytes (spec question filed).
+// 6C 6F 0A 00 01 00 FF E2) = 0xE2FF0001000A6F6C, as corrected in S07 rev. 2
+// (Q8).
 Words helloEmbedded() {
     Words w{};
     w[0] = 0x6C65687F12000000ULL;
@@ -99,6 +99,7 @@ struct MemSource : dmu::DvaSource {
         uint32_t ashift = 9;
         uint64_t asize = uint64_t(1) << 40;
         bool hole = false;
+        uint32_t nparity = 0;   // raidz parity (S07 §4.10 gang rule for check 9)
         // offset -> the bytes each variant produces; an empty vector means EIO.
         std::map<uint64_t, std::vector<std::vector<uint8_t>>> data;
     };
@@ -117,6 +118,7 @@ struct MemSource : dmu::DvaSource {
         t.sizeKnown = true;
         t.ashift = it->second.ashift;
         t.asize = it->second.asize;
+        t.nparity = it->second.nparity;
         return t;
     }
 
@@ -1063,4 +1065,136 @@ TEST(dmu_golden_mos_every_block_verifies) {
         CHECK_EQ(reader.stats().repairsNeeded, uint64_t(0));
         CHECK(reader.stats().blocks > objects.size() / 32);
     }
+}
+
+// =============================================================================
+// Revision-2 answers (S07 §4.10, S09 §4.1, S10 §3.1)
+// =============================================================================
+
+TEST(dmu_rev2_hole_checks) {
+    // S07 §4.10: checks 1–3 apply to holes; a hole failing one is corrupt.
+    Words w{};
+    w[6] = uint64_t(60) << 48;   // type 60: invalid
+    CHECK_EQ(decode(w, LE).error().code, UZFS_ECORRUPT);
+    w[6] = uint64_t(17) << 32;   // compression 17: invalid
+    CHECK_EQ(decode(w, LE).error().code, UZFS_ECORRUPT);
+    w[6] = 0xFFFF;               // lsize 32 MiB: above 16 MiB
+    CHECK_EQ(decode(w, LE).error().code, UZFS_ECORRUPT);
+    w[6] = (uint64_t(0xC4) << 48) | 0xFF;   // a valid hole with birth fields
+    w[10] = 9;
+    CHECK(decodeOk(w, LE).isHole());
+}
+
+TEST(dmu_rev2_gang_check9_raidz) {
+    // Check 9 for a gang DVA uses the allocated size of a 512-byte block:
+    // 2^ashift on a leaf, (p + 1) × 2^ashift on raidz (S07 §4.10 rev. 2).
+    MemSource m;
+    std::vector<std::vector<uint8_t>> parts = {pattern(1024, 1), pattern(512, 2)};
+    Words w = writeGang(m, parts, 512, LE);
+    const uint64_t headerOff = (w[1] & ~(1ULL << 63)) * 512;
+    m.vdevs[0].asize = headerOff + 512;
+    dmu::BlockReader r1(m);
+    CHECK(r1.read(decodeOk(w, LE)).ok());
+    m.vdevs[0].nparity = 2;   // three sectors no longer fit
+    dmu::BlockReader r2(m);
+    auto e = r2.read(decodeOk(w, LE));
+    CHECK(!e.ok() && e.error().code == UZFS_ECKSUM);
+    m.vdevs[0].asize = headerOff + 3 * 512;
+    dmu::BlockReader r3(m);
+    CHECK(r3.read(decodeOk(w, LE)).ok());
+}
+
+TEST(dmu_rev2_check9_scope) {
+    // DVA[0] names a vdev that does not exist, DVA[1] is good.
+    MemSource m;
+    m.vdevs[1];
+    auto data = pattern(1024, 3);
+    Words w = writeBlock(m, data, 19, 0, LE);
+    const uint64_t off = w[1] * 512;
+    m.vdevs[1].data[off] = {data};
+    w[2] = dvaWord0(1, 1024);
+    w[3] = dvaWord1(off);
+    w[0] = dvaWord0(7, 1024);
+    // Trusted configuration: the whole block pointer is invalid.
+    dmu::BlockReader trusted(m);
+    auto e = trusted.read(decodeOk(w, LE));
+    CHECK(!e.ok() && e.error().code == UZFS_ECKSUM);
+    // Untrusted (label) configuration: the failing DVA is skipped.
+    dmu::BlockReader untrusted(m);
+    untrusted.setConfigTrust(dmu::ConfigTrust::Untrusted);
+    CHECK(*OK(untrusted.read(decodeOk(w, LE))).bytes == data);
+    // ... and with no DVA left the block is unreadable.
+    Words w2 = w;
+    w2[2] = dvaWord0(8, 1024);
+    auto e2 = untrusted.read(decodeOk(w2, LE));
+    CHECK(!e2.ok() && e2.error().code == UZFS_ECKSUM);
+}
+
+TEST(dmu_rev2_objset_meta_dnode_rules) {
+    MemSource m;
+    dmu::BlockReader reader(m);
+    // A non-hole root with a free meta-dnode is corrupt (S09 §4.1 rev. 2).
+    DnodeSpec freeMeta;   // type 0
+    auto bad = dmu::ObjectSet::open(reader, writeRoot(m, freeMeta, dmu::kObjsetTypeZvol, LE));
+    CHECK(!bad.ok() && bad.error().code == UZFS_ECORRUPT);
+    // Type 10 with every block pointer a hole: a valid, empty set; flags 0
+    // with a non-zero type is valid (S09 §3.3).
+    DnodeSpec meta;
+    meta.type = 10;
+    meta.shift = 17;
+    meta.levels = 6;
+    meta.blockSectors = 32;
+    meta.bps = {Words{}, Words{}, Words{}};
+    auto os = OK(dmu::ObjectSet::open(reader, writeRoot(m, meta, dmu::kObjsetTypeZfs, LE, 2048)));
+    CHECK(os->empty());
+    CHECK_EQ(os->flags(), uint64_t(0));
+    CHECK(!os->dnode(1).ok());
+    size_t n = 0;
+    OK(os->forEachObject([&](const dmu::DnodeInfo&) { ++n; return true; }));
+    CHECK_EQ(n, size_t(0));
+}
+
+TEST(dmu_rev2_indirect_shifts) {
+    // S10 §3.1 rev. 2: shifts 10 … 17 are accepted, levels up to
+    // ceil(55 / (shift − 7)) + 1 (S10 §4.5).
+    CHECK_EQ(dmu::maxLevelsForShift(10), 20u);
+    CHECK_EQ(dmu::maxLevelsForShift(11), 15u);
+    CHECK_EQ(dmu::maxLevelsForShift(12), 12u);
+    CHECK_EQ(dmu::maxLevelsForShift(17), 7u);
+    auto dn = [](uint8_t shift, uint8_t levels) {
+        DnodeSpec d;
+        d.type = 26;
+        d.shift = shift;
+        d.levels = levels;
+        std::vector<uint8_t> raw(512);
+        writeDnode(raw.data(), d, LE);
+        return dmu::decodeDnode(raw, LE, 5);
+    };
+    CHECK(dn(10, 20).ok());
+    CHECK(dn(11, 3).ok());
+    CHECK_EQ(dn(9, 1).error().code, UZFS_ECORRUPT);
+    CHECK_EQ(dn(18, 1).error().code, UZFS_ECORRUPT);
+    CHECK_EQ(dn(10, 21).error().code, UZFS_ECORRUPT);
+    CHECK_EQ(dn(12, 13).error().code, UZFS_ECORRUPT);
+
+    // A shift-10 object (8 pointers per indirect block) reads through 3 levels.
+    MemSource m;
+    auto leaf = pattern(512, 30);
+    DnodeSpec o;
+    o.type = 26;
+    o.shift = 10;
+    o.levels = 3;
+    o.maxBlockId = 70;
+    o.bps = buildTree(m, 26, 10, 3, 2, {{70, leaf}}, LE);
+    std::vector<uint8_t> blk(16384, 0);
+    writeDnode(blk.data() + 512, o, LE);
+    DnodeSpec meta;
+    meta.type = 10;
+    meta.blockSectors = 32;
+    meta.bps = {writeBlock(m, blk, 10, 0, LE, false, 1)};
+    dmu::BlockReader reader(m);
+    auto os = OK(dmu::ObjectSet::open(reader, writeRoot(m, meta, dmu::kObjsetTypeOther, LE)));
+    auto d = OK(os->dnode(1));
+    CHECK(OK(d.read(70 * 512, 512)) == leaf);
+    CHECK(OK(d.read(0, 512)) == std::vector<uint8_t>(512, 0));
 }

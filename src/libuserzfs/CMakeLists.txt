@@ -32,10 +32,16 @@ add_library(userzfs_engine STATIC
     src/zap/zap_core.cpp
     src/zap/zap_hash.cpp
     src/dsl/pool_view.cpp
+    src/dsl/dsl_records.cpp
+    src/dsl/writable_pool.cpp
     src/space/space_manager.cpp
     src/pool/pool_writer.cpp
     src/write/object_writer.cpp
+    src/write/block_writer.cpp
     src/zap/zap_writer.cpp
+    src/zap/zap_verify.cpp
+    src/zap/zap_leaf_edit.cpp
+    src/zap/zap_fat_edit.cpp
 )
 target_include_directories(userzfs_engine
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)

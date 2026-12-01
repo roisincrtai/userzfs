@@ -19,6 +19,15 @@ inline constexpr uint32_t kMicroSlotSize = 64;
 inline constexpr uint32_t kMicroNameField = 50;
 inline constexpr uint32_t kMicroNameOffset = 14;
 inline constexpr uint32_t kMicroMaxBlock = 1048576;     // S11 §5.7 (large micro ZAP limit)
+inline constexpr uint32_t kMicroMaxBlockPlain = 131072; // S11 §5.7 without large_microzap; MOS (§8 q6)
+inline constexpr uint32_t kMicroBlockStep = 512;        // S11 §3.2: micro sizes are multiples of 512
+inline constexpr uint32_t kMicroMaxNameLen = 49;        // S11 §3.1: name bytes before the NUL
+inline constexpr uint32_t kMicroEntryValue = 0, kMicroEntryCd = 8, kMicroEntryReserved = 12;   // S11 §3.2.2
+inline constexpr uint32_t kMicroMaxCd = 65535;          // S11 §5.3
+inline constexpr uint32_t kFatMaxBlock = 1048576;       // S11 §4.7: largest fat ZAP block
+inline constexpr uint32_t kConvertedBlockSize = 16384;  // S11 §5.7.1: fat ZAPs converted from micro
+inline constexpr uint32_t kMaxNameBytes = 256;          // S11 §3.1: string key incl. NUL, binary key bytes
+inline constexpr uint32_t kMaxValueBytes = 8192;        // S11 §3.1: s * n
 inline constexpr uint32_t kChunkSize = 24;
 inline constexpr uint32_t kChunkPayload = 21;
 inline constexpr uint32_t kLeafHeaderSize = 48;

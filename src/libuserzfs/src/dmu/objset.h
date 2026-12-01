@@ -81,7 +81,7 @@ private:
         uint64_t id = 0;
         BlockData data;
     };
-    std::array<CachedIndirect, 12> m_indirect{};   // indexed by level (S10 §3.1: at most 12 levels)
+    std::array<CachedIndirect, 20> m_indirect{};   // indexed by level (S10 §4.5: at most 20 levels, shift 10)
 };
 
 // An open object set: MOS, a filesystem, a volume or a snapshot.
@@ -107,7 +107,9 @@ public:
     uint64_t rootSize() const { return m_rootSize; }        // 1024, 2048 or 4096; 0 for an empty set
     ByteOrder order() const { return m_order; }             // byte order of the root block
     std::span<const uint8_t> intentLogHeader() const { return m_zilHeader; }   // 192 bytes, order(); S17
-    bool empty() const { return !m_meta.info().allocated(); }
+    // No allocated objects: a hole root, or a meta-dnode whose block
+    // pointers are all holes (S09 §4.1 rev. 2).
+    bool empty() const;
 
 private:
     ObjectSet(BlockReader& reader) : m_reader(reader), m_meta(*this, {}) {}
@@ -139,5 +141,15 @@ Result<std::vector<int>> dnodeSlotMap(std::span<const uint8_t> block);
 
 // Decodes one dnode from `slot` bytes (a multiple of 512) in byte order `order`.
 Result<DnodeInfo> decodeDnode(std::span<const uint8_t> raw, ByteOrder order, uint64_t object);
+
+// Encodes `d` into `out` (512 × d.slots() bytes) in byte order `order`: the
+// inverse of decodeDnode (S10 §2).  A free dnode (type 0) is all zero.
+// Block pointers and the spill pointer are encoded from their fields.
+Result<void> encodeDnode(const DnodeInfo& d, std::span<uint8_t> out, ByteOrder order);
+
+// Indirect block shifts readers accept (S10 §3.1 rev. 2) and the level bound
+// for a shift (S10 §4.5): ceil((64 − 9) / (shift − 7)) + 1.
+constexpr unsigned kMinIndirectShift = 10, kMaxIndirectShift = 17;
+constexpr unsigned maxLevelsForShift(unsigned shift) { return (55 + (shift - 7) - 1) / (shift - 7) + 1; }
 
 } // namespace userzfs::dmu

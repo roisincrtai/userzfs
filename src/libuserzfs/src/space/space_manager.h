@@ -13,11 +13,43 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <span>
+#include <string>
 #include <vector>
 
 namespace userzfs::write { class ObjectWriter; }
 
 namespace userzfs::space {
+
+// S13 §4.1: the metaslab_shift current writers choose for a new top-level
+// vdev of DVA address-space size `asize`.
+uint64_t chooseMetaslabShift(uint64_t asize);
+
+// Space map entries (S14 §2.3).  Offsets and runs are in units of 2^shift.
+namespace smap {
+constexpr uint64_t kPadding = 0x8000000000000000ULL;   // S14 §2.3: padding debug entry
+constexpr uint64_t kMaxOneWordRun = 32768;             // S14 §3.1
+constexpr uint64_t kMaxOneWordOffset = (uint64_t(1) << 47) - 1;
+constexpr uint64_t kShortHeaderSize = 24;              // S14 §2.2
+constexpr uint64_t kFullHeaderSize = 320;
+
+// One-word entry; run 1 … 32 768, offset < 2^47.
+uint64_t oneWord(uint64_t offset, uint64_t run, bool isFree);
+// Debug entry: action 0 = allocation, 1 = free; txg 0 is padding.
+uint64_t debugWord(uint64_t action, uint64_t syncPass, uint64_t txg);
+
+// One decoded range entry with the txg and pass of the debug entry before it.
+struct Entry {
+    uint64_t offset = 0, run = 0;   // units
+    bool isFree = false;
+    uint32_t vdev = 0;              // two-word entries only
+    uint64_t txg = 0, syncPass = 0;
+    bool twoWord = false;
+};
+// Decodes the valid entries (`data` = bytes [0, length) of the object, in
+// `order`), with the block rule for two-word entries (S14 §2.5, §4.1).
+Result<std::vector<Entry>> decode(std::span<const uint8_t> data, ByteOrder order, uint64_t blockSize);
+} // namespace smap
 
 struct SpaceStats {
     uint64_t size = 0;        // allocatable bytes of all normal-class top-level vdevs
@@ -64,6 +96,28 @@ public:
     virtual bool hasDeferred() const = 0;
 
     virtual SpaceStats stats() const = 0;
+
+    // ---- additions ----
+    // load() with the txg of the uberblock the pool was opened at.  Ranges
+    // freed by space-map entries of the last two txgs (debug-entry txg
+    // > lastSyncedTxg − 2) stay unallocatable until txgDone() releases them,
+    // as if this writer had freed them (S16 §5.5.2, Q4).  The four-argument
+    // load() uses the largest debug-entry txg found instead.
+    static Result<std::unique_ptr<SpaceManager>> load(vdev::Vdev& root, write::ObjectWriter& mos,
+                                                      const std::vector<uint64_t>& metaslabArrays,
+                                                      const std::vector<uint64_t>& metaslabShift,
+                                                      uint64_t lastSyncedTxg);
+
+    // Defaults keep test doubles of this interface compiling.
+    virtual uint64_t metaslabCount(uint32_t) const { return 0; }
+    // S13 §4.9 slop for the normal class (no embedded log metaslab is kept).
+    virtual uint64_t slopSpace() const { return 0; }
+    // S13 §4.6: deflated size of a DVA (asize / 512 × the vdev's ratio).
+    virtual uint64_t deflatedSize(const format::Dva& dva) const { return dva.asize; }
+    // Frees that were refused (range not allocated, outside a metaslab,
+    // unknown vdev): count and the last reason.  Such frees change nothing.
+    virtual uint64_t refusedFrees() const { return 0; }
+    virtual std::string lastRefusal() const { return {}; }
 };
 
 } // namespace userzfs::space

@@ -1,5 +1,5 @@
-// blkptr.h — block pointers and DVAs, decoded from their 128-byte on-disk
-// form (spec S07).  Pure decoding: no I/O.
+// blkptr.h — block pointers and DVAs, decoded from and encoded to their
+// 128-byte on-disk form (spec S07).  Pure coding: no I/O.
 #pragma once
 
 #include "../codec/byteorder.h"
@@ -88,8 +88,29 @@ struct BlockPointer {
 
 // Decodes one block pointer.  `containerOrder` is the byte order of the block
 // (or label/uberblock) that holds it.  Rejects pointers that fail the S07
-// validity checks with UZFS_ECORRUPT (not for holes).
+// validity checks with UZFS_ECORRUPT; holes are held to checks 1–3 (S07 §4.10
+// rev. 2: every hole a writer produces passes them).
 Result<BlockPointer> decodeBlockPointer(std::span<const uint8_t, kBlockPointerSize> raw, ByteOrder containerOrder);
+
+// --- encoding (the inverse of decodeBlockPointer) ---------------------------
+//
+// Encodes the forms a writer produces: normal block pointers (S07 §2.3–2.5),
+// holes (all zero, or with birth when logicalBirth != 0, S07 §4.6) and
+// embedded pointers (S07 §2.6; payload taken from the payload words of
+// `bp.words`).  The form is chosen from the fields, not from `words`/`raw`:
+// a non-embedded pointer whose DVA[0] is empty is a hole.  Crypt forms are
+// refused with UZFS_ENOTSUP; fields that do not fit or fail the validity
+// checks with UZFS_EINVAL.
+Result<std::array<uint64_t, 16>> encodeBlockPointerWords(const BlockPointer& bp);
+Result<std::array<uint8_t, kBlockPointerSize>> encodeBlockPointer(const BlockPointer& bp, ByteOrder containerOrder);
+// Encodes and decodes again, so that `words` and `raw` match the fields
+// (`raw` in `containerOrder`).
+Result<BlockPointer> finishBlockPointer(const BlockPointer& bp, ByteOrder containerOrder);
+// The all-zero hole (S07 §4.6, first row).
+BlockPointer holeBlockPointer();
+// True for a non-embedded pointer whose DVA[0] is empty, judged from the
+// fields (unlike isHole(), which looks at the decoded words).
+bool describesHole(const BlockPointer& bp);
 
 // Payload of an embedded block pointer, decompressed to lsize bytes.
 Result<std::vector<uint8_t>> embeddedPayload(const BlockPointer& bp);

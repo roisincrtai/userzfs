@@ -12,6 +12,7 @@
 #include "zap/zap.h"
 #include "zap/zap_format.h"
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <set>
@@ -232,7 +233,7 @@ std::string errorText(const Error& e) { return std::to_string(e.code) + " " + e.
 template <class T>
 T must(Result<T> r, int line) {
     if (!r) uzt::fail(__FILE__, line, errorText(r.error()));
-    return std::move(*r);
+    if constexpr (!std::is_void_v<T>) return std::move(*r);
 }
 #define MUST(expr) must((expr), __LINE__)
 
@@ -314,9 +315,14 @@ TEST(zap_hash_normalised_and_binary_vectors) {
     // ASCII is unchanged by every normalisation form.
     CHECK_EQ(MUST(zapPrepareName("abc", 0x50)), std::string("abc"));
     CHECK_EQ(MUST(zapPrepareName("abc", 0x52)), std::string("ABC"));
-    // Not implemented: non-ASCII with normalisation, the lower-case bit.
+    // Lower-case fold 0x04 (S11 §4.5, §5.2 step 2b): ASCII A-Z become a-z.
+    CHECK_EQ(MUST(zapPrepareName("ABC-def_9", 0x04)), std::string("abc-def_9"));
+    CHECK_EQ(MUST(zapPrepareName("SnAp1", 0x54)), std::string("snap1"));
+    CHECK_EQ(MUST(zapHashChecked("SNAP1", 1, 0x04)), zapHash("snap1", 1));
+    // Not implemented: non-ASCII with normalisation (S35).  0x02 with 0x04
+    // is invalid (S11 §4.5).
     CHECK_EQ(zapHashChecked("caf\xc3\xa9", 1, 0x02).error().code, UZFS_ENOTSUP);
-    CHECK_EQ(zapHashChecked("abc", 1, 0x04).error().code, UZFS_ENOTSUP);
+    CHECK_EQ(zapHashChecked("caf\xc3\xa9", 1, 0x04).error().code, UZFS_ENOTSUP);
     CHECK_EQ(zapHashChecked("abc", 1, 0x06).error().code, UZFS_EINVAL);
     CHECK_EQ(MUST(zapHashChecked("caf\xc3\xa9", 1, 0)), zapHash("caf\xc3\xa9", 1));
 
@@ -375,12 +381,19 @@ TEST(zap_micro_lookup_iterate_both_orders) {
         const uint64_t k[] = {1};
         CHECK_EQ(z.lookupKey(k).error().code, UZFS_EINVAL);
 
+        // S11 §5.6: ascending (H, cd), whatever the slot positions.
         auto entries = all(z);
         CHECK_EQ(entries.size(), size_t(4));
-        CHECK_EQ(entries[0].name, std::string("root_dataset"));   // slot order
-        CHECK_EQ(entries[1].name, std::string("config"));
-        CHECK_EQ(entries[2].name, std::string("features_for_read"));
-        CHECK_EQ(entries[3].name, longest);
+        std::vector<std::pair<uint64_t, std::string>> byHash;
+        for (const char* n : {"root_dataset", "config", "features_for_read"})
+            byHash.push_back({H28(n, 0x1234567800000001ULL), n});
+        byHash.push_back({H28(longest, 0x1234567800000001ULL), longest});
+        std::sort(byHash.begin(), byHash.end());
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK_EQ(entries[i].name, byHash[i].second);
+            CHECK_EQ(entries[i].hash, byHash[i].first);
+        }
+        MUST(z.verify());
         int seen = 0;
         CHECK(z.forEach([&](const ZapEntry&) { return ++seen < 2; }).ok());
         CHECK_EQ(seen, 2);
@@ -405,6 +418,64 @@ TEST(zap_micro_normalised_lookup) {
     CHECK_EQ(MUST(z.lookup("OTHER", MatchMode::Normalised)).name, std::string("other"));
     CHECK_EQ(z.lookup("snap", MatchMode::NormalisedCaseSensitive).error().code, UZFS_ENOENT);
     CHECK_EQ(MUST(z.lookup("SNAP", MatchMode::NormalisedCaseSensitive)).values[0], uint64_t(20));
+    // S11 §5.6: equal hashes are ordered by cd, not by slot.
+    auto entries = all(z);
+    CHECK_EQ(entries.size(), size_t(3));
+    for (size_t i = 0; i + 1 < entries.size(); ++i)
+        if (entries[i].hash == H28("snap", 1, 0x02) && entries[i + 1].hash == entries[i].hash) {
+            CHECK_EQ(entries[i].name, std::string("Snap"));
+            CHECK_EQ(entries[i + 1].name, std::string("SNAP"));
+        }
+    MUST(z.verify());
+}
+
+TEST(zap_micro_iteration_needs_hashes) {
+    // A non-ASCII name under normalisation has no computable hash here, so
+    // the S11 §5.6 order is unknown: iteration and verify refuse, exact
+    // lookups still work.
+    BlockStore s;
+    s.blockSize = 512;
+    RawBlock& b = s.make(0, ByteOrder::Little);
+    microHeader(b, 1, 0x02);
+    microEntry(b, 1, "caf\xc3\xa9", 1, 0);
+    microEntry(b, 2, "plain", 2, 0);
+    Zap z = s.open();
+    CHECK_EQ(MUST(z.lookupUint64("caf\xc3\xa9")), uint64_t(1));
+    CHECK_EQ(z.forEach([](const ZapEntry&) { return true; }).error().code, UZFS_ENOTSUP);
+    CHECK_EQ(z.verify().error().code, UZFS_ENOTSUP);
+    CHECK_EQ(MUST(z.count()), uint64_t(2));
+}
+
+TEST(zap_block_size_limits) {
+    // S11 §8 question 6: a MOS micro ZAP above 128 KiB is invalid.
+    BlockStore s;
+    s.blockSize = 262144;
+    microHeader(s.make(0, ByteOrder::Little), 1, 0);
+    CHECK(Zap::open(s.fetcher(), s.blockSize).ok());
+    ZapOpenOptions mos;
+    mos.maxMicroBlock = kMosMicroMaxBlock;
+    CHECK_EQ(Zap::open(s.fetcher(), s.blockSize, mos).error().code, UZFS_ECORRUPT);
+    s.blockSize = 131072;
+    microHeader(s.make(0, ByteOrder::Little), 1, 0);
+    CHECK(Zap::open(s.fetcher(), s.blockSize, mos).ok());
+    // S11 §4.7: fat ZAP blocks up to 1 MiB.
+    for (uint32_t size : {1048576u, 2097152u}) {
+        BlockStore f;
+        f.blockSize = size;
+        RawBlock& h = f.make(0, ByteOrder::Little);
+        const uint64_t shift = uint64_t(log2Of(size) - 4);
+        fatHeader(h, 0, 0, shift, 2, 1, 0, 1, 0, 0);
+        RawBlock& l = f.make(1, ByteOrder::Little);
+        LeafBuilder(l, 0, 0, false).finish();
+        for (uint64_t j = 0; j < (uint64_t(1) << shift); ++j) put64(h, size / 2 + 8 * j, 1);
+        auto z = Zap::open(f.fetcher(), size);
+        if (size == 1048576u) {
+            CHECK(z.ok());
+            MUST(z->verify());
+        } else {
+            CHECK_EQ(z.error().code, UZFS_ECORRUPT);
+        }
+    }
 }
 
 TEST(zap_micro_rejects_bad_blocks) {
@@ -544,7 +615,65 @@ TEST(zap_fat_embedded_table_two_leaves) {
         BlockStore s = buildTwoLeafZap(ho, lo, salt, expected);
         Zap z = s.open();
         checkTwoLeafZap(z, expected, salt);
+        MUST(z.verify());
     }
+}
+
+TEST(zap_fat_verify_finds_violations) {
+    // S11 §6 checks beyond what lookups and iteration notice.
+    const uint64_t salt = 0x00C0FFEE12345671ULL;
+    std::vector<Expected> expected;
+    auto fresh = [&] { return buildTwoLeafZap(ByteOrder::Little, ByteOrder::Big, salt, expected); };
+    const size_t chunkBase = 48 + 2048 / 16;
+    {   // free chunk count disagrees with the free list
+        BlockStore s = fresh();
+        put16(s.blocks[1], 28, uint16_t(codec::load16(s.blocks[1].bytes.data() + 28, ByteOrder::Big) - 1));
+        CHECK_EQ(s.open().verify().error().code, UZFS_ECORRUPT);
+    }
+    {   // a stored hash that is not the key's hash
+        BlockStore s = fresh();
+        RawBlock& l = s.blocks[1];
+        uint16_t head = kEnd;
+        for (size_t b = 0; b < 64 && head == kEnd; ++b) head = codec::load16(l.bytes.data() + 48 + 2 * b, l.order);
+        const size_t off = chunkBase + 24 * size_t(head);
+        l.bytes[off + 16] ^= 0x10;   // a high hash bit (big-endian word: first byte)
+        CHECK_EQ(s.open().verify().error().code, UZFS_ECORRUPT);
+    }
+    {   // pointer table range of a leaf not uniform
+        BlockStore s = fresh();
+        put64(s.blocks[0], 1024 + 8 * 70, 1);
+        CHECK_EQ(s.open().verify().error().code, UZFS_ECORRUPT);
+    }
+    {   // header leaf count
+        BlockStore s = fresh();
+        put64(s.blocks[0], 64, 3);
+        CHECK_EQ(s.open().verify().error().code, UZFS_ECORRUPT);
+    }
+    {   // a pointer entry of 0 in a live ZAP
+        BlockStore s = fresh();
+        put64(s.blocks[0], 1024 + 8 * 127, 0);
+        CHECK_EQ(s.open().verify().error().code, UZFS_ECORRUPT);
+    }
+}
+
+TEST(zap_fat_iteration_ends_at_zero_pointer) {
+    // S11 §8 question 5: an iteration that reaches a pointer entry of 0 ends
+    // there; lookups through it find nothing.
+    const uint64_t salt = 0x00C0FFEE12345671ULL;
+    std::vector<Expected> expected;
+    BlockStore s = buildTwoLeafZap(ByteOrder::Little, ByteOrder::Little, salt, expected);
+    for (unsigned j = 64; j < 128; ++j) put64(s.blocks[0], 1024 + 8 * j, 0);   // upper half freed
+    Zap z = s.open();
+    size_t low = 0;
+    for (const Expected& e : expected)
+        if (!(H28(e.name, salt) >> 63)) ++low;
+    CHECK_EQ(all(z).size(), low);
+    for (const Expected& e : expected)
+        if (H28(e.name, salt) >> 63) CHECK_EQ(z.lookup(e.name).error().code, UZFS_ENOENT);
+    for (unsigned j = 0; j < 64; ++j) put64(s.blocks[0], 1024 + 8 * j, 0);
+    for (unsigned j = 64; j < 128; ++j) put64(s.blocks[0], 1024 + 8 * j, 2);
+    Zap z2 = s.open();
+    CHECK_EQ(all(z2).size(), size_t(0));   // ends at entry 0 at once
 }
 
 TEST(zap_fat_external_pointer_table) {
@@ -739,6 +868,8 @@ uint64_t checkIteration(Zap& zap, const std::string& what) {
         CHECK(again->values == e.values);
     }
     CHECK_EQ(uint64_t(entries.size()), MUST(zap.count()));
+    auto v = zap.verify();   // S11 §6 on real pools
+    if (!v) uzt::fail(__FILE__, __LINE__, what + ": verify: " + errorText(v.error()));
     return entries.size();
 }
 

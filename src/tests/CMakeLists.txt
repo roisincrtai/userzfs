@@ -22,6 +22,7 @@ add_executable(userzfs_unit_tests
     unit/test_object_write.cpp
     unit/test_zap_write.cpp
     unit/test_pool_write.cpp
+    unit/test_dsl_write.cpp
     ${PROJECT_SOURCE_DIR}/src/userzfsd/config.cpp
 )
 target_include_directories(userzfs_unit_tests PRIVATE
@@ -58,3 +59,9 @@ add_test(NAME product
                  $<TARGET_FILE:userzfsd> $<TARGET_FILE:userzfs_cli>)
 set_tests_properties(product PROPERTIES TIMEOUT 300
     ENVIRONMENT "NBD_PROBE=$<TARGET_FILE:nbd_probe>;UI_PROBE=${CMAKE_BINARY_DIR}/tests/userzfs-ui-probe;GOLDEN_UNPACK=$<TARGET_FILE:golden_unpack>;GOLDEN_POOLS=${CMAKE_CURRENT_SOURCE_DIR}/golden/pools")
+
+# mkpool: pools written by libuserzfs, for the native-ZFS check (tests/golden/check-written.sh).
+add_executable(mkpool tools/mkpool.cpp)
+target_include_directories(mkpool PRIVATE ${PROJECT_SOURCE_DIR}/src/libuserzfs/src)
+target_link_libraries(mkpool PRIVATE userzfs_engine)
+set_target_properties(mkpool PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)

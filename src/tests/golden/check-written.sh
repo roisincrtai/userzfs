@@ -1,0 +1,83 @@
+#!/bin/bash
+# check-written.sh — stock OpenZFS checks pools that libuserzfs wrote.
+#
+#   check-written.sh DIR
+#
+# DIR holds one folder per pool (made by the mkpool tool): <pool>/d*.img and
+# <pool>.sha (SHA-256 of each volume as userzfs wrote it).  For each pool, on
+# a scratch copy of the images: zdb block traversal with checksum
+# verification and leak check, import (no mounts), scrub, volume SHA-256,
+# export, and a second zdb pass after native ZFS wrote to the pool.
+# Writes DIR/<pool>.log and prints one PASS/FAIL line per pool.  Run as root.
+set -uo pipefail
+DIR=${1:?usage: check-written.sh DIR}
+SCRATCH=$(mktemp -d /var/tmp/uzw.XXXXXX)
+cleanup() {
+    for p in $(zpool list -H -o name 2>/dev/null | grep '^w-'); do zpool export -f "$p" 2>/dev/null; done
+    rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+
+overall=0
+for d in "$DIR"/w-*/; do
+    p=$(basename "$d")
+    log="$DIR/$p.log"
+    img="$SCRATCH/$p"
+    mkdir -p "$img"
+    cp --sparse=always "$d"*.img "$img/"
+    fail=()
+    {
+        echo "== zdb -bcc (written by userzfs)"
+        zdb -e -p "$img" -bcc "$p" 2>&1
+    } > "$log" 2>&1
+    rc=$?
+    [[ $rc -eq 0 ]] || fail+=("zdb exit $rc")
+    grep -q "No leaks (block sum matches space maps exactly)" "$log" || fail+=("zdb leak check")
+
+    if zpool import -N -d "$img" "$p" >> "$log" 2>&1; then
+        {
+            echo "== zpool status"; zpool status -v "$p"
+            echo "== zpool scrub"; zpool scrub -w "$p"; zpool status -v "$p"
+            echo "== zfs list"; zfs list -H -p -t all -o name,type,used,refer,volsize,volblocksize -r "$p"
+        } >> "$log" 2>&1
+        zpool status -x "$p" | grep -q "is healthy" || fail+=("pool not healthy after scrub")
+        grep -q "scrub repaired 0B" "$log" || fail+=("scrub repaired data")
+        if [[ -f "$DIR/$p.sha" ]]; then
+            udevadm settle 2>/dev/null
+            while read -r sum vol; do
+                [[ -n "$vol" ]] || continue
+                for _ in $(seq 1 50); do [[ -e /dev/zvol/$vol ]] && break; sleep 0.2; done
+                got=$(sha256sum < "/dev/zvol/$vol" | cut -d' ' -f1)
+                echo "== sha256 $vol $got (userzfs: $sum)" >> "$log"
+                [[ "$got" == "$sum" ]] || fail+=("volume $vol differs")
+            done < "$DIR/$p.sha"
+            # Native ZFS writes into the first volume, so the next userzfs
+            # import sees a pool written by both.
+            first=$(awk 'NR==1{print $2}' "$DIR/$p.sha")
+            if [[ -n "$first" && -e /dev/zvol/$first ]]; then
+                dd if=/dev/urandom of="/dev/zvol/$first" bs=64k count=16 seek=3 conv=notrunc status=none
+                sync
+            fi
+        fi
+        zpool export "$p" >> "$log" 2>&1 || fail+=("export failed")
+        {
+            echo "== zdb -bcc (after native writes)"
+            zdb -e -p "$img" -bcc "$p" 2>&1
+        } >> "$log" 2>&1 || fail+=("zdb after native writes")
+        [[ $(grep -c "No leaks (block sum matches space maps exactly)" "$log") -eq 2 ]] || fail+=("zdb leak check after native writes")
+        # Keep the natively written images for the reverse check.
+        mkdir -p "$DIR/native/$p"
+        cp --sparse=always "$img"/*.img "$DIR/native/$p/"
+    else
+        fail+=("import failed")
+    fi
+    if [[ ${#fail[@]} -eq 0 ]]; then
+        echo "PASS $p"
+    else
+        overall=1
+        echo "FAIL $p: ${fail[*]}"
+    fi
+    rm -rf "$img"
+done
+echo "check-written done ($overall)"
+exit $overall

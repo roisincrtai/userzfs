@@ -43,6 +43,15 @@ using BlockFetcher = std::function<Result<dmu::BlockData>(uint64_t blockId)>;
 
 class ZapCore;
 
+// Limits the opener knows from context that the blocks cannot tell.
+struct ZapOpenOptions {
+    // Largest micro ZAP block accepted (S11 §5.7, §6).  1 MiB covers datasets
+    // with large_microzap; MOS objects use kMosMicroMaxBlock (S11 §8 q6).
+    uint32_t maxMicroBlock = 1048576;
+};
+// A MOS micro ZAP above 128 KiB is invalid (S11 §8 question 6).
+inline constexpr uint32_t kMosMicroMaxBlock = 131072;
+
 // An open ZAP object.  Read-only; not safe for concurrent use of one instance.
 class Zap {
 public:
@@ -50,6 +59,9 @@ public:
     static Result<Zap> open(dmu::Dnode dnode);
     // Opens a ZAP whose data blocks are `blockSize` bytes and come from `fetch`.
     static Result<Zap> open(BlockFetcher fetch, uint32_t blockSize);
+    // The same with explicit limits.
+    static Result<Zap> open(dmu::Dnode dnode, const ZapOpenOptions& options);
+    static Result<Zap> open(BlockFetcher fetch, uint32_t blockSize, const ZapOpenOptions& options);
 
     bool isMicro() const { return m_micro; }
     uint64_t salt() const { return m_salt; }
@@ -67,11 +79,19 @@ public:
     Result<ZapEntry> lookupKey(std::span<const uint64_t> key);
     // Convenience: a single uint64 value.
     Result<uint64_t> lookupUint64(const std::string& name);
-    // Every entry: micro ZAPs in slot order, fat ZAPs leaf by leaf in
-    // ascending prefix order and inside a leaf by ascending (hash, cd).
-    // Stops early when fn returns false.
+    // Every entry in ascending (hash, cd) order (S11 §5.6): for fat ZAPs leaf
+    // by leaf in ascending prefix order.  A micro ZAP whose names' hashes
+    // cannot be computed here (non-ASCII names with normalisation flags)
+    // reports UZFS_ENOTSUP, since its order is then unknown.  Iteration of a
+    // fat ZAP ends at a pointer-table entry of 0 (S11 §8 question 5).  Stops
+    // early when fn returns false.
     Result<void> forEach(const std::function<bool(const ZapEntry&)>& fn);
     Result<uint64_t> count();
+    // Checks every S11 §6 invariant that can be checked from the object's
+    // blocks (all leaves and chunks are visited).  UZFS_ECORRUPT names the
+    // first violation; UZFS_ENOTSUP when a check needs a name transform this
+    // library lacks.
+    Result<void> verify();
 
 private:
     explicit Zap(std::shared_ptr<ZapCore> core);
@@ -88,8 +108,7 @@ uint64_t zapHash(const std::string& name, uint64_t salt, uint64_t normFlags = 0)
 
 // As zapHash, but reports UZFS_ENOTSUP when the name needs text preparation
 // this library does not implement yet (non-ASCII names with non-zero
-// normalisation flags, or the lower-case bit 0x04), and UZFS_EINVAL for
-// invalid flag combinations.
+// normalisation flags), and UZFS_EINVAL for invalid flag combinations.
 Result<uint64_t> zapHashChecked(std::string_view name, uint64_t salt, uint64_t normFlags);
 
 // The hashed form of a string key (S11 §5.2), with the same limits.
