@@ -5,8 +5,9 @@
 # I/O and reads it back after reconnecting.  Records the SHA-256 of both
 # volumes in /mnt/macvm/out/wz.sha for the native-ZFS check.
 S=${SERVER:-172.16.0.17}
-IQN=iqn.2026-12.com.cetuslab.userzfs:write
-OUT=/mnt/macvm/out
+POOL=${POOL:-wz}
+IQN=${IQN:-iqn.2026-12.com.cetuslab.userzfs:write}
+OUT=${OUT:-/mnt/macvm/out}
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   - $1"; }
 bad() { fail=$((fail+1)); echo "FAIL - $1"; }
@@ -46,7 +47,7 @@ sudo fsck.ext4 -n -f $dev > /tmp/wz-fsck 2>&1 && ok "fsck.ext4 clean" || { bad "
 sudo mount -o ro $dev /mnt/wz && ok "mount after re-login" || bad "mount after re-login"
 (cd /mnt/wz && sudo sha256sum --quiet -c /tmp/wz-manifest) > /tmp/wz-verify 2>&1 && ok "every file matches after re-login" || { bad "files differ"; head /tmp/wz-verify; }
 sudo umount /mnt/wz
-echo "$(sudo sha256sum $dev | cut -d' ' -f1)  wz/ext4" > /tmp/wz.sha
+echo "$(sudo sha256sum $dev | cut -d' ' -f1)  $POOL/ext4" > /tmp/wz.sha
 sudo iscsiadm -m node -T $IQN -p $S --logout >/dev/null
 
 echo "== NBD: wz/nbd"
@@ -65,7 +66,7 @@ sudo nbd-client -d /dev/nbd0 >/dev/null 2>&1; sleep 1
 sudo nbd-client -N nbd $S /dev/nbd0 >/dev/null 2>&1
 got=$(sudo dd if=/dev/nbd0 bs=1M iflag=direct status=none | sha256sum | cut -d' ' -f1)
 [ "$got" = "$want" ] && ok "NBD contents match after reconnect" || bad "NBD contents $got != $want"
-echo "$got  wz/nbd" >> /tmp/wz.sha
+echo "$got  $POOL/nbd" >> /tmp/wz.sha
 sudo nbd-client -d /dev/nbd0 >/dev/null 2>&1
 cp /tmp/wz.sha $OUT/wz.sha
 cp /tmp/wz-manifest $OUT/wz-manifest

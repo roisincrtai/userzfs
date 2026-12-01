@@ -43,6 +43,8 @@ iscsi:
           volume: tank/vols/v1
 smb:
   enabled: true
+  bonjour: false
+  listen: {address: 127.0.0.1, port: $((PORT + 7))}
   shares:
     - name: data
       dataset: tank/data
@@ -109,15 +111,15 @@ if port_open "$PORT"; then ok "iSCSI portal accepts TCP connections"; else bad "
 
 expect "smb status" 0 "$CLI" -s "$SOCK" smb status
 contains "share listed" "data"
-contains "smb reports not implemented" "not implemented"
+contains "dataset share reports the filesystem engine missing" "filesystem datasets are not available yet"
 
 expect "zpool list with no imported pools" 0 "$CLI" -s "$SOCK" zpool list
 contains "zpool list wording" "no pools available"
 expect "zpool status with no imported pools" 0 "$CLI" -s "$SOCK" zpool status
 expect "zfs list with no datasets" 0 "$CLI" -s "$SOCK" zfs list
 contains "zfs list wording" "no datasets available"
-expect "zpool scrub reports not implemented" 1 "$CLI" -s "$SOCK" zpool scrub tank
-contains "not implemented message" "not implemented yet"
+expect "zpool split reports unsupported" 1 "$CLI" -s "$SOCK" zpool split tank tank2
+contains "unsupported command message" "not supported by this version of userzfs"
 expect "zfs snap alias maps to snapshot" 1 "$CLI" -s "$SOCK" zfs snap tank@a
 contains "alias resolved" "zfs snapshot"
 expect "unknown zpool subcommand" 1 "$CLI" -s "$SOCK" zpool frob

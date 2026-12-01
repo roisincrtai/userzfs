@@ -5,6 +5,10 @@
 //   nbd_probe ... selftest EXPORT [--simple] [--extended] [--export-name] [--readonly]
 //   nbd_probe ... expect-unknown EXPORT
 //   nbd_probe ... expect-no-tls
+//   nbd_probe ... put EXPORT FILE        write FILE at offset 0, then flush
+//   nbd_probe ... get EXPORT FILE        read the whole export into FILE
+//   nbd_probe ... fill EXPORT OFF LEN BYTE   write LEN bytes of BYTE at OFF, flush
+//   nbd_probe ... zero EXPORT OFF LEN    WRITE_ZEROES at OFF, flush
 //
 // selftest exercises every transmission command against an export that is
 // initially empty, and prints one "ok"/"FAIL" line per check.
@@ -320,6 +324,49 @@ int main(int argc, char** argv) {
         std::printf("size %llu flags 0x%04x\n", static_cast<unsigned long long>(c.size), c.txflags);
         c.option(kOptAbort, {});
         return 0;
+    }
+    if (cmd == "put" || cmd == "get" || cmd == "fill" || cmd == "zero") {
+        if (c.go(name) != kRepAck) return 1;
+        const uint64_t chunk = 1 << 20;
+        auto flush = [&] { return c.cmd(kCmdFlush, 0, 0, 0).error == 0; };
+        if (cmd == "put" && args.size() == 3) {
+            FILE* f = std::fopen(args[2].c_str(), "rb");
+            if (!f) return 1;
+            std::vector<uint8_t> buf(chunk);
+            uint64_t off = 0;
+            size_t n;
+            while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+                if (c.cmd(kCmdWrite, 0, off, n, buf.data()).error) { std::fclose(f); return 1; }
+                off += n;
+            }
+            std::fclose(f);
+            return flush() ? 0 : 1;
+        }
+        if (cmd == "get" && args.size() == 3) {
+            FILE* f = std::fopen(args[2].c_str(), "wb");
+            if (!f) return 1;
+            for (uint64_t off = 0; off < c.size; off += chunk) {
+                uint64_t len = std::min<uint64_t>(chunk, c.size - off);
+                auto r = c.cmd(kCmdRead, 0, off, len);
+                if (r.error || std::fwrite(r.data.data(), 1, r.data.size(), f) != r.data.size()) { std::fclose(f); return 1; }
+            }
+            return std::fclose(f) == 0 ? 0 : 1;
+        }
+        if (cmd == "fill" && args.size() == 5) {
+            uint64_t off = std::strtoull(args[2].c_str(), nullptr, 0), len = std::strtoull(args[3].c_str(), nullptr, 0);
+            std::vector<uint8_t> buf(chunk, uint8_t(std::strtoul(args[4].c_str(), nullptr, 0)));
+            for (uint64_t done = 0; done < len; done += chunk) {
+                uint64_t n = std::min<uint64_t>(chunk, len - done);
+                if (c.cmd(kCmdWrite, 0, off + done, n, buf.data()).error) return 1;
+            }
+            return flush() ? 0 : 1;
+        }
+        if (cmd == "zero" && args.size() == 4) {
+            uint64_t off = std::strtoull(args[2].c_str(), nullptr, 0), len = std::strtoull(args[3].c_str(), nullptr, 0);
+            if (c.cmd(kCmdWriteZeroes, 0, off, len).error) return 1;
+            return flush() ? 0 : 1;
+        }
+        return usage();
     }
     if (cmd != "selftest") return usage();
 

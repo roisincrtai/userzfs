@@ -174,6 +174,22 @@ b[1 << 20:4 << 20] = b'\x5a' * (3 << 20)
 open(sys.argv[1], 'wb').write(b)
 EOF
     wantwr=$(shasum -a 256 < "$WORK/vol.wr" | cut -d' ' -f1)
+elif [[ -x "${NBD_PROBE:-}" ]]; then
+    # No qemu tools: the project's own NBD client does the same writes.
+    head -c $((32 << 20)) /dev/urandom > "$WORK/vol.src"
+    if "$NBD_PROBE" -t "127.0.0.1:$PORT" put ws-vol "$WORK/vol.src"; then ok "whole volume written over NBD"; else bad "whole volume written over NBD" "nbd_probe put failed"; fi
+    want=$(shasum -a 256 < "$WORK/vol.src" | cut -d' ' -f1)
+    /bin/rm -f "$WORK/vol.back"
+    "$NBD_PROBE" -t "127.0.0.1:$PORT" get ws-vol "$WORK/vol.back"
+    got=$(shasum -a 256 < "$WORK/vol.back" | cut -d' ' -f1)
+    [[ "$got" == "$want" ]] && ok "NBD read-back matches before restart" || bad "NBD read-back matches before restart" "got $got want $want"
+    if "$NBD_PROBE" -t "127.0.0.1:$PORT" fill wr-vol $((1 << 20)) $((3 << 20)) 0x5a && "$NBD_PROBE" -t "127.0.0.1:$PORT" zero wr-vol $((8 << 20)) $((1 << 20)); then
+        ok "nbd_probe writes and flush on wr/vol"
+    else
+        bad "nbd_probe writes on wr/vol" "fill/zero failed"
+    fi
+    perl -e 'print "\0" x (1 << 20), "Z" x (3 << 20), "\0" x (28 << 20)' > "$WORK/vol.wr"   # 0x5a = "Z"
+    wantwr=$(shasum -a 256 < "$WORK/vol.wr" | cut -d' ' -f1)
 fi
 expect "zfs list after writes" 0 c zfs list -H -p -o name,used,refer ws/vol
 used=$(echo "$OUT" | cut -f2)

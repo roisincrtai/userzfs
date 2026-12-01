@@ -24,5 +24,14 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>UserZFS shares pools over iSCSI, SMB and NBD on your local network and announces those shares with Bonjour.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_iscsi._tcp</string>
+		<string>_smb._tcp</string>
+		<string>_nbd._tcp</string>
+		<string>_device-info._tcp</string>
+	</array>
 </dict>
 </plist>

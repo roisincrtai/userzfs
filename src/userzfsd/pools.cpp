@@ -2,6 +2,8 @@
 
 #include "pools.h"
 
+#include <cctype>
+
 #include "control_protocol.h"
 #include "logger.h"
 
@@ -136,10 +138,53 @@ std::vector<std::string> PoolManager::deviceSpecs(const std::vector<std::string>
             std::sort(files.begin(), files.end());
             for (const auto& f : files) add(f);
         } else {
-            add(loc);
+            // A whole disk with a partition table (what stock ZFS writes when
+            // given a whole disk: the pool lives in partition 1) is read
+            // through its partitions; stale labels left at whole-disk offsets
+            // by an earlier pool are then not mistaken for a pool.
+            std::vector<std::string> parts = partitionsOf(loc);
+            if (parts.empty()) add(loc);
+            for (const auto& p : parts) add(p);
         }
     }
     return specs;
+}
+
+// Partition nodes of a whole-disk path: /dev/[r]diskN -> /dev/[r]diskNsM
+// (macOS), /dev/sdX, /dev/vdX, /dev/xvdX -> ...1, ...2, /dev/nvme0n1 and
+// /dev/mmcblk0 -> ...p1 (Linux).  Only the named disk's own nodes are looked
+// at (never a sweep of /dev).
+std::vector<std::string> PoolManager::partitionsOf(const std::string& path) {
+    std::vector<std::string> out;
+    if (path.rfind("/dev/", 0) != 0) return out;
+    const std::string base = path.substr(5);
+    if (base.empty() || base.find('/') != std::string::npos) return out;
+    std::string prefix;
+#if defined(__APPLE__)
+    // whole disks only: diskN / rdiskN with no slice suffix
+    std::string digits = base.rfind("rdisk", 0) == 0 ? base.substr(5) : base.rfind("disk", 0) == 0 ? base.substr(4) : "";
+    if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) return out;
+    prefix = base + "s";
+#else
+    if (std::isdigit(static_cast<unsigned char>(base.back()))) {
+        if (base.rfind("nvme", 0) != 0 && base.rfind("mmcblk", 0) != 0 && base.rfind("loop", 0) != 0) return out;   // already a partition
+        prefix = base + "p";
+    } else {
+        prefix = base;
+    }
+#endif
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator("/dev", ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) continue;
+        const std::string rest = name.substr(prefix.size());
+        if (rest.find_first_not_of("0123456789") != std::string::npos) continue;
+        out.push_back("/dev/" + name);
+    }
+    std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) {
+        return a.size() != b.size() ? a.size() < b.size() : a < b;
+    });
+    return out;
 }
 
 void PoolManager::importConfigured() {
@@ -159,8 +204,29 @@ void PoolManager::importConfigured() {
             writable = false;
             rc = uzfs_pool_import_paths(p.name.c_str(), c.data(), c.size(), 1, &pool);
         }
+        bool allRam = !specs.empty() && !p.readOnly;
+        for (const auto& s : specs) allRam = allRam && s.rfind("ram:", 0) == 0;
+        if (rc != UZFS_OK && allRam) {
+            // RAM disks start empty at every start: a pool configured on RAM
+            // disks only is created afresh (never over another pool's label).
+            const std::string importError = uzfs_last_error();
+            std::vector<const char*> v;
+            if (p.layout != "stripe") v.push_back(p.layout.c_str());
+            for (const auto& s : specs) v.push_back(s.c_str());
+            rc = uzfs_pool_create(p.name.c_str(), v.data(), v.size(), 0, 0, &pool);
+            if (rc == UZFS_OK) {
+                writable = true;
+                logInfo("pool", p.name + ": created afresh on RAM disks (" + p.layout + ")");
+            } else {
+                logWarn("pool", p.name + ": not imported: " + importError + "; creating on RAM disks failed: " +
+                                    uzfs_last_error());
+            }
+        }
         if (rc != UZFS_OK) {
-            logWarn("pool", p.name + ": not imported: " + uzfs_last_error());
+            const std::string err = uzfs_last_error();
+            logWarn("pool", p.name + ": not imported: " + err);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_importErrors[p.name] = err;
             continue;
         }
         logInfo("pool", p.name + (writable ? ": imported read-write" : ": imported read-only"));
@@ -225,7 +291,16 @@ Value PoolManager::info(const std::string& name) const {
     if (it == m_pools.end()) return Value();
     char* text = nullptr;
     if (uzfs_pool_info(it->second, &text) != UZFS_OK) return Value();
-    return fromLibJson(text);
+    Value doc = fromLibJson(text);
+    mergeScanStatus(doc, it->second);   // scan line, error counters, trim state
+    return doc;
+}
+
+std::string PoolManager::importError(const std::string& name) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_pools.count(name)) return {};
+    auto it = m_importErrors.find(name);
+    return it == m_importErrors.end() ? std::string() : it->second;
 }
 
 Value PoolManager::datasets(const std::string& name) const {
@@ -402,8 +477,8 @@ Value PoolManager::create(const std::vector<std::string>& argv) {
 // zfs create -V size [-b blocksize] [-s] [-o volblocksize=N] [-o prop=value]... pool/vol
 Value PoolManager::zfsCreate(const std::vector<std::string>& argv) {
     uint64_t volsize = 0, block = 0;
-    bool volume = false;
-    std::vector<std::string> positional;
+    bool volume = false, sparse = false;
+    std::vector<std::string> positional, props;
     for (size_t i = 0; i < argv.size(); ++i) {
         const std::string& a = argv[i];
         if ((a == "-V" || a == "-b" || a == "-o") && i + 1 < argv.size()) {
@@ -413,12 +488,16 @@ Value PoolManager::zfsCreate(const std::vector<std::string>& argv) {
                 if (!parseSize(v, volsize)) return control::makeError("bad volume size '" + v + "'", UZFS_EINVAL);
             } else if (a == "-b") {
                 if (!parseSize(v, block)) return control::makeError("bad block size '" + v + "'", UZFS_EINVAL);
-            } else if (v.rfind("volblocksize=", 0) == 0) {
-                if (!parseSize(v.substr(13), block)) return control::makeError("bad volblocksize '" + v + "'", UZFS_EINVAL);
+            } else if (v.rfind("volblocksize=", 0) == 0 || v.rfind("volblock=", 0) == 0) {
+                if (!parseSize(v.substr(v.find('=') + 1), block)) return control::makeError("bad volblocksize '" + v + "'", UZFS_EINVAL);
+            } else if (v.find('=') == std::string::npos) {
+                return control::makeError("zfs create: '" + v + "' is not of the form property=value", UZFS_EINVAL);
+            } else {
+                props.push_back(v);   // stored as local values (S20)
             }
-            // other properties are accepted and not stored yet
-        } else if (a == "-s" || a == "-p" || a == "-u") {
-            // sparse is how volumes are created so far (no refreservation)
+        } else if (a == "-s") {
+            sparse = true;   // no refreservation (S20 §6.11)
+        } else if (a == "-p" || a == "-u") {
         } else if (!a.empty() && a[0] == '-') {
             return control::makeError("zfs create: unsupported option " + a, UZFS_EINVAL);
         } else {
@@ -433,7 +512,9 @@ Value PoolManager::zfsCreate(const std::vector<std::string>& argv) {
     auto it = m_pools.find(pool);
     if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
     if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
-    int rc = uzfs_volume_create(it->second, name.c_str(), volsize, uint32_t(block));
+    std::vector<const char*> pv;
+    for (const auto& p : props) pv.push_back(p.c_str());
+    int rc = uzfs_volume_create_ex(it->second, name.c_str(), volsize, uint32_t(block), sparse ? 1 : 0, pv.data(), pv.size());
     if (rc != UZFS_OK) return libError(rc);
     logInfo("pool", name + ": volume created");
     Value r = Value::object();
@@ -453,6 +534,8 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
 
     if (sub == "import") return import(argv);
     if (sub == "create") return create(argv);
+    if (auto r = zpoolScan(sub, argv)) return r;   // scrub, trim, clear, wait, history, events
+    if (auto r = zpoolProps(sub, argv)) return r;  // get, set, upgrade
 
     if (sub == "destroy") {
         if (names.size() != 1) return control::makeError("usage: zpool destroy [-f] pool", UZFS_EINVAL);
@@ -516,6 +599,7 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
                 row.set("health", i.get("state"));
                 row.set("txg", i.get("txg"));
                 row.set("readonly", i.get("readonly"));
+                if (i.has("scan_summary")) row.set("scan", i.get("scan_summary"));
                 if (i.has("space")) {
                     row.set("allocated", i.get("space").get("allocated"));
                     row.set("free", static_cast<long long>(i.get("space").get("size").asInt() - i.get("space").get("allocated").asInt()));
@@ -604,6 +688,7 @@ Value PoolManager::zfsDestroy(const std::vector<std::string>& argv) {
 // zfs list [-H] [-p] [-r|-d depth] [-t type[,type]] [-o props] [name...]
 // zfs get [-H] [-p] [-r] [-t type] all|prop[,prop] [name...]
 std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<std::string>& argv) {
+    if (auto r = zfsProps(sub, argv)) return r;   // get, set, inherit
     if (sub == "create") return zfsCreate(argv);
     if (sub == "destroy") return zfsDestroy(argv);
     if (sub == "snapshot" || sub == "snap") {
@@ -754,6 +839,97 @@ std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<
         if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
         if (int rc = uzfs_clone(it->second, names[0].c_str(), names[1].c_str()); rc != UZFS_OK) return libError(rc);
         logInfo("pool", names[1] + ": cloned from " + names[0]);
+        return control::makeOk();
+    }
+    if (sub == "rename") {
+        // zfs rename [-f] [-u] [-p] dataset newname | zfs rename [-r] dataset@snap dataset@newsnap
+        bool recursive = false, parents = false;
+        std::vector<std::string> names;
+        for (const auto& a : argv) {
+            if (a == "-r") recursive = true;
+            else if (a == "-p") parents = true;
+            else if (a == "-f" || a == "-u") continue;   // nothing is mounted
+            else if (!a.empty() && a[0] == '-') return control::makeError("zfs rename: unsupported option " + a, UZFS_EINVAL);
+            else names.push_back(a);
+        }
+        if (names.size() != 2)
+            return control::makeError("usage: zfs rename [-fu] [-p] dataset newname | zfs rename [-r] snapshot snapshot", UZFS_EINVAL);
+        const std::string &from = names[0], &to = names[1];
+        const bool snap = from.find('@') != std::string::npos;
+        if (recursive && !snap) return control::makeError("zfs rename -r applies to snapshots only", UZFS_EINVAL);
+        if (parents && snap) return control::makeError("zfs rename -p applies to filesystems and volumes only", UZFS_EINVAL);
+        const std::string pool = from.substr(0, from.find_first_of("/@"));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pools.find(pool);
+        if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+        if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
+        // Served volumes keep their names: renaming them is refused, like destroy.
+        for (const auto& [served, count] : m_servedNames) {
+            if (count <= 0) continue;
+            bool hit;
+            if (!snap) {
+                hit = served == from || served.rfind(from + "/", 0) == 0 || served.rfind(from + "@", 0) == 0;
+            } else {
+                const auto at = served.find('@'), fat = from.find('@');
+                const std::string base = served.substr(0, at), fbase = from.substr(0, fat);
+                hit = served == from || (recursive && at != std::string::npos && served.substr(at) == from.substr(fat) &&
+                                         base.rfind(fbase + "/", 0) == 0);
+            }
+            if (hit) return control::makeError(served + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
+        }
+        if (parents) {
+            // -p creates missing parents (S18 §6.18.1); filesystems cannot be created yet.
+            char* text = nullptr;
+            if (uzfs_pool_datasets(it->second, &text) != UZFS_OK) return libError(UZFS_EIO);
+            const Value doc = fromLibJson(text);
+            const Value list = doc.get("datasets");
+            std::set<std::string> have;
+            for (const Value& d : list.items()) have.insert(d.get("name").asString());
+            for (size_t slash = to.find('/'); slash != std::string::npos; slash = to.find('/', slash + 1))
+                if (!have.count(to.substr(0, slash)))
+                    return control::makeError("zfs rename -p: creating the filesystem " + to.substr(0, slash) + " is not supported yet",
+                                              UZFS_ENOTSUP);
+        }
+        if (int rc = uzfs_rename(it->second, from.c_str(), to.c_str(), recursive ? 1 : 0); rc != UZFS_OK) return libError(rc);
+        logInfo("pool", from + ": renamed to " + to + (recursive ? " (recursive)" : ""));
+        return control::makeOk();
+    }
+    if (sub == "promote") {
+        std::vector<std::string> names;
+        for (const auto& a : argv) {
+            if (!a.empty() && a[0] == '-') return control::makeError("zfs promote: unsupported option " + a, UZFS_EINVAL);
+            names.push_back(a);
+        }
+        if (names.size() != 1) return control::makeError("usage: zfs promote clone", UZFS_EINVAL);
+        const std::string& name = names[0];
+        const std::string pool = name.substr(0, name.find_first_of("/@"));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pools.find(pool);
+        if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+        if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
+        // The origin snapshot and the older snapshots of its dataset get new
+        // names: refused while one of them is served (S18 §6.16.2 not in use).
+        char* text = nullptr;
+        if (uzfs_pool_datasets(it->second, &text) != UZFS_OK) return libError(UZFS_EIO);
+        const Value doc = fromLibJson(text);
+        const Value list = doc.get("datasets");
+        std::string origin;
+        for (const Value& d : list.items())
+            if (d.get("name").asString() == name) origin = d.get("origin").asString();
+        if (!origin.empty()) {
+            const std::string originDs = origin.substr(0, origin.find('@'));
+            long long originTxg = 0;
+            for (const Value& d : list.items())
+                if (d.get("name").asString() == origin) originTxg = d.get("createtxg").asInt();
+            for (const Value& d : list.items()) {
+                const std::string& n = d.get("name").asString();
+                if (n.rfind(originDs + "@", 0) == 0 && d.get("createtxg").asInt() <= originTxg && m_servedNames.count(n) &&
+                    m_servedNames[n] > 0)
+                    return control::makeError(n + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
+            }
+        }
+        if (int rc = uzfs_promote(it->second, name.c_str()); rc != UZFS_OK) return libError(rc);
+        logInfo("pool", name + ": promoted");
         return control::makeOk();
     }
     if (sub != "list" && sub != "get") return std::nullopt;

@@ -224,6 +224,7 @@ struct IscsiEditorView: View {
         Form {
             Section {
                 Toggle("Enable the iSCSI target", isOn: $m.config.iscsi.enabled)
+                Toggle("Advertise with Bonjour", isOn: $m.config.iscsi.advertise)
                 TextField("Listen address", text: $m.config.iscsi.address)
                 TextField("Port", value: $m.config.iscsi.port, format: .number.grouping(.never))
                 Toggle("Header digest (CRC32C)", isOn: $m.config.iscsi.headerDigest)
@@ -374,6 +375,7 @@ struct NbdEditorView: View {
         Form {
             Section {
                 Toggle("Enable the NBD server", isOn: $m.config.nbd.enabled)
+                Toggle("Advertise with Bonjour", isOn: $m.config.nbd.advertise)
                 TextField("Listen address", text: $m.config.nbd.address)
                 TextField("Port", value: $m.config.nbd.port, format: .number.grouping(.never))
                 TextField("Unix socket (optional)", text: $m.config.nbd.unixSocket)
@@ -465,6 +467,7 @@ struct SmbEditorView: View {
         Form {
             Section {
                 Toggle("Enable the SMB server", isOn: $m.config.smb.enabled)
+                Toggle("Advertise with Bonjour", isOn: $m.config.smb.advertise)
                 TextField("Listen address", text: $m.config.smb.address)
                 TextField("Port", value: $m.config.smb.port, format: .number.grouping(.never))
                 TextField("Server name", text: $m.config.smb.serverName)

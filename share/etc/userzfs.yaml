@@ -100,8 +100,12 @@ smb:
   max_dialect: "3.1.1"
   require_signing: false
   require_encryption: false
+  guest_ok: false         # unknown users log on as guest; anonymous share listing
+  users: []
+#  - name: alice
+#    password: secret      # or nt_hash: <32 hex digits>
   shares: []
 #  - name: data
-#    dataset: tank/data
+#    dataset: tank/data    # or mem:NAME for an in-memory filesystem
 #    comment: Shared data
 #    readonly: false

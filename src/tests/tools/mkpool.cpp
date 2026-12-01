@@ -13,6 +13,13 @@
 //     snapshot destroys; prints the SHA-256 of every remaining volume,
 //     clone and snapshot.
 //
+//   mkpool --promote NAME LAYOUT DIR COUNT SIZE
+//     volumes with snapshots and clones, then renames (in place, moved under
+//     a filesystem clone of the root, snapshots single and recursive) and a
+//     promotion of a clone that has its own snapshot, renamed afterwards;
+//     prints the SHA-256 of every remaining volume, clone and snapshot
+//     under its final name.
+//
 //   mkpool --reopen NAME DIR
 //     imports the pool in DIR (e.g. written by native ZFS since) read-write,
 //     writes into every volume, exports, prints the SHA-256 of each volume.
@@ -194,9 +201,101 @@ int snapScenario(const std::string& name, const std::string& layout, const std::
     return 0;
 }
 
+int promoteScenario(const std::string& name, const std::string& layout, const std::string& dir, int count, uint64_t size) {
+    ::mkdir(dir.c_str(), 0755);
+    std::vector<std::string> files;
+    for (int i = 0; i < count; ++i) {
+        std::string f = dir + "/d" + std::to_string(i) + ".img";
+        ::unlink(f.c_str());
+        if (auto r = platform::createFileDevice(f, size); !r) die(f + ": " + r.error().message);
+        files.push_back(f);
+    }
+    dsl::CreateOptions o;
+    o.name = name;
+    o.hostname = "userzfs-test";
+    if (layout == "stripe") for (const auto& f : files) o.tops.push_back({"file", {f}});
+    else o.tops.push_back({layout, files});
+    auto p = dsl::WritablePool::create(o);
+    if (!p) die("create: " + p.error().message);
+    auto& w = **p;
+    std::map<std::string, std::vector<uint8_t>> img;
+    auto ok = [](Result<void> r, const char* what) { if (!r) die(std::string(what) + ": " + r.error().message); };
+    auto write = [&](const std::string& v, uint32_t seed, int n) {
+        auto h = w.openVolume(v, false);
+        if (!h) die("open " + v + ": " + h.error().message);
+        Vol vol{v, (*h)->size(), (*h)->blockSize(), img[v]};
+        scribble(**h, vol, seed, n);
+        img[v] = vol.image;
+    };
+    auto rename = [&](const std::string& from, const std::string& to) {
+        std::map<std::string, std::vector<uint8_t>> next;
+        for (auto& [n, data] : img) {
+            const bool hit = n == from || n.rfind(from + "/", 0) == 0 || n.rfind(from + "@", 0) == 0;
+            next[hit ? to + n.substr(from.size()) : n] = std::move(data);
+        }
+        img = std::move(next);
+    };
+    auto check = [&](const char* step) {
+        auto inv = w.checkInvariants();
+        if (!inv) die(std::string(step) + ": invariants: " + inv.error().message);
+        for (const auto& m : *inv) die(std::string(step) + ": invariant: " + m);
+    };
+    const std::string V = name + "/vol", C = name + "/clone", W = name + "/other";
+    ok(w.createVolume(V, 16 << 20, 8192), "create volume");
+    img[V].assign(16 << 20, 0);
+    write(V, 21, 30);
+    ok(w.createSnapshot(V + "@a"), "snapshot a"); img[V + "@a"] = img[V];
+    write(V, 22, 30);
+    ok(w.createSnapshot(V + "@b"), "snapshot b"); img[V + "@b"] = img[V];
+    write(V, 23, 30);
+    ok(w.createSnapshot(V + "@c"), "snapshot c"); img[V + "@c"] = img[V];
+    write(V, 24, 20);
+    ok(w.createVolume(W, 8 << 20, 16384), "create other");
+    img[W].assign(8 << 20, 0);
+    write(W, 25, 20);
+    // A filesystem besides the root (a clone of its snapshot) to move into.
+    ok(w.createSnapshot(name + "@base"), "snapshot of the root");
+    ok(w.cloneSnapshot(name + "@base", name + "/fs"), "filesystem clone");
+    // Renames: a volume in place, another moved, snapshots single and -r.
+    ok(w.renameDataset(V, name + "/vol2"), "rename in place"); rename(V, name + "/vol2");
+    const std::string V2 = name + "/vol2";
+    ok(w.renameDataset(W, name + "/fs/other"), "move"); rename(W, name + "/fs/other");
+    ok(w.createSnapshots({V2 + "@r", name + "/fs/other@r"}), "snapshots r");
+    img[V2 + "@r"] = img[V2]; img[name + "/fs/other@r"] = img[name + "/fs/other"];
+    ok(w.renameSnapshot(V2 + "@a", V2 + "@a1", false), "snapshot rename"); rename(V2 + "@a", V2 + "@a1");
+    ok(w.renameSnapshot(name + "/fs/other@r", name + "/fs/other@r1", true), "snapshot rename -r");
+    rename(name + "/fs/other@r", name + "/fs/other@r1");
+    check("renames");
+    // A clone of b with writes and a snapshot of its own, promoted.
+    ok(w.cloneSnapshot(V2 + "@b", C), "clone"); img[C] = img[V2 + "@b"];
+    write(C, 26, 20);
+    ok(w.createSnapshot(C + "@x"), "snapshot x"); img[C + "@x"] = img[C];
+    write(C, 27, 10);
+    ok(w.promote(C), "promote"); rename(V2 + "@a1", C + "@a1"); rename(V2 + "@b", C + "@b");
+    check("promote");
+    write(V2, 28, 20);
+    write(C, 29, 20);
+    // (Not moved under fs: the native check destroys clones with -r, and
+    // fs is one.)
+    ok(w.renameDataset(C, name + "/promoted"), "rename the promoted clone"); rename(C, name + "/promoted");
+    check("final");
+    ok(w.exportPool(), "export");
+    for (const auto& [n, data] : img) {
+        codec::Sha256 h;
+        h.update(data.data(), data.size());
+        uint8_t d[32];
+        h.finish(d);
+        for (uint8_t b : d) std::printf("%02x", b);
+        std::printf("  %s\n", n.c_str());
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--reopen") return reopen(argv[2], argv[3]);
     if (argc == 4 && std::string(argv[1]) == "--reopen-snap") return reopen(argv[2], argv[3], true);
+    if (argc == 7 && std::string(argv[1]) == "--promote")
+        return promoteScenario(argv[2], argv[3], argv[4], std::atoi(argv[5]), parseSize(argv[6]));
     if (argc == 7 && std::string(argv[1]) == "--snap")
         return snapScenario(argv[2], argv[3], argv[4], std::atoi(argv[5]), parseSize(argv[6]));
     if (argc < 6) die("usage: mkpool NAME LAYOUT DIR COUNT SIZE [VOL:SIZE:BLOCK ...]");

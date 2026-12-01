@@ -10,7 +10,9 @@
 #include "../dmu/objset.h"
 #include "../space/space_manager.h"
 
+#include <array>
 #include <cstdint>
+#include <utility>
 #include <functional>
 #include <memory>
 #include <span>
@@ -28,6 +30,7 @@ public:
         uint8_t level = 0;
         uint8_t checksum = 7;             // S02 algorithm number (fletcher4 by default)
         uint8_t compression = 2;          // S04 algorithm number (off by default)
+        uint8_t compressionLevel = 0;     // zstd level code (S04 §9.1); 0 = level 3
         int copies = 1;
         ByteOrder order = ByteOrder::Little;
     };
@@ -60,6 +63,16 @@ public:
     // table updates first, S16 §5.9.4; never written by version 1).
     uint64_t unfreedBlocks() const { return m_unfreed; }
 
+    // Blocks written since the last take, by algorithm (S18 §6.8 per-dataset
+    // feature triggers): checksum and compression numbers, and blocks with
+    // lsize > 131072.
+    struct Born {
+        std::array<uint64_t, 16> checksum{};
+        std::array<uint64_t, 17> compression{};
+        uint64_t large = 0;
+    };
+    Born takeBorn() { return std::exchange(m_born, Born{}); }
+
 private:
     struct Prepared;
     Result<Prepared> prepare(std::span<const uint8_t> logical, const Params& p) const;
@@ -70,6 +83,12 @@ private:
     vdev::Vdev& m_root;
     space::SpaceManager& m_space;
     uint64_t m_unfreed = 0;
+    Born m_born;
+    void noteBorn(uint8_t checksum, uint8_t compression, uint64_t lsize) {
+        if (checksum < m_born.checksum.size()) ++m_born.checksum[checksum];
+        if (compression < m_born.compression.size()) ++m_born.compression[compression];
+        if (lsize > 131072) ++m_born.large;
+    }
 };
 
 // Object-level writes, as the space manager, the ZAP writer and the DSL use them.
@@ -102,6 +121,12 @@ public:
         (void)object, (void)dataBlockSize;
         return makeError(UZFS_ENOTSUP, "setBlockSize not supported by this object writer");
     }
+    // Changes the object type (S18 §3.4: a DSL directory or dataset becomes
+    // type 196 when it is extended); bonus and data are kept.
+    virtual Result<void> setObjectType(uint64_t object, uint8_t type) {
+        (void)object, (void)type;
+        return makeError(UZFS_ENOTSUP, "setObjectType not supported by this object writer");
+    }
 };
 
 class WritableObjectSet : public ObjectWriter {
@@ -129,9 +154,14 @@ public:
     struct Policy {
         uint8_t checksum = 7;              // fletcher4 (S02 §3)
         uint8_t dataCompression = 2;       // off
+        uint8_t dataCompressionLevel = 0;  // zstd level code (S20 §4.4); 0 = default
         uint8_t metadataCompression = 2;   // off
         int dataCopies = 1;
         int metadataCopies = 1;
+        // redundant_metadata (S20 §6.15): -1 = every metadata block gets
+        // metadataCopies; 0 all, 1 most, 2 some, 3 none = dataCopies plus
+        // one for the metadata blocks that value names (capped at 3).
+        int redundantMetadata = -1;
         // Feature hole_birth is active on the pool (S03 §10.4.1, S07 §4.6):
         // every hole that replaces a block pointer with non-zero logical birth
         // (free, truncation, all-zero contents, a whole span punched) carries

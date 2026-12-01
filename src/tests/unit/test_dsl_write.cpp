@@ -276,6 +276,9 @@ TEST(dsl_write_out_of_space) {
     CHECK(p.ok());
     if (!p) { dropRamDisks(disks); return; }
     CHECK((*p)->createVolume("nospc/big", 512ULL << 20, 131072).ok());
+    // The pattern below compresses well; with the default compression=on
+    // (S20 §4.4) it would never fill the pool.
+    CHECK((*p)->setProperties("nospc/big", {{"compression", "off"}}).ok());
     auto vol = (*p)->openVolume("nospc/big", false);
     CHECK(vol.ok());
     std::vector<uint8_t> d(1 << 20);

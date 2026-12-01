@@ -26,6 +26,12 @@ add_executable(userzfs_unit_tests
     unit/test_dsl_write.cpp
     unit/test_crash.cpp
     unit/test_snapshot.cpp
+    unit/test_properties.cpp
+    unit/test_scrub.cpp
+    unit/test_history.cpp
+    unit/test_smb_crypto.cpp
+    unit/test_smb_proto.cpp
+    unit/test_rename_promote.cpp
     ${PROJECT_SOURCE_DIR}/src/userzfsd/config.cpp
 )
 target_include_directories(userzfs_unit_tests PRIVATE

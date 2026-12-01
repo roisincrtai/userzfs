@@ -114,13 +114,154 @@ const std::vector<std::string> kAllDatasetProperties = {
     "type", "creation", "used", "available", "referenced", "compressratio", "readonly", "createtxg", "guid",
     "logicalreferenced", "objsetid", "origin", "volsize", "volblocksize", "refcompressratio"};
 
-void printVdev(const Value& v, int depth, const std::string& poolName, std::vector<std::vector<std::string>>& rows) {
+// zfs get / zpool get rows: NAME PROPERTY VALUE [RECEIVED] SOURCE, or the
+// -o columns; -p prints the parsable values, -H drops the header.
+void printPropertyRows(const std::vector<std::string>& args, const Value& r) {
+    const bool scripted = hasFlag(args, 'H'), parsable = hasFlag(args, 'p');
+    std::string cols = optionValue(args, "-o");
+    std::vector<std::string> fields = cols.empty() || cols == "all" ? std::vector<std::string>{"name", "property", "value", "source"}
+                                                                      : split(cols, ',');
+    if (cols == "all") fields = {"name", "property", "value", "received", "source"};
+    std::vector<std::string> header;
+    for (const auto& f : fields) header.push_back(upper(f));
+    std::vector<std::vector<std::string>> rows;
+    for (const Value& p : r.get("properties").items()) {
+        std::vector<std::string> row;
+        for (const auto& f : fields) {
+            if (f == "name") row.push_back(p.get("name").asString());
+            else if (f == "property") row.push_back(p.get("property").asString());
+            else if (f == "value") row.push_back(parsable ? p.get("parsable").asString() : p.get("value").asString());
+            else if (f == "source") row.push_back(p.get("source").asString());
+            else if (f == "received") row.push_back(p.has("received") ? p.get("received").asString() : "-");
+            else row.push_back("-");
+        }
+        rows.push_back(row);
+    }
+    table(header, rows, scripted);
+}
+
+// ctime() without the newline.
+std::string ctimeText(unsigned long long t) {
+    time_t tt = time_t(t);
+    char buf[64];
+    std::strftime(buf, sizeof buf, "%a %b %e %H:%M:%S %Y", std::localtime(&tt));
+    return buf;
+}
+
+// The trim column of one leaf (S23 §4.1): with -t every state, else only an active trim.
+std::string trimNote(const Value& v, bool verbose) {
+    if (!v.has("trim_state")) return "";
+    const std::string st = v.get("trim_state").asString();
+    if (v.get("trim_unsupported").asBool()) return verbose ? "(trim unsupported)" : "";
+    if (!verbose) return st == "active" ? "(trimming)" : "";
+    const unsigned long long done = u64(v.get("trim_bytes_done")), est = u64(v.get("trim_bytes_est"));
+    const unsigned long long pct = est ? std::min<unsigned long long>(99, done * 100 / est) : 0;
+    const std::string when = ctimeText(u64(v.get("trim_action_time")));
+    if (st == "active") return "(" + std::to_string(pct) + "% trimmed, started at " + when + ")";
+    if (st == "suspended") return "(" + std::to_string(pct) + "% trimmed, suspended, started at " + when + ")";
+    if (st == "complete") return "(100% trimmed, completed at " + when + ")";
+    return "(untrimmed)";
+}
+
+void printVdev(const Value& v, int depth, const std::string& poolName, std::vector<std::vector<std::string>>& rows,
+               bool trimVerbose = false) {
     std::string name;
     if (depth == 0) name = poolName;
     else if (v.has("path")) name = v.get("path").asString();
     else name = v.get("type").asString() + "-" + std::to_string(u64(v.get("id")));
-    rows.push_back({std::string(size_t(depth) * 2, ' ') + name, v.get("state").asString(), "0", "0", "0"});
-    for (const Value& c : v.get("children").items()) printVdev(c, depth + 1, poolName, rows);
+    rows.push_back({std::string(size_t(depth) * 2, ' ') + name, v.get("state").asString(),
+                    std::to_string(u64(v.get("read_errors"))), std::to_string(u64(v.get("write_errors"))),
+                    std::to_string(u64(v.get("checksum_errors"))), trimNote(v, trimVerbose)});
+    for (const Value& c : v.get("children").items()) printVdev(c, depth + 1, poolName, rows, trimVerbose);
+}
+
+// [D days ]HH:MM:SS
+std::string duration(long long secs) {
+    if (secs < 0) secs = 0;
+    char b[64];
+    const long long d = secs / 86400, h = (secs / 3600) % 24, m = (secs / 60) % 60, s = secs % 60;
+    if (d) std::snprintf(b, sizeof b, "%lld days %02lld:%02lld:%02lld", d, h, m, s);
+    else std::snprintf(b, sizeof b, "%02lld:%02lld:%02lld", h, m, s);
+    return b;
+}
+
+// The scan: line of zpool status (S22 §5.1).
+void printScan(const Value& s) {
+    const std::string fn = s.get("function").asString(), st = s.get("state").asString();
+    if (fn.empty() || fn == "none") return;
+    const unsigned long long start = u64(s.get("start_time")), end = u64(s.get("end_time"));
+    const unsigned long long repaired = u64(s.get("repaired")), errors = u64(s.get("errors"));
+    if (st == "finished") {
+        if (fn == "scrub")
+            std::printf("  scan: scrub repaired %s in %s with %llu errors on %s\n", niceNumber(repaired).c_str(),
+                        duration((long long)end - (long long)start).c_str(), errors, ctimeText(end).c_str());
+        else
+            std::printf("  scan: resilvered %s in %s with %llu errors on %s\n", niceNumber(repaired).c_str(),
+                        duration((long long)end - (long long)start).c_str(), errors, ctimeText(end).c_str());
+        return;
+    }
+    if (st == "canceled") {
+        std::printf("  scan: %s canceled on %s\n", fn.c_str(), ctimeText(end).c_str());
+        return;
+    }
+    if (st != "scanning") return;
+    const unsigned long long total = u64(s.get("to_examine")), examined = u64(s.get("examined")),
+                             skipped = u64(s.get("skipped")), issued = u64(s.get("issued"));
+    const unsigned long long toIssue = total > skipped ? total - skipped : 0;
+    const double pct = toIssue ? std::min(100.0, double(issued) * 100.0 / double(toIssue)) : 0.0;
+    if (s.get("paused").asBool()) {
+        std::printf("  scan: %s paused since %s\n", fn.c_str(), ctimeText(u64(s.get("paused_since"))).c_str());
+        std::printf("\t%s started on %s\n", fn.c_str(), ctimeText(start).c_str());
+        std::printf("\t%s / %s scanned, %s / %s issued\n", niceNumber(examined).c_str(), niceNumber(total).c_str(),
+                    niceNumber(issued).c_str(), niceNumber(toIssue).c_str());
+        std::printf("\t%s repaired, %.2f%% done\n", niceNumber(repaired).c_str(), pct);
+        return;
+    }
+    const long long elapsed = std::max<long long>(1, (long long)time(nullptr) - (long long)u64(s.get("pass_start")));
+    const unsigned long long scanRate = u64(s.get("pass_examined")) / (unsigned long long)elapsed;
+    const unsigned long long issueRate = u64(s.get("pass_issued")) / (unsigned long long)elapsed;
+    std::printf("  scan: %s in progress since %s\n", fn.c_str(), ctimeText(start).c_str());
+    std::printf("\t%s / %s scanned at %s/s, %s / %s issued at %s/s\n", niceNumber(examined).c_str(), niceNumber(total).c_str(),
+                niceNumber(scanRate).c_str(), niceNumber(issued).c_str(), niceNumber(toIssue).c_str(), niceNumber(issueRate).c_str());
+    std::string togo = "no estimated completion time";
+    if (issueRate > 0 && toIssue > issued) togo = duration((long long)((toIssue - issued) / issueRate)) + " to go";
+    std::printf("\t%s repaired, %.2f%% done, %s\n", niceNumber(repaired).c_str(), pct, togo.c_str());
+}
+
+bool statusFlag(const std::vector<std::string>& args, char flag) {
+    for (const auto& a : args)
+        if (a.size() > 1 && a[0] == '-' && a[1] != '-' && a.find(flag) != std::string::npos && a != "-T") return true;
+    return false;
+}
+
+// zpool history line: "2026-12-01.10:00:00 zpool create ..." (-i internal records, -l long form).
+void printHistoryRecord(const Value& r, bool internal, bool longForm) {
+    time_t t = time_t(u64(r.get("history time")));
+    char when[64];
+    std::strftime(when, sizeof when, "%Y-%m-%d.%H:%M:%S", std::localtime(&t));
+    std::string line;
+    if (r.has("history command")) {
+        line = std::string(when) + " " + r.get("history command").asString();
+        if (longForm) {
+            line += " [user " + std::to_string(u64(r.get("history who")));
+            if (r.has("history hostname")) line += " on " + r.get("history hostname").asString();
+            line += "]";
+        }
+    } else if (r.has("internal_name") || r.has("history internal event")) {
+        if (!internal) return;
+        const std::string op = r.has("internal_name") ? r.get("internal_name").asString()
+                                                      : "event " + std::to_string(u64(r.get("history internal event")));
+        line = std::string(when) + " [txg:" + std::to_string(u64(r.get("history txg"))) + "] " + op;
+        if (r.has("dsname")) line += " " + r.get("dsname").asString() + " (" + std::to_string(u64(r.get("dsid"))) + ")";
+        line += " " + r.get("history internal str").asString();
+        if (longForm && r.has("history hostname")) line += " [on " + r.get("history hostname").asString() + "]";
+    } else if (r.has("ioctl")) {
+        if (!internal) return;
+        line = std::string(when) + " ioctl " + r.get("ioctl").asString();
+    } else {
+        return;
+    }
+    std::printf("%s\n", line.c_str());
 }
 
 } // namespace
@@ -160,6 +301,40 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
         return;
     }
     if (sub == "export" || sub == "create" || sub == "sync" || sub == "destroy") return;
+    if (sub == "scrub" || sub == "trim" || sub == "clear" || sub == "wait") return;
+    if (sub == "history") {
+        const bool internal = statusFlag(args, 'i'), longForm = statusFlag(args, 'l');
+        for (const Value& h : r.get("history").items()) {
+            std::printf("History for '%s':\n", h.get("pool").asString().c_str());
+            for (const Value& rec : h.get("records").items()) printHistoryRecord(rec, internal, longForm);
+            std::printf("\n");
+        }
+        return;
+    }
+    if (sub == "events") {
+        if (r.has("cleared")) {
+            std::printf("cleared %llu events\n", u64(r.get("cleared")));
+            return;
+        }
+        const bool verbose = statusFlag(args, 'v');
+        if (!scripted) std::printf("%-30s %s\n", "TIME", "CLASS");
+        for (const Value& e : r.get("events").items()) {
+            time_t t = time_t(u64(e.get("time")));
+            char when[64];
+            std::strftime(when, sizeof when, "%b %e %Y %H:%M:%S", std::localtime(&t));
+            char stamp[96];
+            std::snprintf(stamp, sizeof stamp, "%s.%09llu", when, u64(e.get("nsec")));
+            if (scripted) std::printf("%s\t%s\n", stamp, e.get("class").asString().c_str());
+            else std::printf("%-30s %s\n", stamp, e.get("class").asString().c_str());
+            if (verbose) {
+                std::printf("        class = \"%s\"\n        pool = \"%s\"\n        eid = %llu\n", e.get("class").asString().c_str(),
+                            e.get("pool").asString().c_str(), u64(e.get("eid")));
+                for (const auto& [k, v] : e.get("fields").members()) std::printf("        %s = \"%s\"\n", k.c_str(), v.asString().c_str());
+                std::printf("        time = %llu %llu\n\n", u64(e.get("time")), u64(e.get("nsec")));
+            }
+        }
+        return;
+    }
     if (sub == "list" || sub == "iostat") {
         if (r.get("pools").items().empty()) { std::printf("no pools available\n"); return; }
         std::string cols = optionValue(args, "-o");
@@ -199,46 +374,72 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
             first = false;
             std::printf("  pool: %s\n state: %s\n", p.get("name").asString().c_str(), p.get("state").asString().c_str());
             if (p.get("readonly").isBool() && !p.get("readonly").asBool())
-                std::printf("status: The pool is imported read-write (last txg %llu).\nconfig:\n\n", u64(p.get("txg")));
+                std::printf("status: The pool is imported read-write (last txg %llu).\n", u64(p.get("txg")));
             else
-                std::printf("status: The pool is imported read-only (txg %llu).\nconfig:\n\n", u64(p.get("txg")));
+                std::printf("status: The pool is imported read-only (txg %llu).\n", u64(p.get("txg")));
+            if (p.has("scan")) printScan(p.get("scan"));
+            std::printf("config:\n\n");
             std::vector<std::vector<std::string>> rows;
-            printVdev(p.get("vdevs"), 0, p.get("name").asString(), rows);
+            printVdev(p.get("vdevs"), 0, p.get("name").asString(), rows, statusFlag(args, 't'));
             std::vector<size_t> w{4, 5};
             for (const auto& row : rows) { w[0] = std::max(w[0], row[0].size()); w[1] = std::max(w[1], row[1].size()); }
             std::printf("\t%-*s  %-*s  %5s %5s %5s\n", int(w[0]), "NAME", int(w[1]), "STATE", "READ", "WRITE", "CKSUM");
             for (const auto& row : rows)
-                std::printf("\t%-*s  %-*s  %5s %5s %5s\n", int(w[0]), row[0].c_str(), int(w[1]), row[1].c_str(), row[2].c_str(),
-                            row[3].c_str(), row[4].c_str());
-            unsigned long long errs = u64(p.get("read_stats").get("checksum_errors"));
-            std::printf("\nerrors: %s\n", errs ? (std::to_string(errs) + " checksum errors").c_str() : "No known data errors");
+                std::printf("\t%-*s  %-*s  %5s %5s %5s%s%s\n", int(w[0]), row[0].c_str(), int(w[1]), row[1].c_str(), row[2].c_str(),
+                            row[3].c_str(), row[4].c_str(), row[5].empty() ? "" : "  ", row[5].c_str());
+            const unsigned long long logged = u64(p.get("errlog").get("count"));
+            const unsigned long long errs = logged ? logged : u64(p.get("read_stats").get("checksum_errors"));
+            if (!errs) {
+                std::printf("\nerrors: No known data errors\n");
+            } else if (logged && statusFlag(args, 'v')) {
+                std::printf("\nerrors: Permanent errors have been detected in the following files:\n\n");
+                for (const Value& e : p.get("errlog").get("entries").items()) std::printf("        %s\n", e.asString().c_str());
+            } else if (logged) {
+                std::printf("\nerrors: %llu data errors, use '-v' for a list\n", logged);
+            } else {
+                std::printf("\nerrors: %llu checksum errors\n", errs);
+            }
             for (const Value& w2 : p.get("warnings").items()) std::printf("warning: %s\n", w2.asString().c_str());
         }
         return;
     }
     if (sub == "get") {
-        std::vector<std::vector<std::string>> rows;
-        std::string props = r.get("properties").asString();
-        std::vector<std::string> want = props.empty() || props == "all" ? std::vector<std::string>{"size", "health", "guid", "version", "readonly", "txg"}
-                                                                         : split(props, ',');
-        for (const Value& p : r.get("pools").items()) {
-            for (const auto& prop : want) {
-                std::string v = "-";
-                if (prop == "name") v = p.get("name").asString();
-                else if (prop == "health") v = p.get("state").asString();
-                else if (prop == "guid") v = p.get("guid").asString();
-                else if (prop == "version") v = u64(p.get("version")) == 5000 ? "-" : std::to_string(u64(p.get("version")));
-                else if (prop == "readonly") v = p.get("readonly").isBool() && !p.get("readonly").asBool() ? "off" : "on";
-                else if (prop == "txg") v = std::to_string(u64(p.get("txg")));
-                else if (prop == "size") {
-                    unsigned long long s = 0;
-                    for (const Value& t : p.get("vdevs").get("children").items()) s += u64(t.get("asize"));
-                    v = parsable ? std::to_string(s) : niceNumber(s);
-                }
-                rows.push_back({p.get("name").asString(), prop, v, "-"});
-            }
+        printPropertyRows(args, r);
+        return;
+    }
+    if (sub == "set") return;
+    if (sub == "upgrade") {
+        if (r.has("supported")) {
+            std::printf("This system supports ZFS pool feature flags.\n\nThe following features are supported:\n\n");
+            std::printf("FEAT DESCRIPTION\n-------------------------------------------------------------\n");
+            for (const Value& f : r.get("supported").items())
+                std::printf("%-24s %s%s\n", f.get("name").asString().c_str(), f.get("guid").asString().c_str(),
+                            f.get("upgrade").asBool() ? "" : " (not enabled by upgrade)");
+            return;
         }
-        table({"NAME", "PROPERTY", "VALUE", "SOURCE"}, rows, scripted);
+        if (r.has("upgradable")) {
+            std::printf("This system supports ZFS pool feature flags.\n\nAll pools are formatted using feature flags.\n\n");
+            if (r.get("upgradable").items().empty()) {
+                std::printf("Every feature flags pool has all supported and requested features enabled.\n");
+                return;
+            }
+            std::printf("Some supported features are not enabled on the following pools. Once a\nfeature is enabled the pool may become incompatible with software\nthat does not support the feature. See zpool-features(7) for details.\n\n");
+            std::printf("POOL  FEATURE\n---------------\n");
+            for (const Value& p : r.get("upgradable").items()) {
+                std::printf("%s\n", p.get("pool").asString().c_str());
+                for (const Value& f : p.get("disabled").items()) std::printf("      %s\n", f.asString().c_str());
+            }
+            return;
+        }
+        for (const Value& p : r.get("upgraded").items()) {
+            const auto& en = p.get("enabled").items();
+            if (en.empty()) {
+                std::printf("Pool '%s' already has all supported and requested features enabled.\n", p.get("pool").asString().c_str());
+                continue;
+            }
+            std::printf("Enabled the following features on '%s':\n", p.get("pool").asString().c_str());
+            for (const Value& f : en) std::printf("  %s\n", f.asString().c_str());
+        }
         return;
     }
     std::printf("%s\n", r.dump(true).c_str());
@@ -246,7 +447,7 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
 
 void printZfs(const std::string& sub, const std::vector<std::string>& args, const Value& r) {
     if (sub == "create" || sub == "destroy" || sub == "snapshot" || sub == "snap" || sub == "rollback" || sub == "clone" ||
-        sub == "hold" || sub == "release")
+        sub == "hold" || sub == "release" || sub == "rename" || sub == "promote" || sub == "set" || sub == "inherit")
         return;
     if (sub == "holds") {
         std::vector<std::vector<std::string>> rows;
@@ -278,12 +479,7 @@ void printZfs(const std::string& sub, const std::vector<std::string>& args, cons
         return;
     }
     if (sub == "get") {
-        std::string props = r.get("properties").asString();
-        std::vector<std::string> want = props.empty() || props == "all" ? kAllDatasetProperties : split(props, ',');
-        std::vector<std::vector<std::string>> rows;
-        for (const Value& d : list)
-            for (const auto& p : want) rows.push_back({d.get("name").asString(), p, datasetProperty(d, p, parsable), "-"});
-        table({"NAME", "PROPERTY", "VALUE", "SOURCE"}, rows, scripted);
+        printPropertyRows(args, r);
         return;
     }
     std::printf("%s\n", r.dump(true).c_str());

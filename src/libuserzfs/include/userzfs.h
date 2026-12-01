@@ -172,6 +172,13 @@ UZFS_API int uzfs_snapshot_holds(uzfs_pool_t *pool, const char *snapshot, char *
 UZFS_API int uzfs_rollback(uzfs_pool_t *pool, const char *snapshot);
 /* zfs clone snapshot target (a volume snapshot gives a volume). */
 UZFS_API int uzfs_clone(uzfs_pool_t *pool, const char *snapshot, const char *target);
+/* zfs rename: a filesystem or volume to a new name in the same pool (also
+ * under another parent), or a snapshot (from and to both dataset@name);
+ * recursive != 0 renames that snapshot of every descendant too, all or
+ * nothing.  Open volume handles follow the new names. */
+UZFS_API int uzfs_rename(uzfs_pool_t *pool, const char *from, const char *to, int recursive);
+/* zfs promote: the clone takes over its origin snapshot and the older ones. */
+UZFS_API int uzfs_promote(uzfs_pool_t *pool, const char *clone);
 /* zfs destroy of a volume (one without snapshots); no handle may be open. */
 UZFS_API int uzfs_volume_destroy(uzfs_pool_t *pool, const char *name);
 /* Opens a volume of a writable pool for reading and writing. */
@@ -184,6 +191,64 @@ UZFS_API int uzfs_volume_flush(uzfs_volume_t *vol);
 /* Reads `len` bytes at `offset` (within the volume size). Thread-safe per volume. */
 UZFS_API int uzfs_volume_read(uzfs_volume_t *vol, uint64_t offset, void *buf, size_t len);
 UZFS_API void uzfs_volume_close(uzfs_volume_t *vol);
+
+/*
+ * Scrub, trim, history, events (scan_api.cpp; specs S22, S23, S08 3.6).
+ */
+enum { UZFS_SCRUB_START = 0, UZFS_SCRUB_PAUSE = 1, UZFS_SCRUB_STOP = 2 };
+/* zpool scrub [-p|-s]: START starts a scrub or resumes a paused one. */
+UZFS_API int uzfs_pool_scrub(uzfs_pool_t *pool, int action);
+enum { UZFS_TRIM_START = 0, UZFS_TRIM_SUSPEND = 1, UZFS_TRIM_CANCEL = 2 };
+/* zpool trim [-s|-c] [-d] [-r rate] pool [device...]: devices are leaf paths
+ * (or their last component, or guids); none = every leaf.  rate in bytes per
+ * second, 0 = unlimited; secure != 0 asks for a secure trim. */
+UZFS_API int uzfs_pool_trim(uzfs_pool_t *pool, int action, const char *const *devices, size_t ndevices,
+                            uint64_t rate, int secure);
+/* zpool wait: activity "scrub", "trim" or NULL (both).  UZFS_OK once idle,
+ * UZFS_EBUSY when timeout_ms (0 = no limit) passed first. */
+UZFS_API int uzfs_pool_wait(uzfs_pool_t *pool, const char *activity, uint64_t timeout_ms);
+/* zpool clear [device]: resets the in-memory error counters (S23 5.8). */
+UZFS_API int uzfs_pool_clear(uzfs_pool_t *pool, const char *device);
+/* zpool history: {"records":[{"history time":…, "history command":…, …}]},
+ * one object per record with the record's keys (S08 3.6). */
+UZFS_API int uzfs_pool_history(uzfs_pool_t *pool, char **out_json);
+/* Appends a command record ("zpool scrub tank") to a writable pool's history. */
+UZFS_API int uzfs_pool_log_command(uzfs_pool_t *pool, const char *command);
+/* Scan record and pass statistics, error log, per-vdev error counters and
+ * trim state: {"scan":{…}, "errlog":{"count":n, "entries":[…]},
+ * "vdevs":{"<guid>":{"read","write","cksum","trim_state",…}}, "trim_active"}. */
+UZFS_API int uzfs_pool_scan_status(uzfs_pool_t *pool, char **out_json);
+/* zpool events [-c]: {"events":[{"eid","time","nsec","class","pool","fields":{…}}]};
+ * clear != 0 empties the list after reading it. */
+UZFS_API int uzfs_events(char **out_json, int clear);
+
+/*
+ * Properties, features and upgrade (props_api.cpp; specs S20, S03).
+ * Property documents: {"properties":[{"name", "property", "value",
+ * "parsable", "source"}]} with values as zfs/zpool print them (value) and
+ * with -p (parsable); source is "-", "default", "local", "received",
+ * "temporary" or "inherited from NAME".
+ */
+/* zfs get: props = "all" (or NULL) or a comma-separated list. */
+UZFS_API int uzfs_dataset_props_get(uzfs_pool_t *pool, const char *dataset, const char *props, char **out_json);
+/* zfs set: n "property=value" assignments, all checked before any is applied. */
+UZFS_API int uzfs_dataset_props_set(uzfs_pool_t *pool, const char *dataset, const char *const *assignments, size_t n);
+/* zfs inherit [-r] [-S]: received != 0 reverts to the received value. */
+UZFS_API int uzfs_dataset_prop_inherit(uzfs_pool_t *pool, const char *dataset, const char *prop, int recursive,
+                                       int received);
+/* zpool get: props = "all" (or NULL) or a comma-separated list (feature@name too). */
+UZFS_API int uzfs_pool_props_get(uzfs_pool_t *pool, const char *props, char **out_json);
+/* zpool set: n "property=value" assignments (feature@name=enabled enables a feature). */
+UZFS_API int uzfs_pool_props_set(uzfs_pool_t *pool, const char *const *assignments, size_t n);
+/* Every feature this library knows: {"features":[{"name","guid","state","upgrade"}]},
+ * state "disabled", "enabled" or "active"; upgrade = enabled by zpool upgrade. */
+UZFS_API int uzfs_pool_features(uzfs_pool_t *pool, char **out_json);
+/* zpool upgrade: enables every known feature (S03 5.1); {"enabled":[names]}. */
+UZFS_API int uzfs_pool_upgrade(uzfs_pool_t *pool, char **out_json);
+/* zfs create -V with options: sparse = 0 gives refreservation = auto (S20
+ * 6.11); props are "property=value" assignments stored as local values. */
+UZFS_API int uzfs_volume_create_ex(uzfs_pool_t *pool, const char *name, uint64_t volsize, uint32_t volblocksize,
+                                   int sparse, const char *const *props, size_t nprops);
 
 #ifdef __cplusplus
 }

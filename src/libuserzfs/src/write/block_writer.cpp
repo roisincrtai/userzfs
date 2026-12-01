@@ -151,7 +151,7 @@ Result<BlockWriter::Prepared> BlockWriter::prepare(std::span<const uint8_t> logi
     const uint64_t unit = uint64_t(1) << largestAshift();
     if (comp != uint8_t(codec::CompressAlgo::Off) && prep.lsize > unit) {
         std::vector<uint8_t> dst(prep.lsize - unit);
-        auto n = codec::compress(comp, logical, dst);
+        auto n = codec::compress(comp, logical, dst, p.compressionLevel);
         if (n && *n > 0) {
             const uint64_t psize = roundUp(*n, kSector);
             std::fill(dst.begin() + std::ptrdiff_t(*n), dst.begin() + std::ptrdiff_t(psize), 0);   // S04 §3 padding
@@ -227,6 +227,7 @@ Result<BlockPointer> BlockWriter::write(std::span<const uint8_t> logical, const 
     bp.physicalBirth = 0;
     bp.fill = prep->fill;
     bp.cksum = prep->cksum;
+    noteBorn(prep->checksum, prep->compression, prep->lsize);
     return format::finishBlockPointer(bp, p.order);
 }
 
@@ -254,6 +255,7 @@ Result<BlockWriter::Rewrite> BlockWriter::rewrite(const BlockPointer& old, std::
         bp.cksum = prep->cksum;
         auto done = format::finishBlockPointer(bp, p.order);
         if (!done) return done.error();
+        noteBorn(prep->checksum, prep->compression, prep->lsize);
         return Rewrite{*done, true};
     }
     auto bp = write(logical, p, txg);

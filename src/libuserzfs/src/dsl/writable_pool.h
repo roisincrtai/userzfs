@@ -13,7 +13,9 @@
 #include "deadlist.h"
 #include "dsl_records.h"
 #include "pool_view.h"
+#include "properties.h"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -21,6 +23,8 @@
 #include <span>
 #include <string>
 #include <vector>
+
+namespace userzfs::scan { class ScanEngine; class TrimEngine; }   // scan/scrub.h, scan/trim.h
 
 namespace userzfs::dsl {
 
@@ -49,14 +53,17 @@ public:
 
 private:
     friend class WritablePool;
-    WritableVolume(WritablePool& pool, std::string name, uint64_t dsObj, uint64_t size, uint32_t blockSize, bool ro)
-        : m_pool(&pool), m_name(std::move(name)), m_dsObj(dsObj), m_size(size), m_blockSize(blockSize), m_readOnly(ro) {}
+    WritableVolume(WritablePool& pool, std::string name, uint64_t dsObj, uint64_t size, uint32_t blockSize, bool ro,
+                   uint64_t serial = 0)
+        : m_pool(&pool), m_name(std::move(name)), m_dsObj(dsObj), m_size(size), m_blockSize(blockSize), m_readOnly(ro),
+          m_serial(serial) {}
     WritablePool* m_pool;
-    std::string m_name;
+    std::string m_name;            // follows renames and promotions (resolveHandle)
     [[maybe_unused]] uint64_t m_dsObj;
     uint64_t m_size;
     uint32_t m_blockSize;
     bool m_readOnly;
+    uint64_t m_serial;             // the catalog entry this handle was opened on
 };
 
 class WritablePool {
@@ -104,6 +111,14 @@ public:
     Result<void> rollback(const std::string& snapshot);
     // zfs clone ds@s pool/new (S18 §6.15).
     Result<void> cloneSnapshot(const std::string& snapshot, const std::string& target);
+    // zfs rename of a filesystem or volume, in place or to another parent
+    // (S18 §6.18); rename_promote.cpp.
+    Result<void> renameDataset(const std::string& from, const std::string& to);
+    // zfs rename ds@s ds@t; recursive: snapshot s of ds and of every
+    // descendant, all or nothing in one txg (S18 §6.19).
+    Result<void> renameSnapshot(const std::string& from, const std::string& to, bool recursive);
+    // zfs promote of a clone (S18 §6.16).
+    Result<void> promote(const std::string& clone);
 
     // Syncs and commits the open txg if anything changed.
     Result<void> sync();
@@ -120,8 +135,60 @@ public:
     // Datasets as the read-only view describes them (names, kinds, space).
     Result<std::vector<DatasetInfo>> datasets();
 
+    // --- history, scrub, trim (history.cpp, scan/) -----------------------
+    // Pool history (S08 §3.6): a command record ("zpool scrub tank"), and an
+    // internal record (operation, detail; dsname/dsid for dataset records)
+    // in the open txg.  Both take the pool lock; code that already holds it
+    // calls logInternalLocked.
+    Result<void> logCommand(const std::string& command);
+    Result<void> logInternal(const std::string& operation, const std::string& detail,
+                             const std::string& dsname = {}, uint64_t dsid = 0);
+    // Every record, oldest first.
+    Result<std::vector<NvList>> history();
+    // The scrub (S22) and trim (S23) engines; they live as long as the pool.
+    scan::ScanEngine& scanEngine() { return *m_scan; }
+    scan::TrimEngine& trimEngine() { return *m_trim; }
+
+    // --- properties (S20; property_writer.cpp) ---------------------------
+    // zfs create -V with options: a non-sparse volume gets refreservation =
+    // auto(V, B) (S20 §6.11); `props` are stored as local values.
+    struct VolumeOptions {
+        bool sparse = true;
+        std::vector<std::pair<std::string, std::string>> props;
+    };
+    Result<void> createVolume(const std::string& name, uint64_t volsize, uint32_t volblocksize, const VolumeOptions& opts);
+    // zfs get (names empty or {"all"}: every property).
+    Result<std::vector<props::PropValue>> getProperties(const std::string& dataset, const std::vector<std::string>& names);
+    // zfs set prop=value...: all checked first, then applied (S20 §6.2, §6.6).
+    Result<void> setProperties(const std::string& dataset, const std::vector<std::pair<std::string, std::string>>& values);
+    // zfs inherit [-r] [-S] (S20 §6.2): received = revert to the received value.
+    Result<void> inheritProperty(const std::string& dataset, const std::string& prop, bool recursive, bool received);
+    // zpool get / zpool set (S20 §6.14).  `health` is the vdev tree's state.
+    Result<std::vector<props::PropValue>> poolProperties(const std::vector<std::string>& names, const std::string& health);
+    Result<void> setPoolProperties(const std::vector<std::pair<std::string, std::string>>& values);
+    // zpool upgrade: enables every feature this library knows (S03 §5.1),
+    // never activating any beyond the activate-on-enable ones.  Returns the
+    // short names newly enabled.
+    Result<std::vector<std::string>> upgradeFeatures();
+    // Feature short name -> "disabled" / "enabled" / "active".
+    std::vector<std::pair<std::string, std::string>> featureStates();
+
 private:
+    class PropMos;   // properties' MOS reader (property_writer.cpp)
     friend class WritableVolume;
+    friend struct RenamePromote;   // rename_promote.cpp
+    friend class scan::ScanEngine;   // scan/scrub.cpp
+    friend class scan::TrimEngine;   // scan/trim.cpp
+    // History (history.cpp).
+    Result<void> logInternalLocked(const std::string& operation, const std::string& detail,
+                                   const std::string& dsname = {}, uint64_t dsid = 0);
+    Result<void> historyAppendLocked(const NvList& record);
+    Result<uint64_t> historyObjectLocked(bool createIfMissing);
+    static std::string creationHistoryText();
+    // Scrub and trim engines (scan/background.cpp): created with the pool
+    // (resume = continue what an import finds recorded), stopped before export.
+    void startBackgroundWork(bool resume);
+    void stopBackgroundWork();
     WritablePool() = default;
 
     struct Dataset {
@@ -135,7 +202,15 @@ private:
         // references (S16 §5.9.3 case B): they go to the deadlist.
         uint64_t prevSnapTxg = 0;
         std::vector<format::BlockPointer> killedHeld;
+        // Identity of the catalog entry; kept when a rename or promotion
+        // changes `name` (open volume handles follow it).
+        inline static std::atomic<uint64_t> s_nextSerial{1};
+        uint64_t serial = s_nextSerial++;
+        uint64_t volsize = 0;   // volumes: current size once known (property_writer.cpp)
     };
+    // The entry a volume handle was opened on, under its current name
+    // (updates `name`); null when it is gone (rename_promote.cpp).
+    Dataset* resolveHandle(std::string& name, uint64_t serial);
 
     // Creation steps.
     Result<uint64_t> newDirectory(uint64_t parent, const std::string& name);
@@ -155,7 +230,10 @@ private:
     Result<void> zapForEach(uint64_t zapObj, const std::function<void(const std::string&, uint64_t)>& fn);
 
     // Accounting (S16 §5.9).
-    Result<void> chargeDirectory(uint64_t dirObj, int64_t used, int64_t comp, int64_t uncomp, bool headBorn);
+    // With refresv R > 0 the directory's own used changes by the
+    // refreservation-adjusted Δ of S16 §5.9.2 (u0 = head unique before).
+    Result<void> chargeDirectory(uint64_t dirObj, int64_t used, int64_t comp, int64_t uncomp, bool headBorn,
+                                 uint64_t refresv = 0, uint64_t u0 = 0);
     Result<void> loadCatalog();
     Dataset* findDataset(const std::string& name);
     Result<write::WritableObjectSet*> objsetFor(Dataset& d);
@@ -211,6 +289,53 @@ private:
     bool m_exported = false;
     uint64_t m_state = 0;          // pool state written to the config (0 active, 1 exported)
     std::string m_hostname;
+
+    // --- properties (property_writer.cpp) ---
+    std::string m_cachefile;       // pool `cachefile` (never stored, S20 §6.14)
+    uint64_t m_loadGuid = 0;
+    props::PoolContext propContext();
+    props::DatasetRef propRef(Dataset& d);
+    Result<void> setPropertiesLocked(Dataset& d, const std::vector<std::pair<std::string, std::string>>& values);
+    Result<void> applyDatasetPolicy(Dataset& d);
+    Result<void> refreshPolicies();
+    bool featureEnabled(const std::string& name) const;
+    Result<void> enableFeatureLocked(const std::string& name, std::vector<std::string>& enabled);
+    // Effective refreservation of a head (S20 §6.9; 0 for none).
+    uint64_t refreservationOf(uint64_t dirObj);
+    // Directory used +delta into breakdown[bucket], propagated (S16 §5.9.6).
+    Result<void> addDirUsed(uint64_t dirObj, int64_t delta, int bucket);
+    // breakdown[4] after the head's unique changed (S16 §5.9.7).
+    Result<void> refreservationUniqueChanged(uint64_t dirObj, uint64_t uniqueBefore, uint64_t uniqueAfter);
+    Result<void> setReservationField(uint64_t dirObj, uint64_t v);
+    // Per-dataset features (S03 §5.4, S18 §6.8).
+    Result<std::map<std::string, uint64_t>> datasetFeatureEntries(uint64_t dsObj);
+    Result<void> activateDatasetFeature(uint64_t dsObj, const std::string& feature);
+    Result<void> copyDatasetFeatures(uint64_t fromDs, uint64_t toDs);
+    Result<void> dropDatasetFeatures(uint64_t dsObj);
+    Result<void> matchDatasetFeatures(uint64_t dsObj, uint64_t likeDs);
+    Result<void> activateBornFeatures(Dataset& d);
+    Result<void> touchSnapshotsChanged(uint64_t dirObj);
+    Result<void> releaseExtendedDir(uint64_t dirObj);
+    bool extendedObjectHandled(uint64_t obj);
+    // Snapshot refreservation room (S18 §6.10.1) and rollback checks (§6.14.1).
+    Result<void> snapshotPropertyCheck(Dataset& head);
+    Result<void> rollbackPropertyCheck(Dataset& head, uint64_t snapObj);
+    void propertyInvariants(std::vector<std::string>& bad);
+    Result<void> logPropertyChange(const std::string& op, const std::string& text, const std::string& dsname, uint64_t dsid);
+    // Bytes a head may still take (S20 §6.10 `available`); limits cached per
+    // catalog entry, dropped when properties change.
+    uint64_t writeRoom(Dataset& d);
+    std::map<uint64_t, std::pair<uint64_t, uint64_t>> m_limitCache;   // serial -> (refreservation, refquota)
+
+    // --- scrub and trim engines (scan/background.cpp) ---
+    // Keep these the last members: they are destroyed first, which joins
+    // their threads while the rest of the pool still exists.
+    struct EngineDeleter {
+        void operator()(scan::ScanEngine* e) const;
+        void operator()(scan::TrimEngine* e) const;
+    };
+    std::unique_ptr<scan::ScanEngine, EngineDeleter> m_scan;
+    std::unique_ptr<scan::TrimEngine, EngineDeleter> m_trim;
 };
 
 } // namespace userzfs::dsl

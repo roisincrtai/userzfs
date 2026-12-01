@@ -20,6 +20,8 @@ namespace userzfs::dsl {
 
 using codec::load64;
 
+Result<void> checkStructureInvariants(WritablePool& pool, std::vector<std::string>& bad);   // rename_promote.cpp
+
 namespace {
 
 constexpr uint64_t kObjectDirectory = 1;         // S08 §3.3
@@ -113,6 +115,9 @@ const std::set<std::string>& writerFeatures() {
         "lz4_compress", "embedded_data", "hole_birth", "spacemap_v2", "spacemap_histogram", "log_spacemap",
         "vdev_zaps_v2", "extensible_dataset", "enabled_txg", "head_errlog", "userobj_accounting", "project_quota",
         "empty_bpobj", "async_destroy",
+        // Per-dataset features whose entries snapshot, clone, rollback and
+        // destroy keep (property_writer.cpp, S03 §10.3).
+        "sha512", "zstd_compress",
     };
     return k;
 }
@@ -291,6 +296,9 @@ Result<uint64_t> WritablePool::newDataset(uint64_t dirObj, uint64_t originSnap, 
     if (!dl) return dl.error();
     h.deadlist = *dl;
     if (auto r = putDs(*obj, h); !r) return r.error();
+    // S18 §6.8: a clone gets its origin's per-dataset feature entries.
+    if (originSnap && originSnap != m_originSnap)
+        if (auto r = copyDatasetFeatures(originSnap, *obj); !r) return r.error();
     d->headDataset = *obj;
     if (auto r = putDir(dirObj, *d); !r) return r.error();
     return *obj;
@@ -470,10 +478,13 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     if (!syncBp) return syncBp.error();
     if (auto r = od.setUint64("sync_bplist", *syncBp); !r) return r.error();
     p->m_syncBplist = *syncBp;
+    // The history object and its creation record (S18 §6.5, S08 §3.6).
+    if (auto r = p->logInternalLocked("create", creationHistoryText()); !r) return r.error();
 
     p->m_configDirty = true;
     p->m_adminDirty = true;
     if (auto r = p->syncLocked(); !r) return r.error();
+    p->startBackgroundWork(false);
     return p;
 }
 
@@ -564,6 +575,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandida
     if (auto r = p->loadCatalog(); !r) return r.error();
     // The first txg rewrites the labels (state active, this host).
     p->m_configDirty = true;
+    p->startBackgroundWork(true);   // resumes a recorded scrub or trim (S22 §5.8, S23 §5.2)
     return p;
 }
 
@@ -627,16 +639,21 @@ Result<void> WritablePool::loadCatalog() {
 // ---------------------------------------------------------------------------
 // Accounting (S16 §5.9.2, §5.9.5, §5.9.6)
 
-Result<void> WritablePool::chargeDirectory(uint64_t dirObj, int64_t used, int64_t comp, int64_t uncomp, bool headBorn) {
+Result<void> WritablePool::chargeDirectory(uint64_t dirObj, int64_t used, int64_t comp, int64_t uncomp, bool headBorn,
+                                           uint64_t refresv, uint64_t u0) {
     auto d = dir(dirObj);
     if (!d) return d.error();
     uint64_t e0 = d->used;
-    d->used += static_cast<uint64_t>(used);
+    // S16 §5.9.2: with a refreservation R the directory changes by
+    // Δ = max(u0 + U, R) − max(u0, R); breakdown[4] absorbs U − Δ.
+    const int64_t own = refresv ? maxDelta(u0, used, refresv) : used;
+    d->used += static_cast<uint64_t>(own);
     d->compressed += static_cast<uint64_t>(comp);
     d->uncompressed += static_cast<uint64_t>(uncomp);
     if ((d->flags & kDirFlagUsedBreakdown) && headBorn) d->breakdown[kUsedByDataset] += static_cast<uint64_t>(used);
+    if ((d->flags & kDirFlagUsedBreakdown) && own != used) d->breakdown[kUsedByRefreserv] -= static_cast<uint64_t>(used - own);
     if (auto r = putDir(dirObj, *d); !r) return r;
-    int64_t delta = used;
+    int64_t delta = own;
     uint64_t parent = d->parent;
     uint64_t reservation = d->reservation;
     while (parent) {
@@ -747,6 +764,7 @@ Result<void> WritablePool::syncDataset(Dataset& d, uint64_t t) {
     if (!rec) return rec.error();
     d.prevSnapTxg = rec->prevSnapTxg;
     d.killedHeld.clear();
+    (void)m_writer->takeBorn();   // per-dataset feature triggers of this sync only
     auto nr = d.os->sync(t, *m_writer);
     if (!nr) return nr.error();
     auto acc = d.os->takeAccounting();   // born minus every killed block
@@ -785,13 +803,16 @@ Result<void> WritablePool::syncDataset(Dataset& d, uint64_t t) {
     rec->referenced += static_cast<uint64_t>(acc.used);
     rec->compressed += static_cast<uint64_t>(acc.compressed);
     rec->uncompressed += static_cast<uint64_t>(acc.uncompressed);
+    const uint64_t u0 = rec->unique;
     rec->unique += static_cast<uint64_t>(acc.used + held.used);
     if (auto r = putDs(d.dsObj, *rec); !r) return r;
     if (prevUnique) {
         prev.unique += prevUnique;
         if (auto r = putDs(rec->prevSnap, prev); !r) return r;
     }
-    if (auto r = chargeDirectory(d.dirObj, acc.used + held.used, acc.compressed + held.comp, acc.uncompressed + held.uncomp, true); !r)
+    if (auto r = activateBornFeatures(d); !r) return r;
+    if (auto r = chargeDirectory(d.dirObj, acc.used + held.used, acc.compressed + held.comp, acc.uncompressed + held.uncomp, true,
+                                 refreservationOf(d.dirObj), u0); !r)
         return r;
     if (toSnapshots.used) {
         auto dr = dir(d.dirObj);
@@ -873,7 +894,7 @@ Result<void> WritablePool::requireDatasetOpsSupported(const std::string& what, c
         if (!obj) continue;
         auto info = m_mos->info(obj);
         if (!info) return info.error();
-        if (info->type == 196)
+        if (info->type == 196 && !extendedObjectHandled(obj))
             return makeError(UZFS_ENOTSUP, what + ": extended DSL objects (per-dataset features) are not supported yet");
     }
     return {};
@@ -926,6 +947,7 @@ Result<void> WritablePool::commit(uint64_t txg, const format::BlockPointer& root
 }
 
 Result<void> WritablePool::exportPool() {
+    stopBackgroundWork();   // scrub and trim record their resume points
     std::lock_guard<std::mutex> lock(m_mutex);
     if (auto r = syncLocked(); !r) return r;
     m_state = 1;   // exported (S05 §7.1)
@@ -936,6 +958,7 @@ Result<void> WritablePool::exportPool() {
 }
 
 Result<void> WritablePool::destroyPool() {
+    stopBackgroundWork();
     std::lock_guard<std::mutex> lock(m_mutex);
     if (auto r = syncLocked(); !r) return r;
     m_state = 2;   // destroyed (S05 §7.1)
@@ -1018,6 +1041,7 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     if (auto r = syncLocked(); !r) return r;
     d->os.reset();
     const uint64_t t = m_openTxg;
+    if (auto r = logInternalLocked("destroy", " ", name, d->dsObj); !r) return r;   // history (S08 §3.6)
     auto h = ds(d->dsObj);
     if (!h) return h.error();
     auto e = dir(d->dirObj);
@@ -1026,9 +1050,16 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     std::vector<format::BlockPointer> blocks;
     if (auto r = collectTree(h->rootBp, blocks, h->prevSnapTxg); !r) return r;
     for (const auto& bp : blocks) m_writer->free(bp, t);
+    // A reservation of the directory is given back first (S20 §6.8).
+    if (e->reservation) {
+        if (auto r = setReservationField(d->dirObj, 0); !r) return r;
+        e = dir(d->dirObj);
+        if (!e) return e.error();
+    }
     // The directory's space leaves its ancestors (S16 §5.9.3 case A for every block).
     if (auto r = chargeDirectory(d->dirObj, -int64_t(e->used), -int64_t(e->compressed), -int64_t(e->uncompressed), true); !r)
         return r;
+    if (auto r = dropDatasetFeatures(d->dsObj); !r) return r;
     // S19 §5.7: unlink from the origin snapshot.
     auto o = ds(h->prevSnap);
     if (!o) return o.error();
@@ -1047,6 +1078,7 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     if (!parent) return parent.error();
     const std::string leaf = name.substr(name.rfind('/') + 1);
     if (auto r = zap::ZapWriter(*m_mos, parent->childMap).remove(leaf); !r) return r;
+    if (auto r = releaseExtendedDir(d->dirObj); !r) return r;
     if (auto r = m_mos->destroyObject(d->dirObj); !r) return r;
     m_datasets.erase(name);
     m_adminDirty = true;
@@ -1099,6 +1131,7 @@ Result<void> WritablePool::createSnapshots(const std::vector<std::string>& names
     std::set<std::string> heads;
     for (const auto& n : names) {
         if (auto r = snapshotCheck(n); !r) return r;
+        if (auto r = snapshotPropertyCheck(*findDataset(n.substr(0, n.find('@')))); !r) return r;
         Dataset* hd = findDataset(n.substr(0, n.find('@')));
         if (auto r = requireDatasetOpsSupported("zfs snapshot", {hd->dsObj, hd->dirObj}); !r) return r;
         if (!heads.insert(n.substr(0, n.find('@'))).second)
@@ -1120,6 +1153,7 @@ Result<void> WritablePool::snapshotApply(const std::string& name, uint64_t creat
     const uint64_t P = h->prevSnap, p = h->prevSnapTxg;
     auto sObj = m_mos->createObject(kTypeDslDataset, kMetaBlock, kTypeDslDataset, kDatasetRecordSize);
     if (!sObj) return sObj.error();
+    if (auto r = logInternalLocked("snapshot", " ", name, *sObj); !r) return r;   // S18 §6.10.9
     DatasetRecord s;
     s.directory = d->dirObj;
     s.prevSnap = P;
@@ -1138,6 +1172,8 @@ Result<void> WritablePool::snapshotApply(const std::string& name, uint64_t creat
     s.flags = h->flags;
     s.rootBp = h->rootBp;
     if (auto r = putDs(*sObj, s); !r) return r;
+    if (auto r = copyDatasetFeatures(d->dsObj, *sObj); !r) return r;   // S18 §6.10.10 (2)
+    const uint64_t uniqueBefore = h->unique;
     // H: a new deadlist (clone of the old one plus key p), previous snapshot S.
     auto ndl = Deadlist(*m_mos, h->deadlist, &m_empty).cloneUpTo(UINT64_MAX);
     if (!ndl) return ndl.error();
@@ -1148,7 +1184,10 @@ Result<void> WritablePool::snapshotApply(const std::string& name, uint64_t creat
     h->unique = 0;
     h->flags |= kDsFlagUniqueAccurate;
     if (auto r = putDs(d->dsObj, *h); !r) return r;
+    // S18 §6.10.6: min(unique, R) moves into breakdown[4].
+    if (auto r = refreservationUniqueChanged(d->dirObj, uniqueBefore, 0); !r) return r;
     if (auto r = zap::ZapWriter(*m_mos, h->snapMap).setUint64(snap, *sObj); !r) return r;
+    if (auto r = touchSnapshotsChanged(d->dirObj); !r) return r;
     // The previous snapshot (§6.10.5).
     if (P) {
         auto pr = ds(P);
@@ -1215,6 +1254,7 @@ Result<void> WritablePool::destroySnapshotDeferred(const std::string& name) {
     if (S->userHolds)
         if (auto r = zapForEach(S->userHolds, [&](const std::string&, uint64_t) { ++nholds; }); !r) return r;
     if (nholds == 0 && S->children <= 1) return destroySnapshotLocked(name);
+    if (auto r = logInternalLocked("defer_destroy", " ", name, d->dsObj); !r) return r;   // S18 §6.12.2
     S->flags |= kDsFlagDeferDestroy;
     if (auto r = putDs(d->dsObj, *S); !r) return r;
     m_adminDirty = true;
@@ -1239,6 +1279,9 @@ Result<void> WritablePool::hold(const std::string& snapshot, const std::string& 
         return makeError(UZFS_EEXIST, "tag '" + tag + "' is already held on " + snapshot);
     }
     if (auto r = zap::ZapWriter(*m_mos, S->userHolds).setUint64(tag, now()); !r) return r;
+    uint64_t refs = 0;
+    if (auto r = zapForEach(S->userHolds, [&](const std::string&, uint64_t) { ++refs; }); !r) return r;
+    if (auto r = logInternalLocked("hold", "tag=" + tag + " temp=0 refs=" + std::to_string(refs), snapshot, d->dsObj); !r) return r;
     m_adminDirty = true;
     return syncLocked();
 }
@@ -1255,6 +1298,7 @@ Result<void> WritablePool::release(const std::string& snapshot, const std::strin
     if (auto r = zap::ZapWriter(*m_mos, S->userHolds).remove(tag); !r) return r;
     uint64_t left = 0;
     if (auto r = zapForEach(S->userHolds, [&](const std::string&, uint64_t) { ++left; }); !r) return r;
+    if (auto r = logInternalLocked("release", "tag=" + tag + " refs=" + std::to_string(left), snapshot, d->dsObj); !r) return r;
     m_adminDirty = true;
     // A deferred destroy completes once the last hold is gone (§6.12.2).
     if (left == 0 && (S->flags & kDsFlagDeferDestroy) && S->children <= 1) {
@@ -1290,6 +1334,7 @@ Result<void> WritablePool::destroySnapshotLocked(const std::string& name) {
         if (holds) return makeError(UZFS_EBUSY, name + " has user holds");
     }
     const uint64_t sObj = d->dsObj, P = S->prevSnap, p = S->prevSnapTxg, c = S->creationTxg, N = S->nextSnap;
+    if (auto r = logInternalLocked("destroy", " ", name, sObj); !r) return r;   // S18 §6.12.3 step 1
     auto Dd = dir(S->directory);
     if (!Dd) return Dd.error();
     const uint64_t H = Dd->headDataset;
@@ -1376,14 +1421,18 @@ Result<void> WritablePool::destroySnapshotLocked(const std::string& name) {
             if (!x) return x.error();
             rp = x->referenced;
         }
+        const uint64_t uniqueBefore = h->unique;
         h->unique = h->referenced - (rp - uint64_t(hdr->used));
         if (auto r = putDs(H, *h); !r) return r;
+        if (auto r = refreservationUniqueChanged(S->directory, uniqueBefore, h->unique); !r) return r;   // S19 §5.6 step 9
     }
     // §6.12.3 steps 4 and 6.
     auto h = ds(H);
     if (!h) return h.error();
     const std::string snapName = name.substr(name.find('@') + 1);
     if (auto r = zap::ZapWriter(*m_mos, h->snapMap).remove(snapName); !r) return r;
+    if (auto r = touchSnapshotsChanged(S->directory); !r) return r;
+    if (auto r = dropDatasetFeatures(sObj); !r) return r;
     for (uint64_t obj : {S->nextClones, S->snapProps, S->userHolds, sObj})
         if (obj)
             if (auto r = m_mos->destroyObject(obj); !r) return r;
@@ -1408,6 +1457,8 @@ Result<void> WritablePool::rollback(const std::string& snapshot) {
     if (!S) return S.error();
     if (S->creationTxg < 4) return makeError(UZFS_EINVAL, "cannot roll back to " + snapshot);
     if (auto r = requireDatasetOpsSupported("zfs rollback", {d->dsObj, sd->dsObj, d->dirObj}); !r) return r;
+    if (auto r = rollbackPropertyCheck(*d, sd->dsObj); !r) return r;
+    const uint64_t uniqueBefore = h->unique;
     const uint64_t t = m_openTxg;
     d->os.reset();
     auto dr = dir(d->dirObj);
@@ -1441,7 +1492,9 @@ Result<void> WritablePool::rollback(const std::string& snapshot) {
         if (auto r = putDs(sd->dsObj, *S); !r) return r;
     }
     // D: used −= u (no refreservation); breakdown[0] −u +e; breakdown[1] −e.
-    if (auto r = chargeDirectory(d->dirObj, -released.used, -released.comp, -released.uncomp, true); !r) return r;
+    if (auto r = chargeDirectory(d->dirObj, -released.used, -released.comp, -released.uncomp, true,
+                                 refreservationOf(d->dirObj), uniqueBefore); !r) return r;
+    if (auto r = matchDatasetFeatures(d->dsObj, sd->dsObj); !r) return r;   // S18 §6.14.2
     if (e->used) {
         auto d2 = dir(d->dirObj);
         if (!d2) return d2.error();
@@ -1476,6 +1529,8 @@ Result<void> WritablePool::cloneSnapshot(const std::string& snapshot, const std:
     if (!eDir) return eDir.error();
     auto k = newDataset(*eDir, sd->dsObj, m_openTxg);
     if (!k) return k.error();
+    if (auto r = logInternalLocked("clone", "origin=" + snapshot + " (" + std::to_string(sd->dsObj) + ")", target, *k); !r)
+        return r;   // S18 §6.15
     auto entry = std::make_unique<Dataset>();
     entry->name = target;
     entry->dirObj = *eDir;
@@ -1571,6 +1626,9 @@ Result<std::vector<std::string>> WritablePool::checkInvariants() {
         return D->used;
     };
     if (auto r = walk(m_rootDir, m_name); !r) return r.error();
+    // Structure: child maps, snapshot maps, origins, clones ZAPs (S18 §7; rename_promote.cpp).
+    if (auto r = checkStructureInvariants(*this, bad); !r) return r.error();
+    propertyInvariants(bad);   // S20 §7 (property_writer.cpp)
     if (m_freeDir && m_freeBpobj) {
         auto fd = dir(m_freeDir);
         auto ft = bpobjTotals(m_freeBpobj);
@@ -1610,6 +1668,7 @@ Result<write::WritableObjectSet*> WritablePool::objsetFor(Dataset& d) {
     if (!os) return os.error();
     applyPolicy(**os, featureActive("hole_birth"));
     d.os = std::move(*os);
+    if (auto r = applyDatasetPolicy(d); !r) return r.error();   // S20 §6.15
     installKillHandler(d);
     return d.os.get();
 }
@@ -1648,6 +1707,8 @@ Result<void> WritablePool::createVolume(const std::string& name, uint64_t volsiz
     entry->objsetType = dmu::kObjsetTypeZvol;
     entry->os = std::move(*os);
     installKillHandler(*entry);
+    if (auto r = applyDatasetPolicy(*entry); !r) return r;   // S20 §6.15
+    if (auto r = logInternalLocked("create", " ", name, *h); !r) return r;   // S18 §6.6 step 9
     m_datasets[name] = std::move(entry);
     m_adminDirty = true;
     return syncLocked();
@@ -1668,7 +1729,7 @@ Result<std::unique_ptr<WritableVolume>> WritablePool::openVolume(const std::stri
     if (!z) return z.error();
     auto size = z->lookupUint64("size");
     if (!size) return makeError(UZFS_ECORRUPT, "volume has no size");
-    return std::unique_ptr<WritableVolume>(new WritableVolume(*this, name, d->dsObj, *size, info->dataBlockSize, readOnly));
+    return std::unique_ptr<WritableVolume>(new WritableVolume(*this, name, d->dsObj, *size, info->dataBlockSize, readOnly, d->serial));
 }
 
 Result<DatasetInfo> WritablePool::describe(Dataset& d) {
@@ -1723,10 +1784,11 @@ Result<std::vector<DatasetInfo>> WritablePool::datasets() {
 WritableVolume::~WritableVolume() = default;
 
 Result<void> WritableVolume::read(uint64_t offset, std::span<uint8_t> out) {
-    if (offset > m_size || out.size() > m_size - offset) return makeError(UZFS_EINVAL, "read past the end of the volume");
     std::lock_guard<std::mutex> lock(m_pool->m_mutex);
-    auto* d = m_pool->findDataset(m_name);
+    auto* d = m_pool->resolveHandle(m_name, m_serial);
     if (!d) return makeError(UZFS_ENOENT, "volume is gone");
+    if (d->volsize) m_size = d->volsize;   // after zfs set volsize
+    if (offset > m_size || out.size() > m_size - offset) return makeError(UZFS_EINVAL, "read past the end of the volume");
     auto os = m_pool->objsetFor(*d);
     if (!os) return os.error();
     auto info = (*os)->info(1);
@@ -1740,15 +1802,17 @@ Result<void> WritableVolume::read(uint64_t offset, std::span<uint8_t> out) {
 
 Result<void> WritableVolume::write(uint64_t offset, std::span<const uint8_t> data) {
     if (m_readOnly) return makeError(UZFS_EROFS, "volume is open read-only");
-    if (offset > m_size || data.size() > m_size - offset) return makeError(UZFS_EINVAL, "write past the end of the volume");
     std::lock_guard<std::mutex> lock(m_pool->m_mutex);
-    auto* d = m_pool->findDataset(m_name);
+    auto* d = m_pool->resolveHandle(m_name, m_serial);
     if (!d) return makeError(UZFS_ENOENT, "volume is gone");
+    if (d->volsize) m_size = d->volsize;   // after zfs set volsize
+    if (offset > m_size || data.size() > m_size - offset) return makeError(UZFS_EINVAL, "write past the end of the volume");
     auto os = m_pool->objsetFor(*d);
     if (!os) return os.error();
     // S13 §4.9: ordinary writes stop when only the slop would be left.  The
     // unsynced data counts as taken (a rewrite may need new blocks too).
-    if (m_pool->availableBytes() < d->pendingBytes + data.size())
+    // The dataset's own room counts quotas and its refreservation (S20 §6.10).
+    if (m_pool->writeRoom(*d) < d->pendingBytes + data.size())
         return makeError(UZFS_ENOSPC, "out of space");
     if (auto r = (*os)->write(1, offset, data); !r) return r;
     d->pendingBytes += data.size();

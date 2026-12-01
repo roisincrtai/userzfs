@@ -154,6 +154,11 @@ void writeVdev(Json& j, const vdev::Vdev& v) {
 
 } // namespace
 
+// Handles for the other API files (scan_api.cpp).
+dsl::WritablePool* uzfsPoolWriter(uzfs_pool_t* p) { return p ? p->writer.get() : nullptr; }
+dsl::PoolView* uzfsPoolView(uzfs_pool_t* p) { return p ? p->view.get() : nullptr; }
+std::mutex* uzfsPoolMutex(uzfs_pool_t* p) { return p ? &p->mu : nullptr; }
+
 extern "C" {
 
 int uzfs_pool_scan(const char* const* specs, size_t nspecs, char** out_json) {
@@ -366,6 +371,20 @@ int uzfs_clone(uzfs_pool_t* pool, const char* snapshot, const char* target) {
     if (!snapshot || !target) return uzfsFail(UZFS_EINVAL, "snapshot and target are required");
     return writerOp(pool, "cloned", [&](dsl::WritablePool& w) { return w.cloneSnapshot(snapshot, target); },
                     std::string(snapshot) + " to " + target);
+}
+
+int uzfs_rename(uzfs_pool_t* pool, const char* from, const char* to, int recursive) {
+    if (!from || !to) return uzfsFail(UZFS_EINVAL, "old and new names are required");
+    const bool snap = std::string(from).find('@') != std::string::npos;
+    if (recursive && !snap) return uzfsFail(UZFS_EINVAL, "recursive rename applies to snapshots only");
+    return writerOp(pool, "renamed", [&](dsl::WritablePool& w) {
+        return snap ? w.renameSnapshot(from, to, recursive != 0) : w.renameDataset(from, to);
+    }, std::string(from) + " to " + to + (recursive ? " (recursive)" : ""));
+}
+
+int uzfs_promote(uzfs_pool_t* pool, const char* clone) {
+    if (!clone) return uzfsFail(UZFS_EINVAL, "clone missing");
+    return writerOp(pool, "promoted", [&](dsl::WritablePool& w) { return w.promote(clone); }, clone);
 }
 
 int uzfs_pool_sync(uzfs_pool_t* pool) {

@@ -2,6 +2,7 @@
 
 #include "daemon.h"
 
+#include "bonjour.h"
 #include "control_protocol.h"
 #include "iscsi_service.h"
 #include "logger.h"
@@ -43,7 +44,7 @@ void libLog(int level, const char* subsystem, const char* message, void*) {
 }
 
 Value notImplemented(const std::string& what) {
-    return control::makeError(what + ": not implemented yet (the pool engine is under construction)",
+    return control::makeError(what + ": not supported by this version of userzfs",
                               UZFS_ENOTSUP);
 }
 
@@ -94,14 +95,61 @@ bool Daemon::start(int controlFd) {
     m_nbd = std::make_unique<nbd::NbdService>(sink);
     if (!m_nbd->start(m_config.nbd))
         logError("nbd", "NBD service did not start: " + m_nbd->status().error);
+    // SMB shares of filesystem datasets open through the filesystem engine
+    // once it exists; "mem:" shares are served by smbfs itself.
+    m_config.smb.openVfs = [](const smb::ShareSpec&, std::string& err) -> std::shared_ptr<smb::Vfs> {
+        err = "filesystem datasets are not available yet";
+        return nullptr;
+    };
     m_smb = std::make_unique<smb::SmbService>(sink);
-    m_smb->start(m_config.smb);
+    if (!m_smb->start(m_config.smb))
+        logError("smb", "SMB service did not start: " + m_smb->status().error);
+    advertise();
 
     m_control.start(controlFd, [this](const Value& req) { return handle(req); });
     logInfo("daemon", "userzfsd " + std::string(uzfs_version()) + " ready (pid " +
                           std::to_string(::getpid()) + ", control socket " +
                           m_config.daemon.controlSocket + ")");
     return true;
+}
+
+void Daemon::advertise() {
+    auto& adv = bonjour::shared();
+    adv.withdrawAll();
+    if (m_iscsi && m_config.iscsi.bonjour) {
+        auto s = m_iscsi->status();
+        if (s.running)
+            for (const auto& t : s.targets) {
+                bool chap = false;
+                for (const auto& spec : m_config.iscsi.targets) if (spec.iqn == t.iqn) chap = spec.chapRequired;
+                bonjour::Service svc{"_iscsi._tcp", t.alias.empty() ? t.iqn : t.alias, s.port,
+                                     {{"version", "1"}, {"iqn", t.iqn}, {"tpgt", "1"}, {"auth", chap ? "chap" : "none"}}};
+                svc.localOnly = bonjour::isLoopback(m_config.iscsi.address);
+                adv.publish("iscsi:" + t.iqn, svc);
+            }
+    }
+    if (m_nbd && m_config.nbd.bonjour) {
+        auto s = m_nbd->status();
+        if (s.running) {
+            std::string names;
+            for (const auto& e : s.exports) names += (names.empty() ? "" : ",") + e.name;
+            bonjour::Service svc{"_nbd._tcp", m_config.smb.serverName, s.port, {{"version", "1"}, {"exports", names}}};
+            svc.localOnly = bonjour::isLoopback(m_config.nbd.address);
+            adv.publish("nbd", svc);
+        }
+    }
+    if (m_smb && m_config.smb.bonjour) {
+        auto s = m_smb->status();
+        if (s.running) {
+            const bool local = bonjour::isLoopback(m_config.smb.address);
+            bonjour::Service svc{"_smb._tcp", m_config.smb.serverName, s.port, {}};
+            svc.localOnly = local;
+            adv.publish("smb", svc);
+            bonjour::Service dev{"_device-info._tcp", m_config.smb.serverName, 0, {{"model", "RackMac"}}};
+            dev.localOnly = local;
+            adv.publish("smb-device", dev);
+        }
+    }
 }
 
 void Daemon::waitForStop() {
@@ -122,6 +170,7 @@ void Daemon::requestStop(const std::string& reason) {
 
 void Daemon::stop() {
     m_control.stop();
+    bonjour::shared().withdrawAll();
     if (m_smb) {
         m_smb->stop();
         m_smb.reset();
@@ -195,7 +244,7 @@ Value Daemon::cmdStatus() const {
     r.set("config", m_config.path);
     r.set("control_socket", m_config.daemon.controlSocket);
     r.set("log_level", Logger::levelName(Logger::instance().level()));
-    r.set("engine", m_engineUp ? "running (read-only import)" : "down");
+    r.set("engine", m_engineUp ? "running" : "down");
 
     Value pools = Value::array();
     for (const PoolSection& p : m_config.pools) {
@@ -204,8 +253,16 @@ Value Daemon::cmdStatus() const {
         pv.set("devices", static_cast<long long>(p.devices.size()));
         pv.set("device_status", poolDevices(p));
         Value info = m_pools ? m_pools->info(p.name) : Value();
-        pv.set("state", !info.isNull() ? "imported read-only, " + info.get("state").asString()
-                        : p.import ? "not imported" : "import disabled");
+        std::string state;
+        if (!info.isNull())
+            state = std::string(info.get("readonly").asBool() ? "imported read-only, " : "imported, ") + info.get("state").asString();
+        else if (!p.import)
+            state = "import disabled";
+        else {
+            std::string why = m_pools ? m_pools->importError(p.name) : std::string();
+            state = why.empty() ? "not imported" : "not imported: " + why;
+        }
+        pv.set("state", state);
         pools.push(pv);
     }
     r.set("pools", pools);
@@ -234,6 +291,19 @@ Value Daemon::cmdStatus() const {
     if (!ss.error.empty()) sv.set("error", ss.error);
     sv.set("shares", static_cast<long long>(ss.shares.size()));
     services.set("smb", sv);
+    Value bj = Value::array();
+    for (const auto& reg : bonjour::shared().registrations()) {
+        Value b = Value::object();
+        b.set("id", reg.id);
+        b.set("type", reg.service.type);
+        b.set("name", reg.service.name);
+        b.set("port", static_cast<long long>(reg.service.port));
+        b.set("registered", reg.registered);
+        if (!reg.error.empty()) b.set("error", reg.error);
+        bj.push(b);
+    }
+    services.set("bonjour", bj);
+    services.set("bonjour_available", bonjour::Advertiser::available());
     r.set("services", services);
     return r;
 }
@@ -244,7 +314,10 @@ Value Daemon::cmdZpool(const std::string& sub, const Value& args) {
     std::vector<std::string> argv;
     for (const Value& a : args.get("argv").items()) argv.push_back(a.asString());
     if (m_pools)
-        if (auto r = m_pools->zpool(sub == "iostat" ? "list" : sub, argv)) return *r;
+        if (auto r = m_pools->zpool(sub == "iostat" ? "list" : sub, argv)) {
+            m_pools->logHistory("zpool", sub, argv, *r);   // command record (S08 §3.6)
+            return *r;
+        }
     return notImplemented("zpool " + sub);
 }
 
@@ -254,7 +327,10 @@ Value Daemon::cmdZfs(const std::string& sub, const Value& args) {
     std::vector<std::string> argv;
     for (const Value& a : args.get("argv").items()) argv.push_back(a.asString());
     if (m_pools)
-        if (auto r = m_pools->zfs(sub, argv)) return *r;
+        if (auto r = m_pools->zfs(sub, argv)) {
+            m_pools->logHistory("zfs", sub, argv, *r);
+            return *r;
+        }
     return notImplemented("zfs " + sub);
 }
 
@@ -310,6 +386,10 @@ Value Daemon::cmdSmbStatus() const {
     r.set("address", s.address);
     r.set("port", static_cast<long long>(s.port));
     if (!s.error.empty()) r.set("error", s.error);
+    r.set("connections", static_cast<long long>(s.connections));
+    r.set("sessions", static_cast<long long>(s.sessions));
+    r.set("bytes_read", static_cast<long long>(s.bytesRead));
+    r.set("bytes_written", static_cast<long long>(s.bytesWritten));
     Value shares = Value::array();
     for (const auto& sh : s.shares) {
         Value v = Value::object();
@@ -578,10 +658,17 @@ Value Daemon::cmdStats() const {
         objects["pools"].add(io);
     }
     objects["pools"];
-    for (const auto& sh : m_config.smb.shares) objects["share:" + sh.name];  // no SMB I/O yet
+    Io smbTotal;
+    auto smbs = m_smb ? m_smb->status() : smb::SmbServiceStatus{};
+    smbTotal.add(smbs.readOps, smbs.writeOps, smbs.bytesRead, smbs.bytesWritten);
+    for (const auto& sh : smbs.shares) {
+        Io io;
+        io.add(sh.readOps, sh.writeOps, sh.bytesRead, sh.bytesWritten);
+        objects["share:" + sh.name].add(io);
+    }
     objects["service:iscsi"] = iscsiTotal;
     objects["service:nbd"] = nbdTotal;
-    objects["service:smb"];
+    objects["service:smb"] = smbTotal;
     r.set("iscsi", iscsiTotal.json());
     r.set("nbd", nbdTotal.json());
     r.set("devices", devTotal.json());

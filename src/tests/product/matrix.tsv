@@ -29,32 +29,32 @@ ZPOO-003	zpool	import with missing devices (degraded)	M1	golden.sh
 ZPOO-004	zpool	list (-H, -p, -o, -v, -L, -P)	M1	golden.sh
 ZPOO-005	zpool	status (-v, -x, -P, -D, -t, -s, -e, -i, -g, -L)	M1	golden.sh
 ZPOO-006	zpool	get (all pool properties, -H, -p, -o)	M1	golden.sh
-ZPOO-007	zpool	history (-i, -l)	M1	-
+ZPOO-007	zpool	history (-i, -l)	M1	scrub.sh
 ZPOO-008	zpool	version	M1	-
 ZPOO-009	zpool	create: single-device pools (files, raw disks)	M3	write.sh
 ZPOO-010	zpool	create -o/-O properties, -m, -R, -t, -n	M3	-
 ZPOO-011	zpool	create mirror (2-way, 3-way)	M3	write.sh
 ZPOO-012	zpool	destroy (-f)	M3	write.sh
 ZPOO-013	zpool	export (-f) and re-import	M3	write.sh
-ZPOO-014	zpool	set (writable pool properties)	M3	-
+ZPOO-014	zpool	set (writable pool properties)	M3	props.sh
 ZPOO-015	zpool	add (data vdevs, -n, -f)	M3	-
 ZPOO-016	zpool	attach/detach (mirror growth and shrink)	M3	-
 ZPOO-017	zpool	sync	M3	write.sh
 ZPOO-018	zpool	iostat (-v, -l, -q, -r, -w, intervals)	M3	-
-ZPOO-019	zpool	events (-v, -f, -c)	M3	-
+ZPOO-019	zpool	events (-v, -f, -c)	M3	scrub.sh
 ZPOO-020	zpool	labelclear	M3	-
 ZPOO-021	zpool	reguid	M3	-
-ZPOO-022	zpool	wait	M3	-
+ZPOO-022	zpool	wait	M3	scrub.sh
 ZPOO-023	zpool	add log devices (single, mirror); remove log device	M4	-
 ZPOO-024	zpool	import -m (missing log device)	M4	-
 ZPOO-025	zpool	import -F / -X (rewind)	M4	-
 ZPOO-026	zpool	create raidz1, raidz2, raidz3	M9	write.sh
 ZPOO-027	zpool	replace (same device, new device)	M9	-
 ZPOO-028	zpool	online/offline (-t, -f), online -e (expand)	M9	-
-ZPOO-029	zpool	clear (errors, -F)	M9	-
-ZPOO-030	zpool	scrub (start, -p pause, -s stop, -e error scrub)	M9	-
+ZPOO-029	zpool	clear (errors, -F)	M9	scrub.sh
+ZPOO-030	zpool	scrub (start, -p pause, -s stop, -e error scrub)	M9	scrub.sh
 ZPOO-031	zpool	resilver (restart) and resilver_defer	M9	-
-ZPOO-032	zpool	trim (-d, -r, -s, -c, -w) and autotrim	M9	-
+ZPOO-032	zpool	trim (-d, -r, -s, -c, -w) and autotrim	M9	scrub.sh
 ZPOO-033	zpool	initialize (-c, -s, -u, -w)	M9	-
 ZPOO-034	zpool	spares: add, automatic activation, detach	M9	-
 ZPOO-035	zpool	autoreplace and autoexpand	M9	-
@@ -77,17 +77,17 @@ ZFS-002	zfs	get (-r, -d, -H, -p, -o, -s, all properties)	M1	golden.sh
 ZFS-003	zfs	version	M1	-
 ZFS-004	zfs	create -V (thick), -s (sparse), -b volblocksize, -o properties, -p	M3	write.sh
 ZFS-005	zfs	destroy (-f, -n, -v, -p)	M3	write.sh
-ZFS-006	zfs	set/inherit (volume properties)	M3	-
+ZFS-006	zfs	set/inherit (volume properties)	M3	props.sh
 ZFS-007	zfs	snapshot (-r, -o, multiple names atomically)	M6	write.sh
 ZFS-008	zfs	rollback (-r, -R, -f)	M6	write.sh
 ZFS-009	zfs	clone (-p, -o)	M6	write.sh
-ZFS-010	zfs	promote	M6	-
-ZFS-011	zfs	rename (-r, -p, -f, -u; snapshots)	M6	-
+ZFS-010	zfs	promote	M6	rename.sh
+ZFS-011	zfs	rename (-r, -p, -f, -u; snapshots)	M6	rename.sh
 ZFS-012	zfs	destroy -r, -R, -d (deferred), snapshot ranges (%)	M6	-
 ZFS-013	zfs	bookmark (from snapshot, from bookmark)	M6	-
 ZFS-014	zfs	hold/holds/release (-r)	M6	write.sh
 ZFS-015	zfs	set/inherit (-r, -S received) for all dataset properties	M6	-
-ZFS-016	zfs	user properties (module:name)	M6	-
+ZFS-016	zfs	user properties (module:name)	M6	props.sh
 ZFS-017	zfs	diff (-F, -H, -t, -h)	M6	-
 ZFS-018	zfs	wait (-t deleteq)	M6	-
 ZFS-019	zfs	create (filesystems), -o casesensitivity/normalization/utf8only	M7	-
@@ -181,14 +181,14 @@ INTE-010	integrity	compression=zstd levels 1..19 and fast levels	M12	-
 INTE-011	integrity	dedup=on/verify/sha256 etc., dedup table quota	M12	-
 PROP-001	property	dataset property recordsize: set, inherit, effect	M6	-
 PROP-002	property	dataset property volblocksize: set, inherit, effect	M6	-
-PROP-003	property	dataset property volsize: set, inherit, effect	M6	-
-PROP-004	property	dataset property quota: set, inherit, effect	M6	-
-PROP-005	property	dataset property refquota: set, inherit, effect	M6	-
-PROP-006	property	dataset property reservation: set, inherit, effect	M6	-
-PROP-007	property	dataset property refreservation: set, inherit, effect	M6	-
-PROP-008	property	dataset property compression: set, inherit, effect	M6	-
-PROP-009	property	dataset property checksum: set, inherit, effect	M6	-
-PROP-010	property	dataset property copies: set, inherit, effect	M6	-
+PROP-003	property	dataset property volsize: set, inherit, effect	M6	props.sh
+PROP-004	property	dataset property quota: set, inherit, effect	M6	props.sh
+PROP-005	property	dataset property refquota: set, inherit, effect	M6	props.sh
+PROP-006	property	dataset property reservation: set, inherit, effect	M6	props.sh
+PROP-007	property	dataset property refreservation: set, inherit, effect	M6	props.sh
+PROP-008	property	dataset property compression: set, inherit, effect	M6	props.sh
+PROP-009	property	dataset property checksum: set, inherit, effect	M6	props.sh
+PROP-010	property	dataset property copies: set, inherit, effect	M6	props.sh
 PROP-011	property	dataset property dedup: set, inherit, effect	M6	-
 PROP-012	property	dataset property sync: set, inherit, effect	M6	-
 PROP-013	property	dataset property logbias: set, inherit, effect	M6	-
@@ -216,7 +216,7 @@ PROP-034	property	dataset property keyformat: set, inherit, effect	M6	-
 PROP-035	property	dataset property keylocation: set, inherit, effect	M6	-
 PROP-036	property	dataset property pbkdf2iters: set, inherit, effect	M6	-
 PROP-037	property	dataset property special_small_blocks: set, inherit, effect	M6	-
-PROP-038	property	dataset property redundant_metadata: set, inherit, effect	M6	-
+PROP-038	property	dataset property redundant_metadata: set, inherit, effect	M6	props.sh
 PROP-039	property	dataset property dnodesize: set, inherit, effect	M6	-
 PROP-040	property	dataset property filesystem_limit: set, inherit, effect	M6	-
 PROP-041	property	dataset property snapshot_limit: set, inherit, effect	M6	-
@@ -235,14 +235,14 @@ PROP-053	property	dataset property vscan: set, inherit, effect	M7	-
 PROP-054	property	dataset property nbmand: set, inherit, effect	M7	-
 PROP-055	property	dataset property sharesmb: set, inherit, effect	M7	-
 PROP-056	property	dataset property sharenfs: set, inherit, effect	M6	-
-PROP-057	property	read-only dataset properties (used, referenced, written, logicalused, compressratio, usedby*, creation, guid, createtxg, origin, clones, ...)	M6	-
+PROP-057	property	read-only dataset properties (used, referenced, written, logicalused, compressratio, usedby*, creation, guid, createtxg, origin, clones, ...)	M6	props.sh
 PROP-058	property	pool property ashift: set, effect	M3	-
 PROP-059	property	pool property autoexpand: set, effect	M9	-
 PROP-060	property	pool property autoreplace: set, effect	M9	-
 PROP-061	property	pool property autotrim: set, effect	M9	-
-PROP-062	property	pool property bootfs: set, effect	M3	-
-PROP-063	property	pool property cachefile: set, effect	M3	-
-PROP-064	property	pool property comment: set, effect	M3	-
+PROP-062	property	pool property bootfs: set, effect	M3	props.sh
+PROP-063	property	pool property cachefile: set, effect	M3	props.sh
+PROP-064	property	pool property comment: set, effect	M3	props.sh
 PROP-065	property	pool property compatibility: set, effect	M3	-
 PROP-066	property	pool property delegation: set, effect	M3	-
 PROP-067	property	pool property failmode: set, effect	M9	-
@@ -251,7 +251,7 @@ PROP-069	property	pool property multihost: set, effect	M14	-
 PROP-070	property	pool property readonly: set, effect	M3	-
 PROP-071	property	pool property altroot: set, effect	M3	-
 PROP-072	property	pool property dedup_table_quota: set, effect	M12	-
-PROP-073	property	read-only pool properties (size, free, allocated, capacity, health, guid, load_guid, fragmentation, expandsize, freeing, leaked, checkpoint, bcloneused, bclonesaved, dedupratio, ...)	M3	-
+PROP-073	property	read-only pool properties (size, free, allocated, capacity, health, guid, load_guid, fragmentation, expandsize, freeing, leaked, checkpoint, bcloneused, bclonesaved, dedupratio, ...)	M3	props.sh
 FILE-001	filesystem	files: create, read, write, append, truncate, sparse files, SEEK_DATA/SEEK_HOLE	M7	-
 FILE-002	filesystem	large files and recordsize changes	M7	-
 FILE-003	filesystem	directories: create, remove, large directories (fat ZAP), readdir cookies	M7	-
@@ -270,16 +270,16 @@ FILE-015	filesystem	.zfs/snapshot browsing	M7	-
 FILE-016	filesystem	random-operation stress (fsx-style) with verification	M7	-
 FILE-017	filesystem	POSIX conformance suite (black box)	M7	-
 FILE-018	filesystem	interop: trees written by userzfs match on Linux and FreeBSD and the reverse	M7	-
-SMB-001	smb	negotiate SMB 2.0.2, 2.1, 3.0, 3.0.2, 3.1.1	M8	-
-SMB-002	smb	NTLMv2 + SPNEGO authentication, guest/anonymous policy	M8	-
-SMB-003	smb	signing: HMAC-SHA256, AES-CMAC, AES-GMAC; pre-auth integrity	M8	-
+SMB-001	smb	negotiate SMB 2.0.2, 2.1, 3.0, 3.0.2, 3.1.1	M8	smb.sh
+SMB-002	smb	NTLMv2 + SPNEGO authentication, guest/anonymous policy	M8	smb.sh
+SMB-003	smb	signing: HMAC-SHA256, AES-CMAC, AES-GMAC; pre-auth integrity	M8	smb.sh
 SMB-004	smb	encryption: AES-128/256-CCM/GCM, per share and per session	M8	-
-SMB-005	smb	create/read/write/flush/close, all information classes, directory enumeration	M8	-
+SMB-005	smb	create/read/write/flush/close, all information classes, directory enumeration	M8	smb.sh
 SMB-006	smb	oplocks and leases with breaks, directory leases	M8	-
-SMB-007	smb	byte-range locks	M8	-
-SMB-008	smb	change notify	M8	-
+SMB-007	smb	byte-range locks	M8	smb.sh
+SMB-008	smb	change notify	M8	smb.sh
 SMB-009	smb	durable handles v1/v2 reconnect	M8	-
-SMB-010	smb	IPC$: srvsvc share enumeration, wkssvc	M8	-
+SMB-010	smb	IPC$: srvsvc share enumeration, wkssvc	M8	smb.sh
 SMB-011	smb	security descriptors ↔ NFSv4 ACL round trip	M8	-
 SMB-012	smb	clients: Windows, macOS, Linux	M8	-
 SMB-013	smb	SMB1 (NT LM 0.12) and multi-protocol negotiate	M11	-
@@ -290,12 +290,17 @@ SMB-017	smb	SMB Direct (RDMA)	M11	-
 SMB-018	smb	SMB over QUIC	M11	-
 SMB-019	smb	persistent handles, witness	M11	-
 SMB-020	smb	DFS referrals	M11	-
-SMB-021	smb	alternate data streams	M11	-
+SMB-021	smb	alternate data streams	M11	smb.sh
 SMB-022	smb	Previous Versions from snapshots	M11	-
 SMB-023	smb	SMB3 POSIX extensions	M11	-
 SMB-024	smb	NetBIOS session service	M11	-
 SMB-025	smb	mDNS and WS-Discovery advertisement	M11	-
 SMB-026	smb	server-side copy (copychunk, duplicate extents) through block cloning	M12	-
+SMB-027	smb	SMB2/3 server: shares from Vfs factories, in-memory filesystems (mem:NAME), share status and I/O counters	M8	smb.sh
+SMB-028	smb	encryption required by policy (per session): AES-128/256-CCM/GCM, unencrypted dialects refused	M8	smb.sh
+SMB-029	smb	server-side copy (FSCTL_SRV_COPYCHUNK, COPYCHUNK_WRITE) through the filesystem interface	M8	smb.sh
+SMB-030	smb	SMB1 NEGOTIATE carrying SMB2 dialects answered with SMB2 (multi-protocol upgrade)	M8	smb.sh
+SMB-031	smb	security descriptors: query and set owner, group and DACL through the filesystem interface	M8	smb.sh
 INTP-001	interop	read pools from OpenZFS 2.1, 2.2, 2.3, 2.4 on Linux and FreeBSD	M1	golden.sh
 INTE-002	interop	pools written by userzfs pass zdb -bcc and scrub on OpenZFS	M3	-
 INTE-003	interop	pools exchanged in both directions after mixed workloads	M3	-

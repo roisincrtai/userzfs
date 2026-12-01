@@ -416,6 +416,7 @@ public:
     }
 
     Result<std::array<format::Dva, 3>> allocate(uint64_t psize, int copies, uint64_t txg) override;
+    Result<std::array<format::Dva, 3>> allocateLocked(uint64_t psize, int copies, uint64_t txg);
     void free(const format::Dva& dva, uint64_t txg, bool immediate) override;
     Result<bool> syncTxg(uint64_t txg, write::ObjectWriter& mos) override;
 
@@ -424,19 +425,90 @@ public:
         // Frees of txg f become allocatable from f + 3 (S16 §5.5.2): once
         // txg t has committed, the next txg is t + 1, so f ≤ t − 2 is released.
         while (!m_deferred.empty() && m_deferred.begin()->first + 2 <= txg) {
+            const uint64_t freedIn = m_deferred.begin()->first;
             for (const auto& d : m_deferred.begin()->second) {
-                TopLevel& t = m_tops[d.top];
-                Metaslab& ms = t.ms[d.start >> t.shift];
-                // Only what is still unallocated returns (defensive; nothing
-                // can have allocated a deferred range).
-                RangeSet back;
-                back.add(d.start, d.end);
-                for (const auto& [s, e] : ms.allocated.intersection(d.start, d.end).ranges()) back.remove(s, e);
-                for (const auto& [s, e] : back.ranges()) ms.free.add(s, e);
-                m_deferredBytes -= d.end - d.start;
+                // A scan's reuse hold keeps what it may still read (S22 §5.6 rule 6).
+                if (m_holdOn && freedIn > m_holdAfter) {
+                    m_held.push_back(d);
+                    continue;
+                }
+                releaseRange(d);
             }
             m_deferred.erase(m_deferred.begin());
         }
+    }
+
+    // ---- scan and trim support ----
+    void setReuseHold(uint64_t afterTxg) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        releaseHeldLocked();
+        m_holdOn = true;
+        m_holdAfter = afterTxg;
+    }
+    void releaseReuseHold() override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        releaseHeldLocked();
+    }
+    bool reuseHoldActive() const override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_holdOn;
+    }
+    std::vector<MetaslabExtent> metaslabExtents(uint32_t id) const override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<MetaslabExtent> out;
+        const TopLevel* t = find(id);
+        if (!t) return out;
+        for (const auto& ms : t->ms) out.push_back({ms.start, ms.size, ms.smObject != 0, ms.free.bytes()});
+        return out;
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> takeFreeRanges(uint32_t id, uint64_t k) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<std::pair<uint64_t, uint64_t>> out;
+        auto it = m_index.find(id);
+        if (it == m_index.end() || k >= m_tops[it->second].ms.size()) return out;
+        Metaslab& ms = m_tops[it->second].ms[k];
+        for (const auto& [s, e] : ms.free.ranges()) out.emplace_back(s, e);
+        ms.free.clear();
+        return out;
+    }
+    void returnFreeRanges(uint32_t id, const std::vector<std::pair<uint64_t, uint64_t>>& ranges) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_index.find(id);
+        if (it == m_index.end()) return;
+        TopLevel& t = m_tops[it->second];
+        for (const auto& [s, e] : ranges) {
+            if (s >= e || (s >> t.shift) >= t.ms.size()) continue;
+            Metaslab& ms = t.ms[s >> t.shift];
+            RangeSet back;
+            back.add(s, e);
+            for (const auto& [a, b] : ms.allocated.intersection(s, e).ranges()) back.remove(a, b);
+            for (const auto& [a, b] : back.ranges()) ms.free.add(a, b);
+        }
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> takeFreeSubrange(uint32_t id, uint64_t start, uint64_t end) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<std::pair<uint64_t, uint64_t>> out;
+        auto it = m_index.find(id);
+        if (it == m_index.end() || start >= end) return out;
+        TopLevel& t = m_tops[it->second];
+        for (uint64_t k = start >> t.shift; k < t.ms.size() && (k << t.shift) < end; ++k) {
+            Metaslab& ms = t.ms[k];
+            const RangeSet part = ms.free.intersection(std::max(start, ms.start), std::min(end, ms.start + ms.size));
+            for (const auto& [s, e] : part.ranges()) {
+                out.emplace_back(s, e);
+                ms.free.remove(s, e);
+            }
+        }
+        return out;
+    }
+    void setCollectReleased(bool on) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_collect = on;
+        if (!on) m_released.clear();
+    }
+    std::vector<ReleasedRange> takeReleased() override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return std::exchange(m_released, {});
     }
 
     bool hasDeferred() const override {
@@ -556,6 +628,27 @@ private:
         return UINT64_MAX;
     }
 
+    // A deferred range becomes allocatable (what is still unallocated of it).
+    void releaseRange(const DeferredRange& d) {
+        TopLevel& t = m_tops[d.top];
+        Metaslab& ms = t.ms[d.start >> t.shift];
+        // Only what is still unallocated returns (defensive; nothing can
+        // have allocated a deferred range).
+        RangeSet back;
+        back.add(d.start, d.end);
+        for (const auto& [s, e] : ms.allocated.intersection(d.start, d.end).ranges()) back.remove(s, e);
+        for (const auto& [s, e] : back.ranges()) {
+            ms.free.add(s, e);
+            if (m_collect && m_released.size() < kMaxReleased) m_released.push_back({t.id, s, e});
+        }
+        m_deferredBytes -= d.end - d.start;
+    }
+    void releaseHeldLocked() {
+        for (const auto& d : m_held) releaseRange(d);
+        m_held.clear();
+        m_holdOn = false;
+    }
+
     void refuse(std::string why) {
         ++m_refused;
         m_lastRefusal = std::move(why);
@@ -574,7 +667,15 @@ private:
     std::map<uint32_t, size_t> m_index;   // vdev id -> m_tops index
     size_t m_rotor = 0;
     std::map<uint64_t, std::vector<DeferredRange>> m_deferred;   // freeing txg -> ranges
-    uint64_t m_deferredBytes = 0;
+    uint64_t m_deferredBytes = 0;   // includes m_held
+    // Reuse hold of a scan (setReuseHold): ranges whose deferral ended while held.
+    bool m_holdOn = false;
+    uint64_t m_holdAfter = 0;
+    std::vector<DeferredRange> m_held;
+    // Automatic trim (setCollectReleased).
+    static constexpr size_t kMaxReleased = 1 << 20;
+    bool m_collect = false;
+    std::vector<ReleasedRange> m_released;
     uint64_t m_syncTxg = 0, m_syncPass = 0;
     uint64_t m_refused = 0;
     std::string m_lastRefusal;
@@ -589,10 +690,21 @@ private:
     int64_t m_histogramDelta = 0;   // S14 §4.9, see takeHistogramRefcountDelta()
 };
 
-Result<std::array<format::Dva, 3>> Manager::allocate(uint64_t psize, int copies, uint64_t) {
+Result<std::array<format::Dva, 3>> Manager::allocate(uint64_t psize, int copies, uint64_t txg) {
     if (copies < 1 || copies > 3) return makeError(UZFS_EINVAL, "copies must be 1–3");
     if (psize == 0) return makeError(UZFS_EINVAL, "empty block");
     std::lock_guard<std::mutex> lock(m_mutex);
+    auto r = allocateLocked(psize, copies, txg);
+    if (!r && r.error().code == UZFS_ENOSPC && !m_held.empty()) {
+        // The space a scan holds goes back to the allocator; the scan notices
+        // (reuseHoldActive) and starts over.
+        releaseHeldLocked();
+        r = allocateLocked(psize, copies, txg);
+    }
+    return r;
+}
+
+Result<std::array<format::Dva, 3>> Manager::allocateLocked(uint64_t psize, int copies, uint64_t) {
     std::array<format::Dva, 3> out{};
     std::set<size_t> usedTops;
     std::map<size_t, std::set<size_t>> usedMs;

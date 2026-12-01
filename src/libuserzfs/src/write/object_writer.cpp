@@ -148,6 +148,7 @@ public:
     Result<dmu::DnodeInfo> info(uint64_t object) override;
     ByteOrder order() const override { return m_order; }
     Result<void> setBlockSize(uint64_t object, uint32_t dataBlockSize) override;
+    Result<void> setObjectType(uint64_t object, uint8_t type) override;
 
     // WritableObjectSet
     bool dirty() const override { return m_rootDirty || !m_dirtyObjects.empty(); }
@@ -716,6 +717,16 @@ Result<dmu::DnodeInfo> ObjectSetWriter::info(uint64_t n) {
     return (*o)->d;
 }
 
+Result<void> ObjectSetWriter::setObjectType(uint64_t n, uint8_t type) {
+    if (auto m = checkMutable(); !m) return m;
+    auto o = allocatedObject(n);
+    if (!o) return o.error();
+    if (!format::isValidObjectType(type)) return makeError(UZFS_EINVAL, "invalid object type " + std::to_string(type));
+    (*o)->d.type = type;
+    markDirty(n);
+    return {};
+}
+
 Result<void> ObjectSetWriter::setBlockSize(uint64_t n, uint32_t size) {
     if (auto m = checkMutable(); !m) return m;
     auto o = allocatedObject(n);
@@ -749,13 +760,30 @@ BlockWriter::Params ObjectSetWriter::paramsFor(const DnodeInfo& d, unsigned leve
         d.checksum >= 2 && ci && ci->storedInBlockPointer && !ci->embedded && !ci->salted && ci->implemented)
         p.checksum = d.checksum;
     p.compression = metadata ? m_policy.metadataCompression : m_policy.dataCompression;
+    if (!metadata) p.compressionLevel = m_policy.dataCompressionLevel;
     if (const codec::CompressInfo* ki = codec::compressInfo(d.compression);
-        level == 0 && d.compression >= 2 && ki && ki->storedInBlockPointer && ki->canCompress)
+        level == 0 && d.compression >= 2 && ki && ki->storedInBlockPointer && ki->canCompress) {
         p.compression = d.compression;
+        p.compressionLevel = 0;
+    }
     // S16 §5.6 rule 4: from pass 8 on, blocks of this txg are rewritten
     // uncompressed so that sizes settle.
     if (m_pass >= 8 && !old.isHole() && old.logicalBirth == m_txg) p.compression = uint8_t(codec::CompressAlgo::Off);
     p.copies = metadata ? m_policy.metadataCopies : m_policy.dataCopies;
+    if (metadata && m_policy.redundantMetadata >= 0) {
+        // S20 §6.15 redundant_metadata: one extra DVA for the metadata blocks
+        // the value names.  Types 10 (dnode), 20 (directory contents) and
+        // 44-47 (system attributes) are left out by "some".
+        const bool metaType = format::objectTypeInfo(d.type).metadata;
+        bool extra = false;
+        switch (m_policy.redundantMetadata) {
+        case 0: extra = true; break;
+        case 1: extra = level >= 2 || metaType; break;
+        case 2: extra = metaType && d.type != 10 && d.type != 20 && !(d.type >= 44 && d.type <= 47); break;
+        default: extra = false; break;
+        }
+        p.copies = std::min(3, m_policy.dataCopies + (extra ? 1 : 0));
+    }
     return p;
 }
 

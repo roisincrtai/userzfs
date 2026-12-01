@@ -76,7 +76,7 @@ void loadPools(const Node& n, std::vector<PoolSection>& pools) {
     if (!n.isSeq()) bad(n, "pools: expected a list");
     std::set<std::string> names;
     for (const Node& p : n.items()) {
-        checkKeys(p, {"name", "devices", "import", "readonly"}, "pools[]");
+        checkKeys(p, {"name", "devices", "import", "readonly", "layout"}, "pools[]");
         PoolSection ps;
         ps.name = p.getString("name");
         if (ps.name.empty()) bad(p, "pools[]: name is required");
@@ -85,6 +85,10 @@ void loadPools(const Node& n, std::vector<PoolSection>& pools) {
         if (ps.devices.empty()) bad(p, "pool '" + ps.name + "': devices are required");
         ps.import = p.getBool("import", true);
         ps.readOnly = p.getBool("readonly", false);
+        ps.layout = p.getString("layout", "stripe");
+        if (ps.layout != "stripe" && ps.layout != "mirror" && ps.layout != "raidz1" && ps.layout != "raidz2" &&
+            ps.layout != "raidz3")
+            bad(p, "pool '" + ps.name + "': layout must be stripe, mirror, raidz1, raidz2 or raidz3");
         pools.push_back(std::move(ps));
     }
 }
@@ -97,9 +101,10 @@ bool digestFlag(const Node& n, const std::string& key) {
 }
 
 void loadIscsi(const Node& n, iscsi::IscsiServiceConfig& c, const std::string& stateDir) {
-    checkKeys(n, {"enabled", "portal", "negotiation", "targets"}, "iscsi");
+    checkKeys(n, {"enabled", "bonjour", "portal", "negotiation", "targets"}, "iscsi");
     c.stateDir = stateDir;
     c.enabled = n.getBool("enabled", false);
+    c.bonjour = n.getBool("bonjour", true);
     const Node& portal = n["portal"];
     checkKeys(portal, {"address", "port"}, "iscsi.portal");
     c.address = portal.getString("address", c.address);
@@ -189,8 +194,9 @@ void loadIscsi(const Node& n, iscsi::IscsiServiceConfig& c, const std::string& s
 }
 
 void loadNbd(const Node& n, nbd::NbdServiceConfig& c) {
-    checkKeys(n, {"enabled", "listen", "unix_socket", "exports"}, "nbd");
+    checkKeys(n, {"enabled", "bonjour", "listen", "unix_socket", "exports"}, "nbd");
     c.enabled = n.getBool("enabled", false);
+    c.bonjour = n.getBool("bonjour", true);
     const Node& listen = n["listen"];
     checkKeys(listen, {"address", "port"}, "nbd.listen");
     c.address = listen.getString("address", c.address);
@@ -234,10 +240,11 @@ void loadNbd(const Node& n, nbd::NbdServiceConfig& c) {
 }
 
 void loadSmb(const Node& n, smb::SmbServiceConfig& c) {
-    checkKeys(n, {"enabled", "listen", "server_name", "workgroup", "min_dialect", "max_dialect",
-                  "require_signing", "require_encryption", "shares"},
+    checkKeys(n, {"enabled", "bonjour", "listen", "server_name", "workgroup", "min_dialect", "max_dialect",
+                  "require_signing", "require_encryption", "users", "guest_ok", "shares"},
               "smb");
     c.enabled = n.getBool("enabled", false);
+    c.bonjour = n.getBool("bonjour", true);
     const Node& listen = n["listen"];
     checkKeys(listen, {"address", "port"}, "smb.listen");
     c.address = listen.getString("address", c.address);
@@ -251,6 +258,29 @@ void loadSmb(const Node& n, smb::SmbServiceConfig& c) {
     static const std::set<std::string> dialects = {"1.0", "2.0.2", "2.1", "3.0", "3.0.2", "3.1.1"};
     if (!dialects.count(c.minDialect)) bad(n["min_dialect"], "smb.min_dialect: unknown dialect");
     if (!dialects.count(c.maxDialect)) bad(n["max_dialect"], "smb.max_dialect: unknown dialect");
+    c.guestOk = n.getBool("guest_ok", c.guestOk);
+    const Node& users = n["users"];
+    if (!users.isNull()) {
+        if (!users.isSeq()) bad(users, "smb.users: expected a list");
+        std::set<std::string> unames;
+        for (const Node& u : users.items()) {
+            checkKeys(u, {"name", "password", "nt_hash"}, "smb.users[]");
+            smb::SmbUser su;
+            su.name = u.getString("name");
+            su.password = u.getString("password");
+            su.ntHash = u.getString("nt_hash");
+            if (su.name.empty()) bad(u, "smb.users[]: name is required");
+            if (su.password.empty() == su.ntHash.empty())
+                bad(u, "smb.users[]: " + su.name + ": give exactly one of password and nt_hash");
+            if (!su.ntHash.empty() &&
+                (su.ntHash.size() != 32 || su.ntHash.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos))
+                bad(u, "smb.users[]: " + su.name + ": nt_hash must be 32 hex digits");
+            std::string key;
+            for (char ch : su.name) key += char(ch >= 'a' && ch <= 'z' ? ch - 32 : ch);
+            if (!unames.insert(key).second) bad(u, "duplicate SMB user " + su.name);
+            c.users.push_back(std::move(su));
+        }
+    }
 
     const Node& shares = n["shares"];
     if (shares.isNull()) return;
@@ -262,6 +292,9 @@ void loadSmb(const Node& n, smb::SmbServiceConfig& c) {
         sh.name = s.getString("name");
         sh.dataset = s.getString("dataset");
         if (sh.name.empty() || sh.dataset.empty()) bad(s, "smb.shares[]: name and dataset are required");
+        if (sh.name.size() > 80 || sh.name.find_first_of("\\/:*?\"<>|") != std::string::npos)
+            bad(s, "smb.shares[]: invalid share name '" + sh.name + "'");
+        if (sh.dataset == "mem:") bad(s, "smb.shares[]: " + sh.name + ": mem: dataset needs a name (mem:NAME)");
         if (!names.insert(sh.name).second) bad(s, "duplicate share " + sh.name);
         sh.comment = s.getString("comment");
         sh.readOnly = s.getBool("readonly", false);

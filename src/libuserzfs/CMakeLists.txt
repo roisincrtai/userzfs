@@ -34,6 +34,15 @@ add_library(userzfs_engine STATIC
     src/dsl/pool_view.cpp
     src/dsl/dsl_records.cpp
     src/dsl/writable_pool.cpp
+    src/dsl/properties.cpp
+    src/dsl/property_writer.cpp
+    src/dsl/rename_promote.cpp
+    src/dsl/history.cpp
+    src/scan/scrub.cpp
+    src/scan/verify.cpp
+    src/scan/trim.cpp
+    src/scan/events.cpp
+    src/scan/background.cpp
     src/dsl/deadlist.cpp
     src/space/space_manager.cpp
     src/pool/pool_writer.cpp
@@ -55,6 +64,10 @@ if(ZSTD_INCLUDE_DIR AND ZSTD_STATIC_LIBRARY)
 else()
     message(STATUS "static libzstd not found: zstd blocks will be refused")
 endif()
+if(APPLE)
+    # authopen with a shared authorization for raw disks (platform/device.cpp)
+    target_link_libraries(userzfs_engine PUBLIC "-framework Security")
+endif()
 set_target_properties(userzfs_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
@@ -63,6 +76,8 @@ set_target_properties(userzfs_engine PROPERTIES
 add_library(userzfs SHARED
     src/api/library.cpp
     src/api/pool_api.cpp
+    src/api/props_api.cpp
+    src/api/scan_api.cpp
 )
 
 target_include_directories(userzfs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -15,7 +15,9 @@
 #include <vector>
 #include <zlib.h>
 #if USERZFS_HAVE_ZSTD
+#define ZSTD_STATIC_LINKING_ONLY   // ZSTD_d_format (magicless frames), static libzstd only
 #include <zstd.h>
+#include <zstd_errors.h>
 #endif
 
 namespace userzfs::codec {
@@ -40,7 +42,7 @@ constexpr CompressInfo kTable[kCompressAlgoCount] = {
     {"zle", true, true, true},
     {"lz4", true, true, true},
 #if USERZFS_HAVE_ZSTD
-    {"zstd", true, true, false},
+    {"zstd", true, true, true},
 #else
     {"zstd", true, false, false},
 #endif
@@ -329,7 +331,18 @@ Result<void> decompress(uint8_t algo, std::span<const uint8_t> src, std::span<ui
         // S04 §9: the payload after the 8-byte header is one zstd frame; the
         // block decompresses to exactly lsize bytes (dst.size()).
         size_t n = ZSTD_decompress(dst.data(), dst.size(), src.data() + kZstdHeaderSize, h->compressedLength);
-        if (ZSTD_isError(n)) return bad(std::string("zstd: ") + ZSTD_getErrorName(n));
+        if (ZSTD_isError(n)) {
+            // S04 §9 describes the frame without its magic number: accept
+            // that form too.
+            ZSTD_DCtx* dctx = ZSTD_createDCtx();
+            if (!dctx) return makeError(UZFS_ENOMEM, "zstd: out of memory");
+            size_t m = ZSTD_DCtx_setParameter(dctx, ZSTD_d_format, ZSTD_f_zstd1_magicless);
+            if (!ZSTD_isError(m))
+                m = ZSTD_decompressDCtx(dctx, dst.data(), dst.size(), src.data() + kZstdHeaderSize, h->compressedLength);
+            ZSTD_freeDCtx(dctx);
+            if (ZSTD_isError(m)) return bad(std::string("zstd: ") + ZSTD_getErrorName(n));
+            n = m;
+        }
         if (n < dst.size()) std::fill(dst.begin() + n, dst.end(), 0);
         return {};
 #else
@@ -346,7 +359,6 @@ Result<void> decompress(uint8_t algo, std::span<const uint8_t> src, std::span<ui
 }
 
 Result<size_t> compress(uint8_t algo, std::span<const uint8_t> src, std::span<uint8_t> dst, uint8_t level) {
-    (void)level;
     const CompressInfo* info = compressInfo(algo);
     if (!info || !info->storedInBlockPointer)
         return makeError(UZFS_EINVAL, "compression value " + std::to_string(algo) + " cannot be used to write");
@@ -364,7 +376,35 @@ Result<size_t> compress(uint8_t algo, std::span<const uint8_t> src, std::span<ui
         storeBE32(dst.data(), uint32_t(clen));
         return clen + 4;
     }
-    case CompressAlgo::Zstd: return makeError(UZFS_ENOTSUP, "zstd compression is not available yet");
+    case CompressAlgo::Zstd: {
+#if USERZFS_HAVE_ZSTD
+        // S04 §9: header (clen, version_level) then one zstd frame with no
+        // checksum, content size or dictionary ID.  The frame keeps its
+        // magic number, as in the zstd blocks of pools made by OpenZFS
+        // (golden pools decode as standard frames; spec question on S04 §9).
+        const uint8_t code = level == 0 ? 3 : level;
+        auto lib = zstdLibraryLevel(code);
+        if (!lib) return makeError(UZFS_EINVAL, "zstd level code " + std::to_string(level) + " is not valid");
+        if (dst.size() <= kZstdHeaderSize) return size_t(0);
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        if (!cctx) return makeError(UZFS_ENOMEM, "zstd: out of memory");
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, *lib);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 0);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, 0);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_dictIDFlag, 0);
+        size_t n = ZSTD_compress2(cctx, dst.data() + kZstdHeaderSize, dst.size() - kZstdHeaderSize, src.data(), src.size());
+        ZSTD_freeCCtx(cctx);
+        if (ZSTD_isError(n)) {
+            if (ZSTD_getErrorCode(n) == ZSTD_error_dstSize_tooSmall) return size_t(0);
+            return makeError(UZFS_EIO, std::string("zstd: ") + ZSTD_getErrorName(n));
+        }
+        writeZstdHeader(std::span<uint8_t, kZstdHeaderSize>(dst.data(), kZstdHeaderSize), uint32_t(n), code,
+                        uint32_t(ZSTD_versionNumber()));
+        return n + kZstdHeaderSize;
+#else
+        return makeError(UZFS_ENOTSUP, "zstd compression is not available (built without libzstd)");
+#endif
+    }
     default: {
         int zlevel = int(algo) - 4;
         uLongf outLen = dst.size();

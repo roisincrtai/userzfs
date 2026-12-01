@@ -40,23 +40,39 @@ public:
     std::vector<std::string> imported() const;
     // A pool's status document (uzfs_pool_info), or null.
     json::Value info(const std::string& pool) const;
+    // Appends the command record of a successful administrative command to
+    // the history of the pool it acts on (pools_scan.cpp).
+    void logHistory(const std::string& group, const std::string& sub, const std::vector<std::string>& argv,
+                    const json::Value& result);
+    // Why a configured pool is not imported (empty if it is or was not tried).
+    std::string importError(const std::string& pool) const;
 
 private:
     // Device specs for an import: the -d locations, or the scan list plus the
     // devices of configured pools.  Folders contribute their plausible vdev
     // files (one level deep); /dev is never swept.
     std::vector<std::string> deviceSpecs(const std::vector<std::string>& dirs) const;
+    static std::vector<std::string> partitionsOf(const std::string& wholeDisk);
     json::Value import(const std::vector<std::string>& argv);
     json::Value datasets(const std::string& pool) const;   // array of dataset objects
     json::Value create(const std::vector<std::string>& argv);
     json::Value zfsCreate(const std::vector<std::string>& argv);
     json::Value zfsDestroy(const std::vector<std::string>& argv);
     void syncLoop();
+    // zpool scrub / trim / clear / wait / history / events (pools_scan.cpp).
+    std::optional<json::Value> zpoolScan(const std::string& sub, const std::vector<std::string>& argv);
+    void mergeScanStatus(json::Value& doc, uzfs_pool_t* pool) const;   // caller holds m_mutex
+    uzfs_pool_t* poolFor(const std::string& name, bool needWritable, json::Value& error) const;   // ditto
+    json::Value waitFor(const std::string& name, const std::string& activity);
+    // zfs get / set / inherit and zpool get / set / upgrade (pools_props.cpp).
+    std::optional<json::Value> zpoolProps(const std::string& sub, const std::vector<std::string>& argv);
+    std::optional<json::Value> zfsProps(const std::string& sub, const std::vector<std::string>& argv);
 
     const Config& m_config;
     mutable std::mutex m_mutex;
     std::map<std::string, uzfs_pool_t*> m_pools;
     std::map<std::string, int> m_servedVolumes;   // pool -> volumes open in services
+    std::map<std::string, std::string> m_importErrors;   // configured pool -> why it is not imported
     std::map<std::string, bool> m_writable;       // pool -> imported read-write
     std::map<std::string, int> m_servedNames;     // volume -> handles open in services
     // Periodic txg sync of writable pools (every 5 s).

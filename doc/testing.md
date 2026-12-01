@@ -138,9 +138,17 @@ a second time.
 | `write.sh` through userzfsd | stripe, mirror, raidz2 at ashift 12; NBD-written data | pass |
 | native pools whose volume has snapshots (`make-native-snap.sh`), head rewritten by libuserzfs | stripe, raidz1 | pass: snapshots unchanged, killed blocks in the deadlist, no leaks |
 | `mkpool --snap`: snapshots, rollback, a clone with its own snapshot, snapshot destroys (DSL identities checked by libuserzfs) | stripe, mirror, raidz1 | pass: every volume, clone and snapshot SHA-256 matches natively; native ZFS then destroys every clone and snapshot over libuserzfs's deadlists and zdb finds no leaks |
+| `mkpool --promote`: volume renames in place and moved under a filesystem clone of the root, snapshot renames (single and `-r`), a clone with its own snapshot promoted and renamed | stripe, raidz1 | not run natively yet |
 | pools made by a stock `zpool create` with default features (`make-native-features.sh`: log space maps, histograms, hole_birth, embedded data, per-vdev ZAPs active), re-imported read-write by libuserzfs and written (`mkpool --reopen`), twice | stripe, raidz1 | pass (both rounds) |
 | the same pools with snapshots taken, written and destroyed by libuserzfs (`mkpool --reopen-snap`; shared empty bpobj references) | stripe, raidz1 | pass |
+| `mkpool --promote`: renamed datasets and snapshots, a promoted clone | stripe, raidz1 | pass (and in round 2) |
+| raw disks in a macOS guest (`macos-raw-server.sh`, userzfsd as an ordinary user, disks opened through `authopen`): raidz1 of four disks, served over iSCSI and NBD to the stock Linux initiator and kernel NBD client in another guest (`linux-write-client.sh`, 16/16) | raidz1 | pass |
+| a pool made by stock ZFS in the Linux guest on four real disks (`make-native-shared.sh`: default features, GPT partitions, volume, snapshot, filesystem), the same disks then attached to the macOS guest: userzfs finds it inside the partitions, imports it read-write, checks contents, writes, snapshots, scrubs (`macos-native-import.sh`, 10/10); stock ZFS then verifies it (`verify-native-shared.sh`) | raidz1 | pass: no leaks, all SHA-256 match, native snapshot destroys clean |
 | raw block devices in `uzfs-linux` (`linux-write-*.sh`) | raidz1 of four disks; ext4 written by open-iscsi, data by the kernel NBD client (16/16 client checks) | pass (disk leaves imported natively through loop devices) |
+
+**macOS guest without developer tools.** `src/tests/macvm/stage-macos.sh`
+copies a build and the test data; `macos-run-tests.sh` runs the unit and
+product suites there as an ordinary user (all pass).
 
 ## Crash consistency (`userzfs_stress`)
 

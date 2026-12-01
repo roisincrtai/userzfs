@@ -210,6 +210,50 @@ public:
     // Not the whole refcount: other space maps (S14 §2.4: checkpoint,
     // obsolete, dirty-time logs) count too.
     virtual uint64_t fullHeaderMapCount() const { return 0; }
+
+    // ---- scan and trim support (S22 §5.6 rule 6, S23 §5.3, §5.7) ----
+
+    // Reuse hold for a scan: while set, ranges freed in txgs > `afterTxg`
+    // stay unallocatable when their deferral ends, so the blocks of the tree
+    // committed at `afterTxg` keep their contents until the hold is released.
+    // An allocation that would fail without the held space releases the hold
+    // (reuseHoldActive() turns false) instead of failing.
+    virtual void setReuseHold(uint64_t afterTxg) { (void)afterTxg; }
+    virtual void releaseReuseHold() {}
+    virtual bool reuseHoldActive() const { return false; }
+
+    // One metaslab as trim sees it (S13 §2.3).
+    struct MetaslabExtent {
+        uint64_t start = 0, size = 0;
+        bool hasSpaceMap = false;   // allocated from at least once (S23 §5.3 rule 7)
+        uint64_t freeBytes = 0;     // allocatable now
+    };
+    virtual std::vector<MetaslabExtent> metaslabExtents(uint32_t id) const { (void)id; return {}; }
+    // Takes the allocatable ranges [start, end) of metaslab `k` of top-level
+    // vdev `id` out of the allocator until returnFreeRanges() (S23 §5.3
+    // rule 5: nothing is allocated from a range while it is trimmed).
+    virtual std::vector<std::pair<uint64_t, uint64_t>> takeFreeRanges(uint32_t id, uint64_t k) {
+        (void)id, (void)k;
+        return {};
+    }
+    virtual void returnFreeRanges(uint32_t id, const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+        (void)id, (void)ranges;
+    }
+    // The allocatable parts of [start, end) of top-level vdev `id`, taken out
+    // of the allocator like takeFreeRanges() (automatic trim).
+    virtual std::vector<std::pair<uint64_t, uint64_t>> takeFreeSubrange(uint32_t id, uint64_t start, uint64_t end) {
+        (void)id, (void)start, (void)end;
+        return {};
+    }
+    // Automatic trim (S23 §5.7): while collecting, ranges that become
+    // allocatable again at the end of their deferral are remembered;
+    // takeReleased() hands them over (vdev id, start, end) and forgets them.
+    struct ReleasedRange {
+        uint32_t vdev = 0;
+        uint64_t start = 0, end = 0;
+    };
+    virtual void setCollectReleased(bool on) { (void)on; }
+    virtual std::vector<ReleasedRange> takeReleased() { return {}; }
 };
 
 } // namespace userzfs::space

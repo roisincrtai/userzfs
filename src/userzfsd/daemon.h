@@ -35,6 +35,8 @@ public:
     void stop();
 
 private:
+    // Advertises the running sharing services over Bonjour (bonjour.h).
+    void advertise();
     json::Value handle(const json::Value& request);
 
     json::Value cmdVersion() const;

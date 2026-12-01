@@ -33,6 +33,7 @@ struct ExportSpec {
 
 struct NbdServiceConfig {
     bool enabled = false;
+    bool bonjour = true;      // advertise the server as _nbd._tcp
     std::string address = "0.0.0.0";
     uint16_t port = 10809;
     std::string unixSocket;  // optional nbd+unix listener

@@ -19,7 +19,7 @@ namespace fs = std::filesystem;
 
 namespace uzt {
 
-static std::string poolsDir() { return std::string(USERZFS_SOURCE_DIR) + "/src/tests/golden/pools"; }
+static std::string poolsDir() { return uzt::sourceDir() + "/src/tests/golden/pools"; }
 
 std::vector<std::string> goldenPools() {
     std::vector<std::string> out;

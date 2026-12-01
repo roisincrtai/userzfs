@@ -35,6 +35,7 @@ struct PoolSection {
     std::vector<std::string> devices;
     bool import = true;
     bool readOnly = false;
+    std::string layout = "stripe";   // stripe, mirror, raidz1-3: used to create a pool on blank RAM disks
 };
 
 struct Config {

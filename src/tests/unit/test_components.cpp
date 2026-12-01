@@ -143,7 +143,7 @@ TEST(control_unix_socket_long_path) {
 }
 
 TEST(config_shipped_example_is_valid) {
-    daemon::Config c = daemon::loadConfig(USERZFS_SOURCE_DIR "/share/etc/userzfs.yaml");
+    daemon::Config c = daemon::loadConfig(uzt::sourceDir() + "/share/etc/userzfs.yaml");
     CHECK_EQ(c.daemon.controlSocket, std::string("/var/run/userzfs/userzfsd.sock"));
     CHECK(!c.iscsi.enabled);
     CHECK(!c.smb.enabled);

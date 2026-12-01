@@ -6,7 +6,8 @@
 #
 # WORK holds nfeat/ and nsnap/ (made by make-native-features.sh and
 # make-native-snap.sh in the guest).  Without "round2" it writes:
-#   WORK/full-a   mkpool pools (stripe, mirror, raidz1-3), mkpool --snap pools,
+#   WORK/full-a   mkpool pools (stripe, mirror, raidz1-3), mkpool --snap and
+#                 --promote pools,
 #                 the native default-feature and native-snapshot pools
 #                 re-written (--reopen), and the write.sh daemon pools;
 #   WORK/full-fs  the default-feature pools with snapshots taken, written
@@ -36,6 +37,9 @@ A="$W/full-a"; rm -rf "$A"; mkdir -p "$A"; cd "$A"
 "$M" w-raidz3 raidz3 w-raidz3 5 256M vol:24M:16K > w-raidz3.sha
 for l in stripe:2 mirror:2 raidz1:3; do
     "$M" --snap "s-${l%:*}" "${l%:*}" "s-${l%:*}" "${l#*:}" 256M > "s-${l%:*}.sha"
+done
+for l in stripe:2 raidz1:3; do
+    "$M" --promote "p-${l%:*}" "${l%:*}" "p-${l%:*}" "${l#*:}" 256M > "p-${l%:*}.sha"
 done
 for p in f-default f-raidz; do cp -Rf "$W/nfeat/$p" "$A/"; "$M" --reopen "$p" "$A/$p" > "$p.sha"; done
 for p in n-snap n-snapm; do cp -Rf "$W/nsnap/$p" "$A/"; "$M" --reopen "$p" "$A/$p" > "$p.sha"; done

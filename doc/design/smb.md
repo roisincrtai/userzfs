@@ -1,91 +1,103 @@
 # smbfs — SMB server
 
-smbfs is an SMB file server written in C++ for userzfs filesystems. It
-implements the **full protocol family**. It is written from Microsoft's
-published protocol specifications (the Open Specifications: MS-SMB, MS-SMB2,
-MS-FSCC, MS-DTYP, MS-ERREF, MS-NLMP, MS-SPNG, MS-KILE, MS-SRVS, MS-WKST,
-MS-LSAD, MS-RPCE, MS-DFSC, MS-SWN, MS-SMBD, and the SMB over QUIC
-documentation). No code or text from other SMB implementations is used
+smbfs (`src/smbfs/`) is the SMB2/3 file server inside userzfsd. It is
+written from Microsoft's Open Specifications (MS-SMB2, MS-SMB, MS-FSCC,
+MS-DTYP, MS-ERREF, MS-NLMP, MS-SPNG, MS-SRVS, MS-WKST, MS-RPCE/C706) and the
+RFCs they cite. No code or text from other SMB implementations is used
 ([../clean-room.md](../clean-room.md)).
-
-## Protocol scope
-
-| Area | Coverage |
-|---|---|
-| Transports | direct TCP (445); NetBIOS session service (139); SMB Direct over RDMA; SMB over QUIC (443/UDP) |
-| Dialects | SMB1 (NT LM 0.12, including the CIFS command set), SMB 2.0.2, 2.1, 3.0, 3.0.2, 3.1.1, with multi-protocol negotiate |
-| Authentication | NTLMv2 (and NTLMv1 only when explicitly enabled), Kerberos, SPNEGO, anonymous/guest per policy |
-| Integrity | signing: HMAC-SHA256 (2.x), AES-CMAC (3.0), AES-GMAC (3.1.1); pre-authentication integrity (SHA-512) |
-| Confidentiality | encryption: AES-128/256-CCM and -GCM, per session or per share |
-| Compression | LZNT1, LZ77, LZ77+Huffman, Pattern_V1; chained compression |
-| Sessions | session setup/binding, reauthentication, multichannel, channel sequence numbers, credits |
-| Files | create (all dispositions and options), read/write (including unbuffered and write-through), flush, close, query/set info for every file, filesystem and security information class, directory enumeration (all information classes, patterns, resume) |
-| Caching | oplocks (level II, exclusive, batch), leases (read/handle/write, directory leases), break notifications |
-| Handles | durable handles v1/v2, persistent handles (continuous availability), resilient handles, replay detection |
-| Locks | byte-range locks (shared/exclusive, ranges, lock sequence numbers) |
-| Notify | change notify (recursive, all filters) |
-| Streams and links | alternate data streams, hard links, symbolic links and reparse points |
-| Security | Windows security descriptors mapped to and from NFSv4 ACLs; SIDs mapped through FUIDs; owner/group; access-based enumeration |
-| IOCTL/FSCTL | server-side copy (copychunk, duplicate extents through block cloning), sparse files and zero data, allocated ranges, object IDs, get/set reparse, validate negotiate info, query network interfaces, pipe transceive, enumerate snapshots |
-| Previous Versions | ZFS snapshots exposed through `@GMT-` tokens and snapshot enumeration |
-| IPC$ and RPC | named pipes, DCE/RPC over SMB: srvsvc (share enumeration), wkssvc, lsarpc, samr (minimal), witness (MS-SWN) |
-| DFS | DFS referrals (MS-DFSC) for namespaces spanning shares |
-| POSIX | SMB3 POSIX extensions (POSIX create context, unix modes, case-sensitive names, symlinks) for Linux/macOS clients |
-| Discovery | mDNS/DNS-SD (`_smb._tcp`) and WS-Discovery advertisements |
-| Printing | not provided (out of scope for a storage server) |
 
 ## Architecture
 
 ```
- listeners (TCP 445/139, QUIC, RDMA)
+ SmbService (smb_service.cpp)   listener, one thread per connection, status
         │
- connection ── transport framing ── (decrypt / verify signature / decompress)
+ Connection (server.cpp)        4-byte transport header, SMB1 upgrade, NEGOTIATE,
+        │                       compounding, credits, signing / TRANSFORM_HEADER,
+        │                       async replies (STATUS_PENDING) and CANCEL
+ Session                        SESSION_SETUP: SPNEGO + NTLMv2 (auth.cpp), key
+        │                       derivation (transform.cpp), preauth integrity
+ TreeConnect                    disk shares and IPC$
         │
- session ── authentication (NTLM, Kerberos via SPNEGO) ── keys
-        │
- tree connect ── share (filesystem dataset or IPC$)
-        │
- request dispatcher ── compound requests, credits, async (STATUS_PENDING) and cancel
-        │
- open table ── durable/persistent state ── lease/oplock manager ── lock manager
-        │
- filesystem API of libuserzfs (design/filesystem.md)
+ Open / FileState (files.cpp,   CREATE + contexts, share modes, delete-on-close,
+   info.cpp)                    byte-range locks, change notify, QUERY/SET_INFO,
+        │                       QUERY_DIRECTORY, IOCTL
+ Vfs (include/smbfs/vfs.h)      per-share filesystem interface
+        ├── memory_vfs.cpp      in-memory filesystem ("mem:NAME")
+        └── ZFS filesystems     supplied by the daemon's VfsFactory (later)
+ IPC$ pipes (rpc.cpp)           DCE/RPC: srvsvc, wkssvc
 ```
 
-- **Threads:** an event-driven network loop per core (kqueue on macOS,
-  epoll/io_uring on Linux) feeds the request dispatcher. Long operations
-  (large reads and writes, directory scans, change notify) complete
-  asynchronously on engine threads.
-- **Zero-copy:**
-  - READ responses are sent with `sendmsg` from the SMB header plus cached
-    buffer references;
-  - WRITE payloads are received directly into engine buffers;
-  - encryption and signing work in place on scatter lists;
-  - server-side copy uses block cloning.
-- **State:** open, lease and durable-handle state lives in memory with a
-  persistent store for persistent handles, so they survive a userzfsd
-  restart.
-- **Identity:**
-  - users and groups come from a pluggable identity provider: a local user
-    database with NT hashes in the userzfsd state directory, or an AD domain
-    through Kerberos and an LDAP lookup;
-  - SIDs map to uid/gid through FUIDs, as on other ZFS systems, so ownership
-    is portable.
+- **Threads:** each connection's requests are processed in order by its
+  thread. Change-notify and blocking-lock replies are completed from the
+  thread that caused them; socket writes are serialised per connection.
+- **State:** one mutex (`Server::state`) guards open tables, per-file state
+  (share modes, locks, delete-pending), watchers and async requests. VFS calls
+  run outside it.
+- **Filesystem interface:** `Vfs` is path based (UTF-8, `/`, share
+  relative) with `VfsFile` handles for data, attributes and directory
+  enumeration (resume cookies). It covers the four NT times, DOS attributes,
+  file ids, link counts, named streams, extended attributes, security
+  descriptors in abstract form (owner/group SID, DACL/SACL ACEs), hard links,
+  rename with replace, volume information and an optional change listener.
+  Errors are POSIX errno values; the server maps them to NTSTATUS. Locks,
+  share modes and delete-on-close live in the server.
+- **Crypto (crypto.cpp):** MD4, MD5, SHA-256, SHA-512, HMAC, RC4, AES (ARMv8
+  instructions when available, table code otherwise), AES-CMAC, AES-GCM/GMAC,
+  AES-CCM, SP 800-108 KDF. No external library is needed on macOS or Linux.
 
-## Milestones
+## Supported
 
-| Milestone | Content |
+| Area | Support |
 |---|---|
-| M8 | SMB2/3 dialects 2.0.2–3.1.1, NTLMv2 + SPNEGO, signing, encryption, all file/directory operations, oplocks/leases, byte-range locks, change notify, durable handles v1/v2, IPC$ with srvsvc/wkssvc |
-| M11 | SMB1, Kerberos, compression, multichannel, SMB Direct, SMB over QUIC, persistent handles and witness, DFS, alternate data streams, Previous Versions, POSIX extensions, NetBIOS, discovery |
-| M12 | server-side copy through block cloning |
+| Transport | direct TCP (any port); NetBIOS session request answered positively |
+| Dialects | 2.0.2, 2.1, 3.0, 3.0.2, 3.1.1 within `min_dialect`…`max_dialect`; SMB1 NEGOTIATE with SMB2 dialect strings is upgraded (0x02FF); SMB1 itself is not served |
+| Negotiate contexts | preauth integrity (SHA-512), encryption (AES-128/256-CCM/GCM), signing (AES-GMAC, AES-CMAC, HMAC-SHA256); compression, RDMA and transport contexts are declined |
+| Authentication | SPNEGO (NegTokenInit2, mechListMIC both ways) or raw NTLMSSP; NTLMv2 with MIC check and key exchange; accounts from config (password or NT hash); guest and anonymous only with `guest_ok` |
+| Integrity | signing per dialect/algorithm; `require_signing`; client-requested signing honoured |
+| Encryption | TRANSFORM_HEADER with the negotiated cipher; `require_encryption` encrypts every session (dialect ≥ 3.0) |
+| Commands | all SMB2 commands; compounded (related and unrelated) requests; credits (large MTU, 8 MiB reads/writes) |
+| CREATE | all dispositions, directory/non-directory, delete-on-close, share modes, read-only attribute, streams (`file:name:$DATA`); contexts MxAc, QFid, ExtA, SecD, AlSi, AAPL (server/volume caps, model); leases, oplocks and durable handles are declined (no lease context, oplock none); TWrp and durable reconnects fail cleanly |
+| QUERY_DIRECTORY | Directory, FullDirectory, IdFullDirectory, BothDirectory, IdBothDirectory, Names, IdExtdDirectory; `*`, `?`, `<`, `>`, `"`; restart, reopen, single entry |
+| QUERY/SET_INFO | Basic, Standard, Internal, EA, Access, Position, Mode, Alignment, All, Name, NormalizedName, AlternateName, Stream, Compression, NetworkOpen, AttributeTag, Id, FullEa, PipeLocal; set Basic, Rename(+Ex, incl. streams), Link, Disposition(+Ex), Position, Mode, FullEa, Allocation, EndOfFile; FS Volume, Size, FullSize, Device, Attribute, Control, ObjectId, SectorSize; security descriptors (owner, group, DACL) |
+| Locks | shared/exclusive byte ranges, fail-immediately, blocking locks (async), unlock, I/O conflict checks |
+| Change notify | per directory or tree, completion filters, buffered events, overflow → STATUS_NOTIFY_ENUM_DIR, cancel, cleanup on close; reports changes made through the server and through `Vfs::setChangeListener` hooks once a filesystem provides them |
+| IOCTL | VALIDATE_NEGOTIATE_INFO, QUERY_NETWORK_INTERFACE_INFO, PIPE_TRANSCEIVE/PEEK/WAIT, SRV_REQUEST_RESUME_KEY, SRV_COPYCHUNK(_WRITE), SET_SPARSE, SET_ZERO_DATA, QUERY_ALLOCATED_RANGES, GET_REPARSE_POINT (not a reparse point), (CREATE_OR_)GET_OBJECT_ID, SRV_ENUMERATE_SNAPSHOTS (none), DUPLICATE_EXTENTS (if the Vfs clones), GET/SET_COMPRESSION (none) |
+| IPC$ | srvsvc NetrShareEnum (levels 0, 1, 2, 501, 502), NetrShareGetInfo, NetrServerGetInfo (100, 101); wkssvc NetrWkstaGetInfo (100, 101); other pipes are not found |
+
+Not yet: oplocks/leases, durable/persistent handles, multichannel,
+compression, Kerberos, DFS, SMB1 commands, per-share encryption, access
+checks against stored DACLs (access is per share: read-only or read-write),
+quotas, Previous Versions, SMB3 POSIX extensions.
+
+## Configuration (`smb:` in userzfs.yaml)
+
+| Key | Meaning |
+|---|---|
+| `enabled` | start the service |
+| `bonjour` | advertise `_smb._tcp` |
+| `listen.address`, `listen.port` | listener (default 0.0.0.0:445) |
+| `server_name`, `workgroup` | NetBIOS names used in NTLM and srvsvc |
+| `min_dialect`, `max_dialect` | dialect range (`1.0` behaves as 2.0.2 with SMB1 upgrade) |
+| `require_signing`, `require_encryption` | session policy |
+| `guest_ok` | unknown users log on as guest; anonymous sessions allowed |
+| `users[]` | `name` with `password` or `nt_hash` (32 hex digits) |
+| `shares[]` | `name`, `dataset` (`pool/fs`, or `mem:NAME` for an in-memory filesystem), `comment`, `readonly`, `browseable` |
+
+The daemon passes a `VfsFactory` (`SmbServiceConfig::openVfs`). Until the
+ZFS filesystem engine exists it reports "filesystem datasets are not
+available yet" for dataset shares; `mem:` shares are always served.
 
 ## Testing
 
-- Protocol unit tests: encoding and decoding of every PDU, using the
-  examples in the specifications.
-- A product suite drives real clients (Windows, macOS, Linux CIFS/SMB) inside
-  VMs against userzfsd: file operations, ACL round trips, locking,
-  durable-handle reconnects, multichannel, encryption, and Previous Versions.
-- Black-box interoperability tools (protocol torture suites run as external
-  programs) are allowed as tests; their sources are not read.
+- Unit: `test_smb_crypto.cpp` (FIPS/RFC known answers), `test_smb_proto.cpp`
+  (MS-NLMP 4.2.4 NTLMv2 example, SPNEGO, KDF/signing/transform vectors from
+  an independent implementation, security descriptors, wildcards, paths,
+  srvsvc encoding, UTF-16, memory filesystem).
+- Product: `cases/smb.sh` runs `smb_client.py` (the smbprotocol client)
+  through every dialect, cipher and signing algorithm and the file,
+  directory, stream, xattr, lock, notify, security and srvsvc operations,
+  plus guest and require-encryption configurations. `SMB_PYTHON` selects the
+  Python; `SMB_MACOS_MOUNT=1` adds `mount_smbfs`, cp/rsync and xattr checks.
+- macOS `smbutil view` lists shares on port 445; on other ports the macOS
+  client opens its RPC connection to port 445 and fails before contacting the
+  server.

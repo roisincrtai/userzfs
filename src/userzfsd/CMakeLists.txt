@@ -8,12 +8,14 @@ add_library(userzfsd_runtime SHARED
     config.cpp
     daemon.cpp
     pools.cpp
+    pools_scan.cpp
+    pools_props.cpp
     control_server.cpp
     logger.cpp
 )
 target_include_directories(userzfsd_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(userzfsd_runtime PRIVATE USERZFS_DEFAULT_CONFIG="${USERZFS_DEFAULT_CONFIG}")
-target_link_libraries(userzfsd_runtime PRIVATE userzfs userzfs_common userzfs_iscsi_target userzfs_nbd
+target_link_libraries(userzfsd_runtime PRIVATE userzfs userzfs_common userzfs_bonjour userzfs_iscsi_target userzfs_nbd
                       userzfs_smbfs Threads::Threads)
 set_target_properties(userzfsd_runtime PROPERTIES
     OUTPUT_NAME userzfsd

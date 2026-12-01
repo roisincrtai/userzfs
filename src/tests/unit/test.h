@@ -1,6 +1,18 @@
 // test.h — minimal test harness for the userzfs unit tests.
 #pragma once
 
+#include <cstdlib>
+#include <string>
+
+namespace uzt {
+// Project source root: $USERZFS_SOURCE_DIR when set (tests run from a staged
+// copy on another machine), else the tree the tests were built from.
+inline std::string sourceDir() {
+    const char* e = std::getenv("USERZFS_SOURCE_DIR");
+    return e && *e ? std::string(e) : std::string(USERZFS_SOURCE_DIR);
+}
+} // namespace uzt
+
 #include <cstdio>
 #include <functional>
 #include <sstream>

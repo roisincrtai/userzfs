@@ -82,6 +82,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     public struct Iscsi: Codable, Equatable, Sendable {
         public var enabled = false
+        /// Advertise over Bonjour (nil in configs saved before the setting existed: on).
+        public var bonjour: Bool?
+        public var advertise: Bool { get { bonjour ?? true } set { bonjour = newValue } }
         public var address = "0.0.0.0"
         public var port = 3260
         public var headerDigest = false
@@ -105,6 +108,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     public struct Nbd: Codable, Equatable, Sendable {
         public var enabled = false
+        /// Advertise over Bonjour (nil in configs saved before the setting existed: on).
+        public var bonjour: Bool?
+        public var advertise: Bool { get { bonjour ?? true } set { bonjour = newValue } }
         public var address = "127.0.0.1"
         public var port = 10809
         public var unixSocket = ""
@@ -127,6 +133,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     public struct Smb: Codable, Equatable, Sendable {
         public var enabled = false
+        /// Advertise over Bonjour (nil in configs saved before the setting existed: on).
+        public var bonjour: Bool?
+        public var advertise: Bool { get { bonjour ?? true } set { bonjour = newValue } }
         public var address = "0.0.0.0"
         public var port = 445
         public var serverName = "USERZFS"
@@ -297,11 +306,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         for p in pools {
             y += "  - name: \(Self.q(p.name))\n    devices:\n"
             y += p.devices.map { "      - \(Self.q($0))\n" }.joined()
-            y += "    import: \(p.importAtStart)\n    readonly: \(p.readOnly)\n"
+            y += "    import: \(p.importAtStart)\n    readonly: \(p.readOnly)\n    layout: \(p.layout.rawValue)\n"
         }
         if !pools.isEmpty { y += "\n" }
 
-        y += "iscsi:\n  enabled: \(iscsi.enabled)\n  portal:\n    address: \(Self.q(iscsi.address))\n    port: \(iscsi.port)\n"
+        y += "iscsi:\n  enabled: \(iscsi.enabled)\n  bonjour: \(iscsi.advertise)\n  portal:\n    address: \(Self.q(iscsi.address))\n    port: \(iscsi.port)\n"
         y += "  negotiation:\n    header_digest: \(iscsi.headerDigest ? "crc32c" : "none")\n    data_digest: \(iscsi.dataDigest ? "crc32c" : "none")\n"
         y += iscsi.targets.isEmpty ? "  targets: []\n" : "  targets:\n"
         for t in iscsi.targets {
@@ -317,7 +326,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         }
         y += "\n"
 
-        y += "nbd:\n  enabled: \(nbd.enabled)\n  listen:\n    address: \(Self.q(nbd.address))\n    port: \(nbd.port)\n"
+        y += "nbd:\n  enabled: \(nbd.enabled)\n  bonjour: \(nbd.advertise)\n  listen:\n    address: \(Self.q(nbd.address))\n    port: \(nbd.port)\n"
         y += "  unix_socket: \(Self.q(nbd.unixSocket))\n"
         y += nbd.exports.isEmpty ? "  exports: []\n" : "  exports:\n"
         for e in nbd.exports {
@@ -327,7 +336,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         }
         y += "\n"
 
-        y += "smb:\n  enabled: \(smb.enabled)\n  listen:\n    address: \(Self.q(smb.address))\n    port: \(smb.port)\n"
+        y += "smb:\n  enabled: \(smb.enabled)\n  bonjour: \(smb.advertise)\n  listen:\n    address: \(Self.q(smb.address))\n    port: \(smb.port)\n"
         y += "  server_name: \(Self.q(smb.serverName))\n  workgroup: \(Self.q(smb.workgroup))\n"
         y += "  min_dialect: \(Self.q(smb.minDialect))\n  max_dialect: \(Self.q(smb.maxDialect))\n"
         y += "  require_signing: \(smb.requireSigning)\n  require_encryption: \(smb.requireEncryption)\n"

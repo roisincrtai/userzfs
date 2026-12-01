@@ -41,6 +41,7 @@ struct TargetSpec {
 
 struct IscsiServiceConfig {
     bool enabled = false;
+    bool bonjour = true;      // advertise each target as _iscsi._tcp
     std::string address = "0.0.0.0";
     uint16_t port = 3260;
     uint32_t maxRecvDataSegmentLength = 262144;

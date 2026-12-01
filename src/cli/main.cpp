@@ -170,12 +170,15 @@ void printSmb(const Value& r) {
     std::string state = !r.get("enabled").asBool() ? "disabled"
                       : r.get("running").asBool()  ? "running"
                                                    : "not running";
-    std::printf("smb %s:%lld  %s\n", r.get("address").asString().c_str(),
-                static_cast<long long>(r.get("port").asInt()), state.c_str());
+    std::printf("smb %s:%lld  %s, %lld connection(s), %lld session(s)\n", r.get("address").asString().c_str(),
+                static_cast<long long>(r.get("port").asInt()), state.c_str(),
+                static_cast<long long>(r.get("connections").asInt()), static_cast<long long>(r.get("sessions").asInt()));
     if (r.has("error")) std::printf("error: %s\n", r.get("error").asString().c_str());
     for (const Value& s : r.get("shares").items())
-        std::printf("  share %-12s dataset %-20s %s\n", s.get("name").asString().c_str(),
-                    s.get("dataset").asString().c_str(), s.get("readonly").asBool() ? "read-only" : "read-write");
+        std::printf("  share %-12s dataset %-20s %-10s %s\n", s.get("name").asString().c_str(),
+                    s.get("dataset").asString().c_str(), s.get("readonly").asBool() ? "read-only" : "read-write",
+                    s.get("online").asBool() ? "online"
+                    : ("offline: " + (s.has("error") ? s.get("error").asString() : std::string())).c_str());
 }
 
 void printNbd(const Value& r) {

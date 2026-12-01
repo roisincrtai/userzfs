@@ -2,6 +2,7 @@
 
 #include "device.h"
 
+#include <map>
 #include <mutex>
 #include <algorithm>
 #include <cerrno>
@@ -12,6 +13,13 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <Security/Authorization.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 #if defined(__APPLE__)
 #include <sys/disk.h>
@@ -189,10 +197,15 @@ public:
         if (!m_info.supportsDiscard) return {};
 #if defined(__APPLE__)
         if (m_info.kind == DeviceKind::File) {
+            // F_PUNCHHOLE wants file-system block alignment: only the whole
+            // blocks inside the range are deallocated (discard is advisory).
+            constexpr uint64_t kFsBlock = 4096;
+            const uint64_t s = (off + kFsBlock - 1) / kFsBlock * kFsBlock, e = (off + len) / kFsBlock * kFsBlock;
+            if (e <= s) return {};
             fpunchhole_t ph{};
-            ph.fp_offset = off_t(off);
-            ph.fp_length = off_t(len);
-            if (::fcntl(m_fd, F_PUNCHHOLE, &ph) != 0 && (errno == ENOTSUP || errno == EINVAL)) m_info.supportsDiscard = false;
+            ph.fp_offset = off_t(s);
+            ph.fp_length = off_t(e - s);
+            if (::fcntl(m_fd, F_PUNCHHOLE, &ph) != 0 && errno == ENOTSUP) m_info.supportsDiscard = false;
         } else {
             dk_extent_t ext{off, len};
             dk_unmap_t um{};
@@ -299,8 +312,103 @@ Result<std::shared_ptr<Device>> openFileDevice(const std::string& path, uint64_t
     return std::shared_ptr<Device>(std::make_shared<FdDevice>(fd, i));
 }
 
+#if defined(__APPLE__)
+// Disks are root:operator 0640 on macOS.  Without root, the system's
+// authopen tool opens the device after the user authorizes it (admin
+// authorization dialog) and hands the descriptor back over a socket
+// (SCM_RIGHTS); this process stays unprivileged.  USERZFS_NO_AUTHOPEN=1
+// turns it off.
+int authopenDevice(const std::string& path, bool readOnly) {
+    const char* off = std::getenv("USERZFS_NO_AUTHOPEN");
+    if (off && *off && *off != '0') return -1;
+    // One authorization reference for the process: the admin credential the
+    // first dialog obtains stays in it, so the rights for further disks are
+    // granted without asking again.  authopen gets it in external form.
+    static std::mutex authMutex;
+    static AuthorizationRef authRef = nullptr;
+    AuthorizationExternalForm ext{};
+    {
+        std::lock_guard<std::mutex> lock(authMutex);
+        if (!authRef && AuthorizationCreate(nullptr, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &authRef) != errAuthorizationSuccess)
+            authRef = nullptr;
+        if (authRef) {
+            const std::string right = std::string(readOnly ? "sys.openfile.readonly." : "sys.openfile.readwrite.") + path;
+            AuthorizationItem item{right.c_str(), 0, nullptr, 0};
+            AuthorizationRights rights{1, &item};
+            OSStatus st = AuthorizationCopyRights(authRef, &rights, kAuthorizationEmptyEnvironment,
+                                                  kAuthorizationFlagInteractionAllowed | kAuthorizationFlagExtendRights |
+                                                      kAuthorizationFlagPreAuthorize,
+                                                  nullptr);
+            if (st != errAuthorizationSuccess || AuthorizationMakeExternalForm(authRef, &ext) != errAuthorizationSuccess)
+                return -1;   // refused or cancelled by the user
+        }
+    }
+    int sv[2], in[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    if (::pipe(in) != 0) { ::close(sv[0]); ::close(sv[1]); return -1; }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, sv[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, in[0], STDIN_FILENO);
+    posix_spawn_file_actions_addclose(&fa, sv[0]);
+    posix_spawn_file_actions_addclose(&fa, in[1]);
+    const std::string flags = std::to_string(readOnly ? O_RDONLY : O_RDWR);
+    const char* argv[] = {"/usr/libexec/authopen", "-stdoutpipe", "-extauth", "-o", flags.c_str(), path.c_str(), nullptr};
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, argv[0], &fa, nullptr, const_cast<char* const*>(argv), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    ::close(sv[1]);
+    ::close(in[0]);
+    if (rc == 0) (void)!::write(in[1], &ext, sizeof ext);
+    ::close(in[1]);
+    int fd = -1;
+    if (rc == 0) {
+        char data[1];
+        char control[CMSG_SPACE(sizeof(int))];
+        iovec iov{data, sizeof data};
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof control;
+        ssize_t n;
+        do { n = ::recvmsg(sv[0], &msg, 0); } while (n < 0 && errno == EINTR);
+        if (n > 0)
+            for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) std::memcpy(&fd, CMSG_DATA(c), sizeof fd);
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (fd >= 0 && !(WIFEXITED(status) && WEXITSTATUS(status) == 0)) { ::close(fd); fd = -1; }
+    }
+    ::close(sv[0]);
+    if (fd >= 0) ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+#endif
+
 Result<std::shared_ptr<Device>> openDiskDevice(const std::string& path, bool readOnly) {
     int fd = ::open(path.c_str(), (readOnly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+#if defined(__APPLE__)
+    if (fd < 0 && (errno == EACCES || errno == EPERM)) {
+        // One authorization per disk for the life of the process: later
+        // opens (scans, imports, re-imports) get a duplicate descriptor.
+        static std::mutex cacheMutex;
+        static std::map<std::string, std::pair<int, bool>> cache;   // path -> (fd, read-only)
+        int saved = errno;
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(path);
+        if (it != cache.end() && (readOnly || !it->second.second)) {
+            fd = ::fcntl(it->second.first, F_DUPFD_CLOEXEC, 0);
+        } else {
+            fd = authopenDevice(path, readOnly);
+            if (fd >= 0) {
+                if (it != cache.end()) ::close(it->second.first);
+                cache[path] = {::fcntl(fd, F_DUPFD_CLOEXEC, 0), readOnly};
+            }
+        }
+        if (fd < 0) errno = saved;
+    }
+#endif
     if (fd < 0) return sysError("open " + path);
     DeviceInfo i;
     i.name = path;
