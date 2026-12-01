@@ -75,6 +75,9 @@ public:
     vdev::Vdev& root() { return *m_root; }
     const NvList& config() const { return m_config; }
     space::SpaceStats spaceStats() const;
+    // Space available to datasets (S13 §4.9): deflated normal class space
+    // minus slop, deferred frees and everything charged to the root directory.
+    uint64_t availableBytes();
 
     // zfs create -V: a volume `name` (pool/a/b) of `volsize` bytes.
     Result<void> createVolume(const std::string& name, uint64_t volsize, uint32_t volblocksize);

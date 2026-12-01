@@ -117,6 +117,8 @@ public:
     // Frees that were refused (range not allocated, outside a metaslab,
     // unknown vdev): count and the last reason.  Such frees change nothing.
     virtual uint64_t refusedFrees() const { return 0; }
+    // S13 §4.9: normal class space D_n in deflated bytes.
+    virtual uint64_t normalClassSpace() const { return 0; }
     virtual std::string lastRefusal() const { return {}; }
 };
 

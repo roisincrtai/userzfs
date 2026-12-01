@@ -351,6 +351,12 @@ public:
         return st;
     }
 
+    uint64_t normalClassSpace() const override {
+        uint64_t dn = 0;
+        for (const auto& t : m_tops) dn += ((uint64_t(t.ms.size()) << t.shift) / 512) * t.ratio;
+        return dn;
+    }
+
     uint64_t slopSpace() const override {
         // S13 §4.9 with E = 0: D_n in deflated bytes.
         uint64_t dn = 0;

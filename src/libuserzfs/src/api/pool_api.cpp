@@ -375,6 +375,7 @@ int uzfs_pool_datasets(uzfs_pool_t* pool, char** out_json) {
         if (d.volblocksize) j.field("volblocksize", d.volblocksize);
         if (d.kind == dsl::DatasetKind::Snapshot) j.field("volume_snapshot", d.volumeSnapshot);
         if (d.inconsistent) j.field("inconsistent", true);
+        if (d.hasAvailable) j.field("available", d.available);
         j.endObject();
     }
     j.endArray().endObject();

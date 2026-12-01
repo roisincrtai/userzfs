@@ -944,6 +944,16 @@ WritablePool::~WritablePool() = default;
 
 space::SpaceStats WritablePool::spaceStats() const { return m_space->stats(); }
 
+uint64_t WritablePool::availableBytes() {
+    const uint64_t dn = m_space->normalClassSpace();
+    const auto st = m_space->stats();
+    const uint64_t deferred = st.size ? uint64_t(double(st.deferred) * double(dn) / double(st.size)) : 0;
+    uint64_t used = 0;
+    if (auto r = dir(m_rootDir)) used = r->used;
+    const uint64_t taken = m_space->slopSpace() + deferred + used;
+    return dn > taken ? dn - taken : 0;
+}
+
 // ---------------------------------------------------------------------------
 // Datasets and volumes
 
@@ -1040,6 +1050,10 @@ Result<DatasetInfo> WritablePool::describe(Dataset& d) {
     i.creationTxg = rec->creationTxg;
     i.guid = rec->guid;
     i.inconsistent = rec->flags & kDsFlagInconsistent;
+    if (!d.snapshot) {
+        i.hasAvailable = true;
+        i.available = availableBytes();   // no quotas or reservations yet
+    }
     if (!d.snapshot && dr->origin && dr->origin != m_originSnap) {
         i.originObject = dr->origin;
         for (auto& [n, o] : m_datasets)

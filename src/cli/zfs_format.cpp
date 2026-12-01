@@ -102,7 +102,11 @@ std::string datasetProperty(const Value& d, const std::string& prop, bool parsab
     }
     if (prop == "compressratio" || prop == "refcompressratio") return d.get("compressratio").asString();
     if (prop == "readonly") return d.has("readonly") ? d.get("readonly").asString() : "on";
-    if (prop == "avail" || prop == "available" || prop == "mountpoint" || prop == "mounted") return "-";
+    if (prop == "avail" || prop == "available") {
+        if (!d.has("available")) return "-";
+        return parsable ? std::to_string(u64(d.get("available"))) : niceNumber(u64(d.get("available")));
+    }
+    if (prop == "mountpoint" || prop == "mounted") return "-";
     return "-";
 }
 

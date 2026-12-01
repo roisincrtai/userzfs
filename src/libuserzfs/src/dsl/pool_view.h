@@ -36,6 +36,8 @@ struct DatasetInfo {
     uint64_t originObject = 0;   // clones: the origin snapshot's dataset object
     uint64_t volsize = 0, volblocksize = 0;   // volumes and their snapshots
     bool inconsistent = false;
+    bool hasAvailable = false;   // writable pools report available space
+    uint64_t available = 0;
 };
 
 // A volume opened for reading (S12).
