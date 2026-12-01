@@ -312,6 +312,130 @@ void sweep(const std::string& kind, size_t ndev) {
 
 } // namespace
 
+// Power loss during dataset operations (snapshot, rollback, clone, destroy):
+// afterwards the pool imports at a committed txg with that txg's head
+// contents, and every DSL identity holds.
+void runDatasetOps(uint64_t cutAt, uint32_t seed) {
+    const std::string tag = "cd-" + std::to_string(cutAt);
+    Power power;
+    power.rng.seed(seed);
+    std::vector<std::string> specs, mediaSpecs;
+    for (size_t i = 0; i < 2; ++i) {
+        auto m = platform::makeMemoryDevice(tag + "-m" + std::to_string(i), 96ull << 20, 512);
+        auto c = std::make_shared<CachedDevice>(m, power);
+        const std::string cn = tag + "-c" + std::to_string(i), mn = tag + "-m" + std::to_string(i);
+        (void)registry().destroyRamDisk(cn);
+        (void)registry().destroyRamDisk(mn);
+        CHECK(registry().addRamDisk(cn, c).ok());
+        CHECK(registry().addRamDisk(mn, m).ok());
+        specs.push_back("ram:" + cn);
+        mediaSpecs.push_back("ram:" + mn);
+    }
+    auto cleanup = [&] {
+        for (const auto& s : specs) (void)registry().destroyRamDisk(s.substr(4));
+        for (const auto& s : mediaSpecs) (void)registry().destroyRamDisk(s.substr(4));
+    };
+    const uint64_t volsize = 2ull << 20;
+    std::map<uint64_t, std::string> headAt;   // txg -> SHA of cd/vol committed in it
+    std::vector<uint8_t> image(volsize, 0);
+    std::map<std::string, std::vector<uint8_t>> snaps;
+    {
+        dsl::CreateOptions o;
+        o.name = "cd";
+        o.tops.push_back({"mirror", specs});
+        auto p = dsl::WritablePool::create(o);
+        if (!p) { uzt::fail(__FILE__, __LINE__, "create: " + p.error().message); cleanup(); return; }
+        auto& w = **p;
+        CHECK(w.createVolume("cd/vol", volsize, 4096).ok());
+        headAt[w.lastTxg()] = sha(image);
+        power.writes = 0;
+        power.cutAt = cutAt;
+        std::mt19937_64 rng(seed);
+        auto writeSome = [&]() -> bool {
+            auto v = w.openVolume("cd/vol", false);
+            if (!v) return false;
+            for (int i = 0; i < 4; ++i) {
+                uint64_t len = 4096 * (1 + rng() % 16), off = (rng() % ((volsize - len) / 4096)) * 4096;
+                std::vector<uint8_t> d(len);
+                for (auto& b : d) b = uint8_t(rng());
+                if (!(*v)->write(off, d)) return false;
+                std::memcpy(image.data() + off, d.data(), len);
+            }
+            const uint64_t before = w.lastTxg();
+            headAt[before + 1] = sha(image);
+            return bool((*v)->flush());
+        };
+        // Each operation commits; record what the head holds after it.
+        auto op = [&](Result<void> r) -> bool {
+            headAt[w.lastTxg()] = sha(image);
+            return bool(r);
+        };
+        int n = 0;
+        for (int round = 0; round < 10 && !power.off; ++round) {
+            if (!writeSome()) break;
+            std::string s = "cd/vol@s" + std::to_string(n++);
+            const uint64_t t0 = w.lastTxg();
+            for (uint64_t t = t0 + 1; t <= t0 + 3; ++t) headAt[t] = sha(image);   // sync + snapshot txgs
+            if (!op(w.createSnapshot(s))) break;
+            snaps[s] = image;
+            if (!writeSome()) break;
+            if (round % 3 == 1) {
+                const uint64_t t1 = w.lastTxg();
+                auto newest = snaps.rbegin()->second;
+                for (uint64_t t = t1 + 1; t <= t1 + 3; ++t) headAt[t] = sha(image);
+                headAt[t1 + 2] = sha(newest);
+                headAt[t1 + 3] = sha(newest);
+                if (!w.rollback(snaps.rbegin()->first)) break;
+                image = newest;
+                headAt[w.lastTxg()] = sha(image);
+            }
+            if (round % 3 == 2 && snaps.size() > 1) {
+                for (uint64_t t = w.lastTxg() + 1; t <= w.lastTxg() + 3; ++t) headAt[t] = sha(image);
+                if (!op(w.destroySnapshot(snaps.begin()->first))) break;
+                snaps.erase(snaps.begin());
+            }
+            if (round == 4) {
+                for (uint64_t t = w.lastTxg() + 1; t <= w.lastTxg() + 3; ++t) headAt[t] = sha(image);
+                if (!op(w.cloneSnapshot(snaps.rbegin()->first, "cd/cl"))) break;
+            }
+        }
+        if (!power.off)
+            for (const auto& s : specs) {
+                auto dev = registry().findRamDisk(s.substr(4));
+                if (auto c = std::dynamic_pointer_cast<CachedDevice>(dev)) c->cut();
+            }
+    }
+    auto pools = pool::findPools(pool::readLabels(mediaSpecs));
+    const pool::PoolCandidate* cand = nullptr;
+    for (const auto& c : pools)
+        if (c.name == "cd") cand = &c;
+    if (!cand) { uzt::fail(__FILE__, __LINE__, tag + ": pool not found after power loss"); cleanup(); return; }
+    auto w = dsl::WritablePool::open(*cand);
+    if (!w) { uzt::fail(__FILE__, __LINE__, tag + ": open: " + w.error().message); cleanup(); return; }
+    const uint64_t txg = (*w)->lastTxg();
+    auto vol = (*w)->openVolume("cd/vol", true);
+    if (vol) {
+        std::vector<uint8_t> got(volsize);
+        CHECK((*vol)->read(0, got).ok());
+        auto it = headAt.find(txg);
+        if (it == headAt.end()) uzt::fail(__FILE__, __LINE__, tag + ": imported at unrecorded txg " + std::to_string(txg));
+        else if (it->second != sha(got)) uzt::fail(__FILE__, __LINE__, tag + ": head contents differ at txg " + std::to_string(txg));
+        vol->reset();
+    } else {
+        uzt::fail(__FILE__, __LINE__, tag + ": volume: " + vol.error().message);
+    }
+    auto inv = (*w)->checkInvariants();
+    if (!inv) uzt::fail(__FILE__, __LINE__, tag + ": invariants: " + inv.error().message);
+    else for (const auto& m : *inv) uzt::fail(__FILE__, __LINE__, tag + ": " + m);
+    CHECK((*w)->exportPool().ok());
+    cleanup();
+}
+
+TEST(crash_power_loss_dataset_ops) {
+    std::mt19937 rng(11);
+    for (int i = 0; i < 30; ++i) runDatasetOps(1 + rng() % 2500, 300 + i);
+}
+
 TEST(crash_power_loss_labels) {
     // Every write of the re-import / write / export sequence, until a run
     // completes without reaching the cut.
