@@ -104,6 +104,10 @@ private:
         uint64_t objsetType = 0;
         std::unique_ptr<write::WritableObjectSet> os;   // opened on first write
         uint64_t pendingBytes = 0;
+        // Blocks killed by the last sync that the previous snapshot still
+        // references (S16 §5.9.3 case B): they go to the deadlist.
+        uint64_t prevSnapTxg = 0;
+        std::vector<format::BlockPointer> killedHeld;
     };
 
     // Creation steps.
@@ -128,6 +132,9 @@ private:
     Result<void> loadCatalog();
     Dataset* findDataset(const std::string& name);
     Result<write::WritableObjectSet*> objsetFor(Dataset& d);
+    void installKillHandler(Dataset& d);
+    Result<void> syncDataset(Dataset& d, uint64_t txg);
+    Result<void> processFreeBpobj(uint64_t txg);
     Result<DatasetInfo> describe(Dataset& d);
 
     Result<void> syncLocked();
@@ -154,6 +161,7 @@ private:
     bool m_newPool = false;
     uint64_t m_configObj = 0;
     uint64_t m_syncBplist = 0;     // object of sync_bplist (S16 §5.5.3)
+    uint64_t m_freeBpobj = 0;      // object of free_bpobj (S16 §5.5.4)
     uint64_t m_rootDir = 0, m_mosDir = 0, m_freeDir = 0, m_originDir = 0, m_originSnap = 0;
     std::map<std::string, std::unique_ptr<Dataset>> m_datasets;
     // $MOS charges waiting for the next pass (S16 §5.6 rule 6).

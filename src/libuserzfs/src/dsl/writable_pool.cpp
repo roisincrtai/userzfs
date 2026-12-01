@@ -3,6 +3,7 @@
 
 #include "writable_pool.h"
 
+#include "deadlist.h"
 #include "../zap/zap.h"
 #include "../zap/zap_writer.h"
 
@@ -175,27 +176,16 @@ Result<void> WritablePool::addHexKey(uint64_t zapObj, uint64_t value) {
 // Creation steps (S18 §6.5)
 
 Result<uint64_t> WritablePool::newBpobj(uint32_t blockSize, bool compressionOff) {
-    (void)compressionOff;   // the MOS is written without compression in version 1
-    auto obj = m_mos->createObject(kTypeBpobj, blockSize, kTypeBpobjHeader, kBpobjHeaderV2);
-    if (!obj) return obj.error();
-    auto r = m_mos->setBonus(*obj, std::vector<uint8_t>(kBpobjHeaderV2, 0));
-    if (!r) return r.error();
-    return *obj;
+    (void)compressionOff;   // the MOS is written without data compression in version 1
+    return Bpobj::create(*m_mos, blockSize);
 }
 
 Result<uint64_t> WritablePool::newDeadlist(bool withKeyZero) {
-    // S19 §3.1: ZAP of hex txg keys -> bpobj, bonus 51 of 320 bytes.
-    auto obj = m_mos->createObject(kTypeDeadlist, kMetaBlock, kTypeDeadlistHeader, kDeadlistHeaderSize);
+    // S19 §5.2; with key 0 for datasets created from $ORIGIN@$ORIGIN (§5.3).
+    auto obj = Deadlist::create(*m_mos);
     if (!obj) return obj.error();
-    if (auto r = zap::ZapWriter::createAt(*m_mos, *obj, kTypeDeadlist); !r) return r.error();
-    if (auto r = m_mos->setBonus(*obj, std::vector<uint8_t>(kDeadlistHeaderSize, 0)); !r) return r.error();
-    if (withKeyZero) {
-        // S19 §5.3 / S18 §6.5: one empty entry with key 0, its own bpobj
-        // (empty_bpobj is not enabled).
-        auto bp = newBpobj(131072, false);
-        if (!bp) return bp.error();
-        if (auto r = zap::ZapWriter(*m_mos, *obj).setUint64(hexKey(0), *bp); !r) return r.error();
-    }
+    if (withKeyZero)
+        if (auto r = Deadlist(*m_mos, *obj).addKey(0); !r) return r.error();
     return *obj;
 }
 
@@ -378,6 +368,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     auto freeBp = p->newBpobj(131072, false);
     if (!freeBp) return freeBp.error();
     if (auto r = od.setUint64("free_bpobj", *freeBp); !r) return r.error();
+    p->m_freeBpobj = *freeBp;
     // 5. $ORIGIN, its head D0 and the snapshot S0.
     auto originDir = p->newDirectory(*root, "$ORIGIN");
     if (!originDir) return originDir.error();
@@ -433,6 +424,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::create(const CreateOptions& 
     rootEntry->dsObj = *rds;
     rootEntry->objsetType = dmu::kObjsetTypeZfs;
     rootEntry->os = std::move(*ros);
+    p->installKillHandler(*rootEntry);
     p->m_datasets[p->m_name] = std::move(rootEntry);
 
     // Outside the DSL: config, creation_version, deflate, sync_bplist.
@@ -505,6 +497,7 @@ Result<std::unique_ptr<WritablePool>> WritablePool::open(const pool::PoolCandida
     }
     // Frees left in sync_bplist are processed by the first txg (S16 §5.5.3).
     if (auto sb = p->zapLookup(kObjectDirectory, "sync_bplist"); sb) p->m_syncBplist = *sb;
+    if (auto fb = p->zapLookup(kObjectDirectory, "free_bpobj"); fb) p->m_freeBpobj = *fb;
 
     std::vector<uint64_t> arrays, shifts;
     if (const auto* ch = p->m_vdevTree.getNvListArray("children"))
@@ -643,20 +636,9 @@ Result<void> WritablePool::syncLocked() {
             // Dataset object sets (S16 §5.6 rule 7), then their records.
             for (auto& [n, d] : m_datasets) {
                 if (!d->os || !d->os->dirty()) continue;
-                auto nr = d->os->sync(t, *m_writer);
-                if (!nr) return nr.error();
-                auto acc = d->os->takeAccounting();
-                auto rec = ds(d->dsObj);
-                if (!rec) return rec.error();
-                rec->rootBp = *nr;
-                rec->referenced += static_cast<uint64_t>(acc.used);
-                rec->compressed += static_cast<uint64_t>(acc.compressed);
-                rec->uncompressed += static_cast<uint64_t>(acc.uncompressed);
-                rec->unique += static_cast<uint64_t>(acc.used);
-                if (auto r = putDs(d->dsObj, *rec); !r) return r;
-                if (auto r = chargeDirectory(d->dirObj, acc.used, acc.compressed, acc.uncompressed, true); !r) return r;
-                d->pendingBytes = 0;
+                if (auto r = syncDataset(*d, t); !r) return r;
             }
+            if (auto r = processFreeBpobj(t); !r) return r;
         }
         if (pass == 1)
             if (auto r = processSyncBplist(t); !r) return r;
@@ -688,6 +670,100 @@ Result<void> WritablePool::syncLocked() {
     m_openTxg = t + 1;
     m_adminDirty = false;
     m_newPool = false;
+    return {};
+}
+
+void WritablePool::installKillHandler(Dataset& d) {
+    // S16 §5.9.3: a block born after the previous snapshot is freed (case
+    // A); one born at or before it is still in the snapshot (case B) and is
+    // kept for the deadlist.
+    Dataset* dp = &d;
+    d.os->setKillHandler([this, dp](const format::BlockPointer& bp, uint64_t txg) {
+        if (allocBirth(bp) <= dp->prevSnapTxg) dp->killedHeld.push_back(bp);
+        else m_writer->free(bp, txg);
+    });
+}
+
+Result<void> WritablePool::syncDataset(Dataset& d, uint64_t t) {
+    auto rec = ds(d.dsObj);
+    if (!rec) return rec.error();
+    d.prevSnapTxg = rec->prevSnapTxg;
+    d.killedHeld.clear();
+    auto nr = d.os->sync(t, *m_writer);
+    if (!nr) return nr.error();
+    auto acc = d.os->takeAccounting();   // born minus every killed block
+    rec = ds(d.dsObj);
+    if (!rec) return rec.error();
+    // Case B blocks: into the deadlist; the snapshot keeps their space.
+    SpaceTotals held, toSnapshots;
+    uint64_t prevUnique = 0;
+    DatasetRecord prev;
+    bool prevSameDir = false;
+    if (rec->prevSnap) {
+        auto pr = ds(rec->prevSnap);
+        if (!pr) return pr.error();
+        prev = *pr;
+        prevSameDir = prev.nextSnap == d.dsObj;
+    }
+    auto dirRec = dir(d.dirObj);
+    if (!dirRec) return dirRec.error();
+    uint64_t originTxg = 0;   // o of S16 §5.9.3: the origin's creation txg for clones
+    if (dirRec->origin && dirRec->origin != m_originSnap) {
+        auto o = ds(dirRec->origin);
+        if (!o) return o.error();
+        originTxg = o->creationTxg;
+    }
+    Deadlist dl(*m_mos, rec->deadlist);
+    for (const auto& bp : d.killedHeld) {
+        SpaceTotals sz = blockSpace(bp, *m_writer);
+        if (auto r = dl.insert(bp, sz); !r) return r;
+        held += sz;
+        const uint64_t a = allocBirth(bp);
+        if (prevSameDir && a > prev.prevSnapTxg) prevUnique += uint64_t(sz.used);
+        if (a > originTxg) toSnapshots.used += sz.used;
+    }
+    d.killedHeld.clear();
+    rec->rootBp = *nr;
+    rec->referenced += static_cast<uint64_t>(acc.used);
+    rec->compressed += static_cast<uint64_t>(acc.compressed);
+    rec->uncompressed += static_cast<uint64_t>(acc.uncompressed);
+    rec->unique += static_cast<uint64_t>(acc.used + held.used);
+    if (auto r = putDs(d.dsObj, *rec); !r) return r;
+    if (prevUnique) {
+        prev.unique += prevUnique;
+        if (auto r = putDs(rec->prevSnap, prev); !r) return r;
+    }
+    if (auto r = chargeDirectory(d.dirObj, acc.used + held.used, acc.compressed + held.comp, acc.uncompressed + held.uncomp, true); !r)
+        return r;
+    if (toSnapshots.used) {
+        auto dr = dir(d.dirObj);
+        if (!dr) return dr.error();
+        if (dr->flags & kDirFlagUsedBreakdown) {
+            dr->breakdown[kUsedByDataset] -= uint64_t(toSnapshots.used);
+            dr->breakdown[kUsedBySnapshots] += uint64_t(toSnapshots.used);
+            if (auto r = putDir(d.dirObj, *dr); !r) return r;
+        }
+    }
+    d.pendingBytes = 0;
+    return {};
+}
+
+Result<void> WritablePool::processFreeBpobj(uint64_t txg) {
+    // S16 §5.5.4: blocks queued by destroys are freed; $FREE gives back
+    // their charge.  Version 1 processes the whole list in one txg.
+    if (!m_freeBpobj) return {};
+    Bpobj fb(*m_mos, m_freeBpobj);
+    auto h = fb.header();
+    if (!h) return h.error();
+    if (h->entries == 0 && h->subCount == 0) return {};
+    auto removed = fb.processAll([&](const format::BlockPointer& bp) -> Result<void> {
+        if (bp.isGang()) return makeError(UZFS_ENOTSUP, "free_bpobj lists a gang block; freeing it is not supported yet");
+        if (!bp.embedded) m_writer->free(bp, txg);
+        return {};
+    });
+    if (!removed) return removed.error();
+    if (m_freeDir)
+        if (auto r = chargeDirectory(m_freeDir, -removed->used, -removed->comp, -removed->uncomp, true); !r) return r;
     return {};
 }
 
@@ -884,6 +960,7 @@ Result<write::WritableObjectSet*> WritablePool::objsetFor(Dataset& d) {
     if (!os) return os.error();
     applyPolicy(**os);
     d.os = std::move(*os);
+    installKillHandler(d);
     return d.os.get();
 }
 
@@ -920,6 +997,7 @@ Result<void> WritablePool::createVolume(const std::string& name, uint64_t volsiz
     entry->dsObj = *h;
     entry->objsetType = dmu::kObjsetTypeZvol;
     entry->os = std::move(*os);
+    installKillHandler(*entry);
     m_datasets[name] = std::move(entry);
     m_adminDirty = true;
     return syncLocked();
@@ -931,12 +1009,7 @@ Result<std::unique_ptr<WritableVolume>> WritablePool::openVolume(const std::stri
     if (!d) return makeError(UZFS_ENOENT, "no such volume '" + name + "'");
     if (d->objsetType != dmu::kObjsetTypeZvol) return makeError(UZFS_EINVAL, "'" + name + "' is not a volume");
     if (d->snapshot && !readOnly) return makeError(UZFS_EROFS, "snapshots are read-only");
-    if (!readOnly) {
-        auto rec = ds(d->dsObj);
-        if (!rec) return rec.error();
-        if (rec->prevSnap != m_originSnap)
-            return makeError(UZFS_ENOTSUP, "writing volumes that have snapshots is not supported yet");
-    }
+
     auto os = objsetFor(*d);
     if (!os) return os.error();
     auto info = (*os)->info(1);

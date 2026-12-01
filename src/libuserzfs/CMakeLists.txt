@@ -34,6 +34,7 @@ add_library(userzfs_engine STATIC
     src/dsl/pool_view.cpp
     src/dsl/dsl_records.cpp
     src/dsl/writable_pool.cpp
+    src/dsl/deadlist.cpp
     src/space/space_manager.cpp
     src/pool/pool_writer.cpp
     src/write/object_writer.cpp

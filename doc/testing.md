@@ -133,6 +133,7 @@ a second time.
 | natively modified, re-written by libuserzfs | the same five | pass |
 | mkpool with lzjb metadata and a filled volume destroyed before export | stripe, mirror, raidz1 | pass (no leaks: the freed space is back in the space maps) |
 | `write.sh` through userzfsd | stripe, mirror, raidz2 at ashift 12; NBD-written data | pass |
+| native pools whose volume has snapshots (`make-native-snap.sh`), head rewritten by libuserzfs | stripe, raidz1 | pass: snapshots unchanged, killed blocks in the deadlist, no leaks |
 | raw block devices in `uzfs-linux` (`linux-write-*.sh`) | raidz1 of four disks; ext4 written by open-iscsi, data by the kernel NBD client (16/16 client checks) | pass (disk leaves imported natively through loop devices) |
 
 ## Crash consistency (`userzfs_stress`)
