@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 |
 
@@ -129,6 +129,20 @@ None of these flags is portable: none is covered by the portable MAC.
 When a flag is clear, the corresponding accounting objects exist but may be
 incomplete; S37 defines the upgrade (rescan) that sets them.
 
+**Flags = 0 with a non-zero type is valid.** The flags only report the state
+of accounting; they never affect how the object set is read. Flags are 0 in:
+
+- the MOS (type 1), always;
+- every volume object set (type 3) and its snapshots: accounting is kept only
+  for filesystems;
+- filesystems (type 2) of pools below version 15, filesystems created before
+  their pool had user accounting and not yet upgraded, and filesystems
+  created by a raw (encrypted) receive until their accounting is rebuilt.
+
+A reader must not reject a root because its flags are 0, and must not infer
+anything about the contents from the flags except the completeness of
+accounting.
+
 ### 3.4 Special object numbers
 
 | Object number | Object |
@@ -157,6 +171,19 @@ dnode of type 0.
 
 A root block pointer that is a hole describes an **empty object set**: all
 fields zero.
+
+**A non-hole root always has an allocated meta-dnode.** Writers allocate the
+meta-dnode (type 10, at least one block pointer, at least one level) in the
+same txg in which they first write the root, and never free it. So:
+
+| Root | Meta-dnode | Meaning |
+|---|---|---|
+| hole | — | empty object set (no objects) |
+| not a hole | type 10, every block pointer a hole | valid; an object set with no allocated objects |
+| not a hole | type 10, some block pointers not holes | normal |
+| not a hole | type 0 (free), or nblkptr = 0, or levels = 0 | **corrupt**: no writer produces it. A reader reports the object set as damaged rather than treating it as empty. |
+
+The type field (3.2) of a non-hole root is likewise never 0.
 
 ### 4.2 Size class a writer uses
 
@@ -278,3 +305,11 @@ with the pool image and offset.
 |---|---|---|
 | Q1 | Do pools written by older implementations use meta-dnode data block sizes other than 16 KiB, or indirect block shifts other than 17 (for example 14)? The reading rules handle any value; golden pools from old versions would confirm what occurs. | open |
 | Q2 | Confirm that a writer extends a V1 or V2 root to the current class on its first write after import (4.2), and that no implementation writes a class smaller than an existing root. | open (M6) |
+| Q3 | Is a non-zero object-set type with flags 0 valid? Is a free meta-dnode in a non-hole root valid (an empty object set)? | answered (rev. 2): flags 0 is valid (3.3); a free meta-dnode in a non-hole root is corrupt (4.1) |
+
+## 8. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 3.3: flags 0 with a non-zero type is valid; 4.1: a non-hole root always has an allocated meta-dnode; open question Q3 answered |

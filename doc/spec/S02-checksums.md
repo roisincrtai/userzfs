@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M0 |
 
@@ -263,6 +263,37 @@ The same rule applies to embedded-checksum blocks of encrypted datasets
 (intent-log blocks). The folded words go into the record, and the stored
 words 2–3 are kept.
 
+### 7.1 What the checksum covers in crypt variants
+
+For every crypt variant (S07 2.7) the checksum is computed by the algorithm in
+the block pointer's checksum field over **exactly the psize bytes stored on
+disk**, as for any other block, and then truncated (and folded) as above. It
+is computed after compression and after encryption, so:
+
+| Variant | Stored bytes the checksum covers | MAC (words 14–15) |
+|---|---|---|
+| encrypted (level 0, encrypted type) | the ciphertext (for dnode blocks: the block with encrypted bonus areas, S28) | MAC of the encryption; needs the dataset key |
+| authenticated (level 0, type not encrypted) | the block contents in clear (compressed if compression is on) | keyed MAC over the same stored bytes; needs the dataset key |
+| indirect-MAC (level > 0) | the indirect block in clear (compressed if compression is on), i.e. its block pointers | a keyless checksum of the child block pointers' MACs and authenticated fields (S28); can be recomputed without the key |
+| object set (type DMU objset) | the object-set root in clear | full 256-bit checksum in words 12–15; the MACs are inside the root (S09) |
+
+Consequences for a reader that does not (yet) verify MACs:
+
+- Matching the truncated (and, for non-dedup-capable algorithms, folded)
+  words `w[0]`, `w[1]` is the complete **integrity** check the format defines
+  for authenticated and indirect-MAC blocks: it covers every stored byte of
+  the block, with 128 bits of checksum instead of 256. No other check of the
+  stored bytes exists apart from the MAC.
+- The checksum gives no **authenticity**: anyone can recompute it. Only the
+  MAC (S28) shows that the block was written by a holder of the key.
+- For indirect-MAC blocks, the checksum-of-MACs in words 14–15 is an extra
+  check of the child pointers' MAC fields and can be verified without the
+  key once S28 is available. It is not needed for integrity of the indirect
+  block itself.
+- Encrypted blocks can be checksum-verified without the key (the checksum is
+  over the ciphertext), but their contents cannot be used without
+  decryption (S28).
+
 ## 8. Test vectors
 
 These vectors were computed from the definitions above, not taken from
@@ -295,3 +326,11 @@ implementation. They will be added from golden pools (M12).
 | # | Question | Status |
 |---|---|---|
 | Q1 | Confirm the Edon-R cross-endian behaviour (4.6) on golden pools written by hosts of both byte orders. | open (M12) |
+| Q2 | For authenticated and indirect-MAC blocks, is matching the folded checksum words alone enough as an integrity check before MAC verification is implemented? | answered (rev. 2): yes for integrity, not for authenticity; see 7.1 |
+
+## 10. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | new 7.1: what the checksum covers in crypt variants; open question Q2 answered |

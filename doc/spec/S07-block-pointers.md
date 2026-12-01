@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 |
 
@@ -272,9 +272,26 @@ Member block pointers, as written:
 |---:|---|---|
 | 0 | data | the payload is the block's contents (compressed with the compression field). Requires feature `embedded_data` (S03). |
 | 1 | reserved | never written. A reader treats it as unreadable. |
-| 2 | redacted | the block's contents are absent (redacted receive, feature `redacted_datasets`). No payload. lsize field = block size. Reading it is an error. |
+| 2 | redacted | the block's contents are absent (redacted receive, feature `redacted_datasets`). No payload. lsize field = block size. Reading it is an error (below). |
 
 Values ≥ 3 are invalid.
+
+**Reading a redacted block pointer.** A block pointer with E = 1 and
+etype = 2 marks a block whose contents were deliberately left out when the
+dataset was received from a redacted stream (S24). The condition is:
+
+- the contents are **not on disk anywhere** and are **not zeros**: a reader
+  must not return zeros for it (unlike a hole, 4.6);
+- any request that needs the block's contents fails. The reference
+  implementation reports it as an I/O error; which error code a reader
+  returns is the reader's API choice, not a format fact;
+- a traversal that does not need the contents (space accounting, listing
+  block pointers, send of a redacted dataset) skips it like a hole: there is
+  no DVA, so nothing is read;
+- such block pointers occur only in datasets that carry the per-dataset entry
+  of feature `com.delphix:redacted_datasets` (S03 5.4, S18 3.4). A dataset
+  without that entry never contains them; finding one there means
+  corruption.
 
 ## 4. Algorithms
 
@@ -315,7 +332,8 @@ by the vdev field:
   on the children by S21, S29 or S31; each resulting child offset is then
   increased by 0x400000.
 - **Indirect vdev** (after device removal): remapped by S30 before the
-  rules above apply.
+  rules above apply. A reader without S30 support treats the DVA as an
+  unreadable copy (S05 6.7).
 
 The asize bytes starting at the DVA offset are the allocation.
 For a normal (non-gang) block, a reader reads psize bytes from that location
@@ -497,7 +515,7 @@ B where the algorithm reads words (S02 section 5).
 
 Before using a block pointer, a reader checks the following. Any failure
 makes the block pointer invalid (treated as a checksum error, never
-followed).
+followed), with the per-DVA exception for check 9 described below.
 
 All block pointers:
 
@@ -513,6 +531,16 @@ Embedded (E = 1), additionally:
 
 No further checks apply to embedded block pointers and holes.
 
+**Holes and checks 1–3.** Checks 1–3 are defined for holes too. Every hole
+a writer produces passes them: an all-zero hole has type 0, compression 0 and
+lsize field 0; a hole with birth (4.6) has a valid type, compression 0 and the
+lsize of a real block. A hole that fails check 1, 2 or 3 is therefore corrupt.
+The reference implementation applies the checks to holes when it traverses a
+pool to verify it (import verification, scrub) and counts a failing hole as a
+metadata error; its ordinary read path returns zeros for a hole without
+examining these fields. Rejecting such a hole is consistent with the format;
+so is reading it as zeros, since a hole has no contents to verify.
+
 Normal and gang block pointers, additionally:
 
 6. DVA[0] has asize ≠ 0;
@@ -525,6 +553,37 @@ Normal and gang block pointers, additionally:
      its configuration, S05), where size is asize_bytes for a normal DVA and
      the header's allocated size for a gang DVA. (A vdev that is missing
      during import cannot be checked.)
+
+**Gang DVAs in check 9.** The asize field of a gang DVA is the total for the
+whole gang tree (2.2) and is not what lies at the DVA's offset. Check 9 uses
+instead the allocated size of a **512-byte** block on that top-level vdev,
+which depends only on the vdev's configuration and is known before the header
+is read:
+
+| Top-level vdev | Size used for a gang DVA |
+|---|---|
+| leaf, mirror (and `replacing`/`spare` inside them) | 2^ashift |
+| raidz with parity p | (p + 1) × 2^ashift (S21 4.7 with psize 512) |
+| dRAID, anyRAID | S29, S31 |
+
+This is the allocated size of the smallest possible block on the vdev. A
+dynamic gang header has S ≤ the vdev's minimum allocation size (4.8: 2^ashift,
+except dRAID), so it occupies exactly the same allocation as a 512-byte
+header; the check covers classic and dynamic headers alike. The value is the
+same for every txg (raidz expansion does not change it, since a one-sector
+block always takes p + 1 sectors).
+
+**Scope of a check-9 failure.**
+
+- With the **trusted** configuration (after the MOS configuration has
+  replaced the label configuration, S05 8.5), a failure of check 9 for any
+  one DVA makes the **whole block pointer** invalid. No DVA of it is read.
+- While the configuration is still **untrusted** (reading the MOS during
+  import, before step 3 of S05 8.5), the reference implementation does not
+  apply check 9 to the block pointer as a whole. Instead, each DVA that would
+  fail check 9 against the configuration in use is skipped, and the block is
+  read from the remaining DVAs; if none remain, the block is unreadable. The
+  block checksum still decides whether the data read is correct.
 
 Further consistency checks a reader may apply (all hold for correctly
 written pools):
@@ -585,10 +644,11 @@ Payload psize = 22 bytes, lsize = 512 bytes.
 - Property word: lsize field 511 = 0x1FF (bits 0–24); psize field 21 → 21 ×
   2²⁵ = 0x2A000000; compression 15 and E → byte 4 = 0x8F; etype 0; type 0x13;
   level 0; B = 1. Word 6 = `0x8013008F2A0001FF`.
-- Payload words: word 0 = `0x6C65687F12000000` (bytes 0–7, the first byte in
-  the low bits), word 1 = `0xE2FF00010A006F6C` (bytes 8–15), word 2 =
-  `0x0000000000000050` (bytes 16–21 then two zero bytes). Words 3–5, 7–9 and
-  11–15 are 0.
+- Payload words: word 0 = `0x6C65687F12000000` (bytes 0–7: `00 00 00 12 7F
+  68 65 6C`, the first byte in the low bits), word 1 = `0xE2FF0001000A6F6C`
+  (bytes 8–15: `6C 6F 0A 00 01 00 FF E2`), word 2 = `0x0000000000000050`
+  (bytes 16–21 then two zero bytes). Words 3–5, 7–9 and 11–15 are 0.
+  (Revision 1 printed word 1 incorrectly as `0xE2FF00010A006F6C`.)
 - Word 10 = logical birth, e.g. 100 = 0x64.
 - zdb prints `EMBEDDED [L0 ZFS plain file] et=0 lz4 size=200L/16P birth=100L`.
 
@@ -658,3 +718,15 @@ and dynamic header), each with the pool image and offset.
 | Q2 | Dynamic gang headers on raidz and dRAID: confirm that the header size a writer obtains (smallest allocated size, converted back to a data size) always equals the reader's rule (smallest minimum allocation size), including after raidz expansion. | open (M9, M14) |
 | Q3 | Example 3's lz4 encoding was built by hand from the LZ4 block format. Confirm that it decodes with the reference lz4 library, and record the bytes an actual writer produces for the same input. | open (M1) |
 | Q4 | Gang blocks in encrypted datasets: which of the gang header and members carry crypt parameters. To be specified with S28. | open (M13) |
+| Q5 | Do checks 1–3 of 4.10 apply to holes (should corrupt holes be rejected)? | answered (rev. 2): yes; see 4.10, "Holes and checks 1–3" |
+| Q6 | Check 9 for gang DVAs: the header's allocated size seems unknown before reading. | answered (rev. 2): it is the allocated size of a 512-byte block on the vdev; see 4.10, "Gang DVAs in check 9" |
+| Q7 | Is a check-9 failure per DVA or for the whole block pointer? | answered (rev. 2): whole pointer with the trusted configuration; per DVA while it is untrusted; see 4.10, "Scope of a check-9 failure" |
+| Q8 | Example 3, payload word 1: the bytes `6C 6F 0A 00 01 00 FF E2` pack to `0xE2FF0001000A6F6C`, not the printed value. | answered (rev. 2): confirmed and corrected in 4.11 |
+| Q9 | Which error does reading a redacted embedded block produce? | answered (rev. 2): see section 3, "Reading a redacted block pointer"; the error code is the API's choice |
+
+## 8. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 3: reading a redacted block pointer; 4.2: indirect DVAs without S30 support; 4.10: holes and checks 1–3, gang DVAs in check 9, scope of a check-9 failure; 4.11 example 3: payload word 1 corrected to `0xE2FF0001000A6F6C`; open questions Q5–Q9 answered |

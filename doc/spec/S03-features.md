@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M0 |
 
@@ -181,6 +181,20 @@ A reader opening a version-5000 pool:
 4. Enabled but inactive features (refcount 0) never block import, whether
    supported or not.
 
+**Order of the checks.** Check 1 is made on the label configuration chosen
+with the uberblock (S06 5.5 step 6), **before any block of the MOS is read**:
+an unsupported GUID there means the MOS cannot be read safely, so the pool is
+refused at that point. Checks 2 and 3 can only be made after the MOS is open.
+Check 2 is an additional check, not a replacement for check 1: the two lists
+can differ (the label lists only MOS-flagged features).
+
+**What "supported" means for a reader.** A reader supports a feature when it
+reads correctly every on-disk structure the feature changes, within the data
+that reader reads. A reader that reads only part of a pool (for example only
+volumes) needs to implement only the features that change that part; S12 5.7
+lists them for volumes. A feature whose structures the reader never reads
+counts as supported by it.
+
 A writer must not activate a feature it does not support, and must never
 change the refcount of an unknown GUID.
 
@@ -279,3 +293,10 @@ property `compatibility` names one or more files (S20).
 | # | Question | Status |
 |---|---|---|
 | Q1 | Should libuserzfs import legacy pools (versions 1–28)? The format is a subset of 5000 with no features. Proposal: read-write import for version 28, read-only for older versions, never upgrade automatically. | open |
+
+## 11. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 7: order of the label-level and MOS-level feature checks; what "supported" means for a reader that reads part of a pool |

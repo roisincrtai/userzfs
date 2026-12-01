@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 |
 
@@ -149,6 +149,71 @@ not yet in the block tree. A reader that presents the volume's latest
 contents must replay them (S17). A read-only reader that does not replay
 presents the state of the last synced txg.
 
+A **snapshot** of a volume never has records to replay. In pools of version
+≥ 26 its object-set root may still carry a non-zero intent-log header, copied
+from the head when the snapshot was taken; that header is ignored. A snapshot
+presents exactly its block tree. (A clone made from the snapshot starts with
+the header cleared.)
+
+### 5.6 Checks before presenting a volume read-only
+
+In addition to 5.1, a reader that serves a volume (or a volume snapshot) must
+check, in this order:
+
+1. **Pool open and feature checks** (S06 5.5, S03 7). For a read-only open
+   only `features_for_read` matters; read-only compatible features (S03 flag
+   R) never block it. 5.7 lists which features change what a volume reader
+   decodes.
+2. **Dataset state** (S18 6.3): the dataset's flag bit 0 (inconsistent) must
+   be clear. A dataset that is being received, or whose receive did not
+   finish, is not presented. Hidden datasets (names with `%`, S18 4.1) are
+   receive temporaries and are not presented as volumes.
+3. **Root block pointer:** it must not be a hole. A hole root is an empty
+   object set without a type (S09 4.1), so it is not a volume.
+4. **Object-set type** = 3 (5.1 step 1).
+5. **Encryption:** the object set is encrypted if the dataset's directory has
+   the entry `com.datto:crypto_key_obj` (S18 3.4); its root block pointer then
+   has X = 1 (S07 2.7). The data object's type (23) is an encrypted type, so
+   every data block of the volume is ciphertext. Without the key (S28) the
+   contents cannot be presented. A reader without encryption support refuses
+   such a volume; it can still verify checksums (S02 7.1) but not decrypt.
+6. **Redaction:** if the dataset carries the per-dataset entry of
+   `com.delphix:redacted_datasets` (S18 3.4), some data blocks may be
+   redacted block pointers (S07 section 3). Reads of those ranges fail; they
+   must not be presented as zeros. Whether to present such a volume at all
+   is policy.
+7. **Per-dataset features:** the dataset's per-dataset feature entries
+   (S18 3.4) must all be supported (normally guaranteed by step 1).
+
+Nothing in the volume's own objects (data object, volume ZAP) depends on DSL
+properties: `volsize` and `volblocksize` come only from 3.2 and 3.3, and the
+properties `readonly`, `volmode` and `snapdev` (S20) only decide how software
+exposes the volume, not how it is read.
+
+### 5.7 Features that change what a volume reader decodes
+
+The path from the uberblock to a volume's data is: MOS (S08, S09), DSL
+directories and datasets (S18), the volume's object set (S09), its dnodes
+(S10), the volume ZAP (S11) and the data object's block tree (S07, S10).
+Features that are not read-only compatible (S03 8), by their effect on that
+path:
+
+| Effect | Features |
+|---|---|
+| change how DVAs map to devices (any block) | `device_removal` (S30), `draid`, `draid_failure_domains` (S29), `raidz_expansion`, `anyraid` (S31) |
+| change gang blocks (any block) | `dynamic_gang_header` (S07 4.8) |
+| change block pointers or block contents of volume data and metadata | `embedded_data` (S07 2.6), `lz4_compress`, `zstd_compress` (S04), `sha512`, `skein`, `edonr`, `blake3` (S02), `large_blocks` (blocks above 128 KiB), `encryption` (S28), `redacted_datasets` (S07 section 3) |
+| change DSL objects on the path | `extensible_dataset` (ZAP-form directories and datasets, S18 3.4) |
+| add a key to the MOS configuration only | `vdev_zaps_v2` (S05 6.6; nothing to decode) |
+| no effect on what a volume reader decodes | `hole_birth` (holes read as zeros either way), `head_errlog` (error logs, S22), `bookmark_v2`, `redaction_bookmarks`, `bookmark_written`, `redaction_list_spill` (bookmark records), `multi_vdev_crash_dump`, `large_dnode` and `longname` (filesystem object sets only: the `dnodesize` property applies only to filesystems, and volume object sets and the MOS hold 512-byte dnodes) |
+
+A reader satisfies the import check (S03 7) for a feature when it reads
+correctly every structure the feature changes within the data it reads. The
+features in the last row change nothing a volume reader reads; the others
+must be implemented for every pool in which they are active. A read-only
+reader still decodes dnode slot maps generically (S09 4.5), since the format
+does not forbid large dnodes in other object sets.
+
 ## 6. Invariants
 
 - V > 0.
@@ -177,3 +242,11 @@ To be filled from golden reference pools.
 |---|---|---|
 | Q1 | Older writers (other platforms or very old versions) may have stored additional entries in the volume ZAP or `volsize` in the DSL properties ZAP. Confirm on golden pools from other implementations; readers currently use 3.2 and ignore others. | open |
 | Q2 | Stale blocks beyond V after an interrupted shrink: the reference writer frees only from the new V to the end on each size change, so a later grow can expose stale data in `[old V, new V)`. libuserzfs should free that range before growing (section 6). Confirm on a golden pool whether such stale blocks occur in practice. | open |
+| Q3 | Is anything missing (here or in S03/S18) to serve volumes read-only? | answered (rev. 2): snapshot intent-log headers (5.5), checks before presenting a volume (5.6), features that change what a volume reader decodes (5.7); `$ORIGIN@$ORIGIN` root (S18 Q1) |
+
+## 9. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 5.5: snapshot intent-log headers; new 5.6: checks before presenting a volume read-only; new 5.7: features that change what a volume reader decodes; open question Q3 answered |

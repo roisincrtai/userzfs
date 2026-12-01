@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 |
 
@@ -234,8 +234,12 @@ The sum is unsigned 64-bit with wraparound. Test vector: root
 0x1a333333333333336 wrapped).
 
 A writer recomputes the sum on every txg sync. A reader checks it against the
-trusted (MOS) vdev tree (5.6). A mismatch means some vdevs are missing from the
-tree the reader built.
+trusted (MOS) vdev tree **after** the MOS is open (5.6). The check is not part
+of uberblock selection (5.5): no uberblock is skipped or preferred because of
+its `guid_sum`. The sum is over the vertices of the tree, whether or not
+their devices are present or readable, so absent devices do not change it. A
+mismatch means that the MOS configuration does not describe the vdev set the
+uberblock was written for.
 
 ### 5.2 Validity of a slot
 
@@ -255,6 +259,19 @@ The reader examines every slot of every **trusted** label (S05 8.3: labels 2
 and 3 of a device are skipped when they belong to another pool) of every
 readable leaf of every top-level vdev in the configuration it has. Distributed
 spares of dRAID have no rings and are skipped.
+
+- **Readable leaf:** a leaf that was opened (S05 6.3: leaves that are
+  `offline`, or `faulted` with `aux_state` = `external`, are not opened and
+  their rings are not read).
+- **Rings of labels with an invalid nvlist area.** The uberblock ring of a
+  label is read whether or not that label's own nvlist area is valid. Each
+  slot is validated on its own (5.2). The slot size comes from the `ashift`
+  of the leaf's top-level vdev **in the configuration in use** (the assembled
+  or cached configuration, S05 8.4), not from the label being read, so it is
+  known even when this label's nvlist cannot be read.
+- Only the choice of which labels are trusted (labels 2 and 3 of a grown or
+  reused device, S05 8.3) excludes rings; the validity of a label's nvlist
+  does not.
 
 ### 5.4 Ordering
 
@@ -278,6 +295,20 @@ multihost heartbeats within one second.)
 Input: an optional upper bound `T_max` on the txg (used to rewind to an
 earlier txg; no bound normally).
 
+**Extreme rewind.** A reader is doing an *extreme rewind* when either:
+
+- the caller asked for an explicit txg bound `T_max` (opening the pool at a
+  chosen txg); or
+- the reader is retrying at successively older uberblocks after failing to
+  open the pool, and `T_max` has fallen below `t_latest − 2`, where
+  `t_latest` is the txg of the uberblock it tried first. (Blocks freed in a
+  txg can be reused from the third txg after it, S16; going back more than
+  two txgs can therefore reach a state whose blocks have been overwritten.)
+
+An ordinary rewind (no explicit bound, `T_max ≥ t_latest − 2`) is not
+extreme. The distinction changes only step 5 below and how much of the pool a
+reader should verify before trusting it (S16); it does not change the format.
+
 1. Over all valid uberblocks found by 5.3, find the newest by 5.4. Call it
    **latest**.
 2. Over all valid uberblocks with `txg` ≤ `T_max`, find the newest by 5.4.
@@ -289,11 +320,15 @@ earlier txg; no bound normally).
    not possible (S31).
 5. Read the label configuration of best's leaf by the rule of S05 8.3 with
    `T` = best's `txg`. If none qualifies and the reader is doing an extreme
-   rewind, it may retry without the txg bound.
+   rewind (defined above), it may retry without the txg bound.
 6. best's `version` must be supported: 1–28 or 5000. If `version` ≥ 5000,
    the label configuration from step 5 must exist and contain
    `features_for_read`. Every GUID in it must be a feature the reader
-   supports (S03 section 7).
+   supports (S03 section 7). **This check is made here, at label level,
+   before the MOS is read**: an unsupported GUID means the MOS itself cannot
+   be read safely, so the pool is refused without reading any block. The
+   MOS feature check (S03 7 step 2) follows later, after the MOS is open, and
+   is an additional check, not a replacement.
 7. Multihost: if the label says the pool is active (`state` 0), the label's
    `hostid` differs from the reader's, and best has valid multihost fields
    with `mmp_delay` ≠ 0, an activity check is needed before importing for
@@ -308,8 +343,17 @@ the configuration used must have `txg` ≤ the uberblock's `txg` (step 5).
 ### 5.6 Checks after the MOS is open
 
 - The MOS configuration (S08) replaces the label configuration (S05 8.5).
-- The GUID sum of the MOS vdev tree must equal best's `guid_sum`. If it does
-  not, devices are missing (after allowing for missing log devices, S17).
+- The GUID sum of the MOS vdev tree (5.1) must equal best's `guid_sum`. If it
+  does not, the pool cannot be opened at best's txg (a rewind to an older
+  uberblock may be tried). The check is made after the MOS configuration has
+  replaced the label configuration (S05 8.5) and after the devices have been
+  validated against it. Absent devices do not affect it.
+- Before the GUID sum check, top-level **log** vdevs whose devices could not
+  be opened are detected. Their absence makes the open fail, unless the
+  reader is explicitly told to discard the intent log, in which case the
+  open continues and intent-log records are not replayed (S17). Log vdevs
+  that are offline, or faulted as above, do not count as absent for this
+  rule.
 - Rewind: when a writer opens a pool at a txg older than latest (step 1), the
   first txg it writes must be greater than latest's `txg`. Otherwise a later
   import would select the newer, discarded uberblocks again.
@@ -441,3 +485,14 @@ mirror whose sides hold different txgs).
 | Q3 | Which top-level vdevs receive the uberblock of an unchanged-configuration txg is the writer's choice (6.1 step 4). Readers must therefore examine all devices and never assume that a particular vdev holds the newest uberblock. Confirm that no reader depends on more. | open |
 | Q4 | Uberblocks written by Oracle Solaris ZFS at pool versions above 28 use the same magic but are not covered here. `version` values 29–4999 and above 5000 are rejected (5.5 step 6). | closed (out of scope) |
 | Q5 | `timestamp` is the writer's wall-clock time. A host with a wrong clock can produce same-txg uberblocks whose ordering by 5.4 does not match the real write order. No further rule exists in the format. | closed (noted) |
+| Q6 | Is the GUID-sum check part of choosing the uberblock (5.5) or a check after opening the MOS (5.6)? | answered (rev. 2): after opening the MOS, on the MOS tree; see 5.1 and 5.6 |
+| Q7 | Should a label's uberblock ring be read when that label's nvlist area is invalid? | answered (rev. 2): yes; see 5.3 |
+| Q8 | When exactly is a reader doing an "extreme rewind" (5.5 step 5)? | answered (rev. 2): see 5.5, "Extreme rewind" |
+| Q9 | Are unsupported `features_for_read` refused at label level or only after the MOS feature check? | answered (rev. 2): at label level, before the MOS is read; the MOS check follows; see 5.5 step 6 |
+
+## 9. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 5.1 and 5.6: GUID-sum check placement and meaning, missing log vdevs; 5.3: readable leaves and rings of labels with invalid nvlist areas; 5.5: definition of extreme rewind, label-level feature refusal; open questions Q6–Q9 answered |

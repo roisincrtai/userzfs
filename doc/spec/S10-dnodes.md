@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 |
 
@@ -42,7 +42,7 @@ object-set root, S09).
 | Offset | Size | Type | Field | Meaning |
 |---:|---:|---|---|---|
 | 0 | 1 | uint8 | type | object type (3.4, 3.5); 0 = free slot |
-| 1 | 1 | uint8 | indirect block shift | log₂ of the indirect block size in bytes (12 … 17) |
+| 1 | 1 | uint8 | indirect block shift | log₂ of the indirect block size in bytes (10 … 17 on disk; current writers 12 … 17; 3.1) |
 | 2 | 1 | uint8 | levels | number of levels of the block tree, ≥ 1 for an allocated dnode; 1 = the dnode's block pointers point at data blocks |
 | 3 | 1 | uint8 | nblkptr | number of block pointers in the dnode, 1 … 3 |
 | 4 | 1 | uint8 | bonus type | object type describing the bonus area (3.7); 0 = none |
@@ -130,12 +130,32 @@ the dnode block's authentication as a portable field, S28).
 | dnode core size | 64 bytes |
 | block pointer size | 128 bytes |
 | maximum nblkptr | 3 |
-| indirect block shift | 12 (4 KiB) … 17 (128 KiB); writers use 17 by default |
-| block pointers per indirect block | 2^(indirect block shift − 7): 32 … 1024 |
+| indirect block shift | 10 (1 KiB) … 17 (128 KiB) can occur on disk; current writers use 12 … 17 (below) |
+| block pointers per indirect block | 2^(indirect block shift − 7): 8 … 1024 |
 | data block size | 512 bytes … 16 MiB, multiple of 512 (above 128 KiB requires `large_blocks`) |
-| maximum levels | 12 |
+| maximum levels | 12 for indirect block shift ≥ 12; up to 20 for shifts 10 and 11 (4.5) |
 | largest object number | 2⁴⁸ − 1 |
 | largest object size | 2⁶⁴ bytes |
+
+**Indirect block shifts found in real pools.** The shift is chosen per object
+when it is allocated, clamped by the writing software to its supported range.
+
+| Writers | Range the software allows | Default shift | Other shifts the software itself uses |
+|---|---|---|---|
+| current writers (since about 2016) | 12 … 17 | 17 | 14 for space-map objects (S14; before about 2018 they used the default); 15 for dedup-table ZAPs (S25); 13 for block-reference-table ZAPs (S26) |
+| writers of about 2015–2016 | 12 … 14 | 14 | — |
+| original format and early writers | 10 … 14 | 14 | — |
+
+- Pools created by older writers keep their objects' shifts: an object
+  allocated with shift 14 keeps 14 after the pool is imported by a newer
+  writer (the shift can change only while the object has one level).
+- Shifts other than the defaults appear when an administrator changed the
+  default (all writers allow it, within their range) or set the dedup/clone
+  table shifts; the range limits above still apply. A received stream (S24)
+  carries each object's shift, and current writers accept 12 … 17 from it.
+- So the minimum seen over all writers and versions is **10**, the maximum
+  **17**. No known writer of pool versions 1–28 or 5000 writes a shift above 17 or below 10. Readers
+  accept 10 … 17 and treat other values as corrupt.
 
 ### 3.2 Byteswap classes
 
@@ -384,8 +404,11 @@ never written it is 0.
   addition, L = 1.
 - Invariant: max block id < n × 2^((L−1)·e).
 - The maximum of 12 levels comes from the smallest data block (2⁹), the
-  smallest indirect block (e = 5) and the 2⁶⁴-byte object size limit:
-  ceil((64 − 9) / 5) + 1 = 12.
+  smallest indirect block current writers use (e = 5) and the 2⁶⁴-byte
+  object size limit: ceil((64 − 9) / 5) + 1 = 12. In general the bound is
+  ceil((64 − 9) / (I − 7)) + 1: 15 for I = 11 and 20 for I = 10. Objects
+  written by old writers with I = 10 or 11 can in principle need more than 12
+  levels; readers accept levels up to that bound.
 
 ### 4.6 Decoding a type byte
 
@@ -489,7 +512,8 @@ metadata, not encrypted, byteswap class 4 (zap); zdb prints `zap`. Type byte
 - A free slot (type 0) is all zero. A freed dnode is zeroed over all its
   slots.
 - Allocated dnodes have levels ≥ 1, 1 ≤ nblkptr ≤ 3, indirect block shift in
-  12 … 17, data block size ≥ 512 bytes.
+  10 … 17 (12 … 17 for objects allocated by current writers), data block
+  size ≥ 512 bytes.
 - 64 + 128 n + bonus length ≤ 512 k, minus 128 when a spill pointer is
   present; the bonus area never overlaps the spill pointer or a block pointer.
 - Every non-hole block pointer in an object's tree has type = the dnode's
@@ -511,6 +535,13 @@ image and offset.
 
 | # | Question | Status |
 |---|---|---|
-| Q1 | Can pools written by other or older implementations contain indirect block shifts outside 12 … 17? Proposal: readers accept 10 … 17 (an indirect block must hold at least 8 block pointers) and reject the rest. | open |
+| Q1 | Can pools written by other or older implementations contain indirect block shifts outside 12 … 17? Proposal: readers accept 10 … 17 (an indirect block must hold at least 8 block pointers) and reject the rest. | answered (rev. 2): yes, 10 … 17 over all writers and versions; see 3.1, "Indirect block shifts found in real pools" |
 | Q2 | Confirm on golden pools that every allocated dnode written at pool version ≥ 3 has flag bit 0 set (dnodes with no blocks may never have had their used field updated). | open |
 | Q3 | Bonus types in 3.7 come from surveying which writers create which objects; list the exact bonus type of every MOS object as S08 is written. | open (M1) |
+
+## 8. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 2.1, 3.1, 4.5, 5: indirect block shift range 10 … 17 with the values found in real pools, level bound for small shifts; open question Q1 answered |

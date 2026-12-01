@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 |
 
@@ -104,6 +104,38 @@ A byte at offset `x` inside a label (0 ≤ x < 262 144) is at device offset
   pool was not expanded).
 - anyRAID leaves keep extra map copies at the start of the data area; the
   offset translation for them is in S31.
+
+**Which bound applies when reading a leaf.** Two bounds exist, and both hold
+for every valid read:
+
+1. **DVA bound (top-level asize).** A DVA is valid only if
+   `offset + size ≤ asize` of its top-level vdev, with `asize` taken from the
+   trusted (MOS) configuration (S07 4.10 check 9). This is the check a reader
+   applies to block pointers. It is never replaced by a bound computed from
+   the devices actually present.
+2. **Device bound (leaf data area).** Each leaf offset derived from a valid
+   DVA (directly, through a mirror, or through the raidz layout of S21) lies
+   inside that leaf's data area `[4 MiB, A − 512 KiB)`. A leaf must be large
+   enough for this to hold for every DVA its top-level vdev can contain.
+   Blocks are only ever allocated inside metaslabs, so the part of the
+   top-level address space that can hold blocks is
+   `M = ⌊asize / 2^metaslab_shift⌋ × 2^metaslab_shift`. A leaf is usable
+   only if its allocatable size `A − 4.5 MiB` is at least:
+
+   | Leaf position | Required allocatable size |
+   |---|---|
+   | the top-level vdev itself | `M` |
+   | child of a mirror, `replacing` or `spare` vertex | the requirement of that vertex |
+   | child of a raidz vdev with `n` children | `⌈requirement of the raidz vdev / n⌉` |
+
+   A leaf below its requirement (for example a device that shrank, or a
+   smaller replacement disk) is treated as unavailable ("too small"); it is
+   not read with offsets clipped to its size.
+
+A reader therefore validates DVAs against the top-level `asize` and devices
+against the requirement above. It never needs a per-read check against the
+leaf size; such a check can only fail when one of the two rules above was
+already violated.
 
 ### 2.4 Boot region
 
@@ -378,12 +410,32 @@ Types `disk`, `file`, and the placeholder types `hole`, `missing`:
 A missing `faulted`, `offline`, ... key means 0. Paths and device IDs are hints
 for finding devices; the identity of a device is its label's `guid`.
 
+**Which flagged leaves are read.** The flags are taken from the configuration
+in use (the MOS configuration once it is trusted, 8.5). On import:
+
+| Flag (value 1) | Is the leaf opened and read? |
+|---|---|
+| `offline` | **no.** The leaf is not opened: no uberblocks (S06 5.3) and no block data are read from it. The state persists across imports. |
+| `faulted` with `aux_state` = `external` | **no.** The leaf is not opened (a persistent fault set by an administrator). |
+| `faulted` with `aux_state` absent or `err_exceeded` | **yes.** On import this fault is not honoured: the leaf is treated as not faulted and opened normally (it was diagnosed on another system or in an earlier session). |
+| `degraded` (any `aux_state`) | **yes.** Degraded is informational; the leaf is read normally. |
+| `removed` | **yes, if found.** The reader tries to open the leaf; if the device is present and its label validates (8.5), it is used normally and the flag no longer applies. If it is absent, the leaf is unavailable. |
+| `not_present` | **yes, if found.** Same as `removed`: the flag records that the device was missing when the configuration was last written. If the device is found and validates, it is used normally. |
+
+A leaf that is not opened, or not found, is **unavailable**: its parent reads
+the block from other copies (mirror) or reconstructs it from parity (S21). A
+leaf that was absent for some txgs and is read again may lack blocks written
+while it was absent; the txg ranges it lacks are recorded in its dirty-time
+log (`DTL`, S22). A reader that does not interpret dirty-time logs detects
+such stale data by the block checksum (S07) and then uses another copy or
+parity.
+
 ### 6.4 Keys of interior vdevs
 
 | Key | Type | Vdev types | Meaning |
 |---|---|---|---|
 | `children` | NVLIST_ARRAY | root, mirror, raidz, draid, replacing, spare, anymirror | child vdevs; the array index of each child equals its `id` |
-| `nparity` | UINT64 | raidz, draid, anymirror | number of parity columns (raidz: 1–3, see S21). Required for raidz at pool version ≥ 3; absent in raidz vdevs of older pools, meaning 1. |
+| `nparity` | UINT64 | raidz, draid, anymirror | number of parity columns (raidz: 1–3, see S21). Required for raidz at pool version ≥ 3; absent in raidz vdevs of older pools, meaning 1. Validity rules for raidz below the table. |
 | `raidz_expanding` | BOOLEAN | raidz | present while a raidz expansion is in progress (S31) |
 | `raidz_expand_txgs` | UINT64_ARRAY | raidz | txgs at which earlier expansions completed (S31) |
 | `draid_ndata` | UINT64 | draid | data columns per redundancy group (S29) |
@@ -391,6 +443,21 @@ for finding devices; the identity of a device is its label's `guid`.
 | `draid_ngroups` | UINT64 | draid | redundancy groups per row (S29) |
 | `draid_nchildren` | UINT64 | draid | present with the dRAID failure-domain feature (S29) |
 | `anyraid_parity_type` | UINT8 | anymirror | anyRAID parity type (S31) |
+
+**`nparity` validity for raidz** (pool version = the `version` of the
+configuration in use):
+
+| `nparity` | Pool version | Result |
+|---|---|---|
+| absent | < 3 | valid; parity is 1 |
+| absent | ≥ 3 (including 5000) | **invalid configuration**: there is no default. The vdev tree cannot be built and the pool cannot be opened. |
+| 0, or > 3 | any | invalid configuration |
+| 2 | < 3 | invalid configuration |
+| 3 | < 17 | invalid configuration |
+| 1–3 otherwise | any | valid |
+
+A raidz vdev with fewer than `nparity + 1` children is invalid too; it cannot
+be opened (the top-level vdev is unavailable).
 
 ### 6.5 Vdev types
 
@@ -430,7 +497,37 @@ These appear in the MOS copy of the tree (S08) and never in labels:
 | `com.delphix:has_per_vdev_zaps` | BOOLEAN | top level of the configuration nvlist | per-vdev ZAPs are maintained |
 | `splitcfg` | NVLIST | top level of the configuration nvlist | pool-split bookkeeping (S08) |
 
-### 6.7 Shape of a label (illustration)
+### 6.7 Top-level vertices without devices
+
+Three top-level types have no device behind them: `hole`, `missing` and
+`indirect`.
+
+- **hole:** no block can have a DVA on a hole vdev (S07 4.10 check 9). A
+  reader ignores it apart from counting its id and GUID (0).
+- **missing:** a placeholder made by import tools. Its real configuration is
+  unknown, so DVAs on it cannot be checked or read; they are unreadable
+  copies. The MOS configuration replaces the placeholder (8.5).
+- **indirect:** a removed device whose blocks were copied elsewhere. Its
+  GUID counts in the GUID sum (S06 5.1), its id stays reserved, and its
+  `asize` still bounds DVAs on it. Its data is reachable only through its
+  mapping object (`com.delphix:indirect_object`, S30). Rules for readers:
+  - the format has no flag saying that no block uses an indirect vdev. The
+    only ways to know are a full traversal or the mapping itself;
+  - a reader that never meets a DVA whose vdev is an indirect vdev never
+    needs that vdev's mapping or births objects. It may leave them unread;
+  - a DVA on an indirect vdev must be translated through the mapping (S30)
+    before it can be read. A reader without S30 support treats such a DVA as
+    an unreadable copy (other DVAs of the same block pointer may still be
+    read). Any block, including MOS blocks, may have such DVAs, so a pool
+    with an indirect vdev can need the mapping even while the MOS is read;
+  - the feature `com.delphix:device_removal` (MOS-flagged, in the label's
+    `features_for_read`, S03) is active while any indirect vdev or removal
+    exists. A reader that does not claim support for it cannot open the pool
+    at all (S06 5.5 step 6).
+- A top-level vdev with `removing` = 1 is still an ordinary, concrete vdev:
+  it is read normally until the removal finishes and it becomes `indirect`.
+
+### 6.8 Shape of a label (illustration)
 
 Label of the second disk of a raidz1 top-level vdev (vdev 0) with three disks:
 
@@ -673,3 +770,13 @@ and a raidz1 pool).
 | Q4 | Boot-environment nvlist (version 1) key set and value types beyond the names listed. Not needed for M1. | open |
 | Q5 | `errata` is described in the source headers as not stored on disk, but current writers put it in every label. Confirm on golden pools. | open |
 | Q6 | `expansion_time` is described in the source headers as not stored, but it is generated into the vdev configuration when non-zero. Confirm whether it reaches labels and the MOS configuration. | open |
+| Q7 | Should a reader read leaves marked `offline`, `faulted`, `removed` or `not_present`? | answered (rev. 2): see 6.3, "Which flagged leaves are read" |
+| Q8 | `nparity` absent on raidz at pool version ≥ 3: refuse or default to 1? | answered (rev. 2): refuse; see 6.4, "`nparity` validity for raidz" |
+| Q9 | When reading a leaf of a top-level vdev, which bound applies: the leaf's data area or the top-level `asize`? Can an `indirect` top-level vdev that no block uses be ignored? | answered (rev. 2): see 2.3, "Which bound applies when reading a leaf", and 6.7 |
+
+## 12. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 2.3: which bound applies when reading a leaf; 6.3: which flagged leaves are read; 6.4: `nparity` validity for raidz; new 6.7: top-level vertices without devices (holes, missing, indirect); 6.7 renumbered 6.8; open questions Q7–Q9 added as answered |

@@ -43,10 +43,10 @@ Status values: **planned**, **draft**, **reviewed**.
 | S10 | [Dnodes and block trees](S10-dnodes.md) | dnode fields, slots and large dnodes, bonus area, spill pointer, indirect block shift, levels, block-id mapping, object types and bonus types list | M1 | draft |
 | S11 | [ZAP](S11-zap.md) | micro ZAP (entry format, limits, large micro ZAP), fat ZAP (header, pointer table, leaves, chunks, entry chains), name hash and salt, normalisation flags, integer and array values | M1 | draft |
 | S12 | [Volume objects](S12-volumes.md) | volume object set contents, data object, volume ZAP entries, volume-specific property rules | M1 | draft |
-| S13 | Metaslabs and allocation classes | metaslab array, sizing rules, vdev class assignment (normal, special, dedup, log, embedded log), slop rule | M3 | planned |
-| S14 | Space maps | space map object and header (with histogram), v1/v2 entry encoding, debug entries, condensing rules | M3 | planned |
-| S15 | Log space maps | pool log summary, per-txg log objects, metaslab unflushed txg, replay rule on import | M3 | planned |
-| S16 | Txg and durability rules | txg numbering, deferred-free window, sync-to-convergence constraints visible on disk, write/flush ordering, bpobj (sync frees, deferred frees, empty bpobj) | M3 | planned |
+| S13 | [Metaslabs and allocation classes](S13-metaslabs.md) | metaslab array, sizing rules, vdev class assignment (normal, special, dedup, log, embedded log), slop rule | M3 | draft |
+| S14 | [Space maps](S14-space-maps.md) | space map object and header (with histogram), v1/v2 entry encoding, debug entries, condensing rules | M3 | draft |
+| S15 | [Log space maps](S15-log-spacemaps.md) | pool log summary, per-txg log objects, metaslab unflushed txg, replay rule on import | M3 | draft |
+| S16 | [Txg and durability rules](S16-txg-durability.md) | txg numbering, deferred-free window, sync-to-convergence constraints visible on disk, write/flush ordering, bpobj (sync frees, deferred frees, empty bpobj) | M3 | draft |
 | S17 | Intent log | log header in dataset, log block header/trailer, chain links and sequence, claim txg, record types and layouts (volume records in M4; filesystem records — create, remove, link, rename, write, truncate, setattr, ACL, xattr, clone — in M7), end-of-chain rules | M4, M7 | planned |
 | S18 | [DSL directories and datasets](S18-dsl.md) | dsl_dir and dsl_dataset layouts, flags, child/snapshot ZAPs, origin/free/MOS directories created at pool creation, initial txg, extensible-dataset fields | M6 (read in M1) | draft |
 | S19 | Deadlists, livelists, destroy | deadlist structure and bucketing, merge rules on snapshot destroy, livelist layout, background destroy tree | M6 | planned |

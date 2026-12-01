@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 (reading); M9 (writing) |
 
@@ -49,6 +49,42 @@ Rules:
 - If the vdev has `raidz_expand_txgs` or `raidz_expanding`, the layout of a
   block depends on its birth txg (S31). Everything below assumes the vdev has
   never been expanded. Then the "logical width" equals `n` for every block.
+- `nparity` absent at pool version ≥ 3 makes the configuration invalid; there
+  is no default (S05 6.4).
+
+### 2.1 Children that are `replacing` or `spare` vertices
+
+When child `i` of a raidz vdev is a `replacing` or `spare` vertex, that vertex
+takes the child's place in the layout: every column assigned to child `i`
+(section 4) is stored on the vertex at the child offset given by section 3.
+The vertex behaves as a mirror of that column:
+
+- **Every child of the vertex holds the column at the same offset** (its own
+  data area start + the child offset). There is no splitting between them.
+- **Which children hold current data.**
+  - Child 0 (the original device) holds every column written while it was
+    present and healthy. If it was absent for some txgs, its dirty-time log
+    (S22) lists them.
+  - Child 1 (the new device, or the hot spare) holds the columns of blocks
+    written after its attachment took effect. When it is attached in txg
+    `t`, its dirty-time log is set to cover every txg from 4 (the first txg
+    of a pool) up to `t + 2`. For blocks with an older physical birth it
+    holds valid data only once the resilver has copied them; while
+    resilvering is incomplete its `resilver_txg` (or `rebuild_txg`) key is
+    present (S05 6.3) and its dirty-time log covers the txgs it lacks.
+  - After the resilver completes, every readable child of the vertex holds
+    the column (a `spare` vertex can remain in that state indefinitely).
+- **Choosing a child.** Any readable child (S05 6.3) whose dirty-time log does
+  not contain the block's physical birth txg (S07 4.4) supplies a correct
+  column; all such children hold identical bytes. A reader that does not
+  interpret dirty-time logs may read any readable child, but must be ready to
+  find stale bytes on a child that was absent or is being resilvered.
+- **Verification.** A column on its own has no checksum. A wrong column from
+  one child of the vertex shows up only as a failure of the whole block's
+  checksum. The reader can then read the same column from the vertex's other
+  child, or treat the column as bad and reconstruct it from parity (section
+  7); both give the correct block when enough correct data exists.
+- If no child of the vertex is readable, the column is **missing** (section 7).
 
 ## 3. Address space
 
@@ -191,6 +227,25 @@ This equals `asize` from 4.5. The DVA's asize field (S07) of such a block
 holds this value. A reader can use it as a consistency check but does not need
 it. The layout depends only on `off`, `psize`, `n`, `p` and `S`. Gang blocks:
 S07.
+
+**DVA asize smaller than the layout's asize.** For a non-gang DVA on a
+never-expanded raidz vdev, every writer stores exactly the value above; no
+valid pool has a smaller one (gang DVAs carry the larger tree total, S07 2.2).
+A smaller value can only come from damage. Facts for readers:
+
+- the sectors a read touches are determined by `off` and `psize` alone; the
+  DVA asize is not needed to locate them;
+- a smaller asize means the layout's sectors extend past the allocation the
+  DVA claims. Those extra sectors may belong to another block;
+- the reference implementation does not compare the two for a never-expanded
+  vdev: it reads the layout's sectors and relies on the block checksum. It
+  does reject the copy when the vdev has been expanded and the block is a
+  dedup block whose layout at its birth width needs more than the DVA's
+  asize (S31);
+- rejecting such a DVA as an unreadable copy (other DVAs of the block pointer
+  may still be read) is consistent with the format, and so is reading it and
+  relying on the checksum. Check 9 of S07 4.10 is applied with the DVA's own
+  asize in either case.
 
 The largest `psize` that fits an allocation of `A` sectors (the inverse rule,
 for writers):
@@ -551,5 +606,13 @@ with hexdumps of one block's columns on each child and a parity check).
 |---|---|---|
 | Q1 | Layout of blocks on a raidz vdev that has been expanded (logical width chosen by the block's birth txg, reflow state). Deferred to S31. M1 readers must refuse, or treat as unsupported, a raidz vdev with `raidz_expand_txgs` or `raidz_expanding`. | open (S31) |
 | Q2 | Which birth txg (physical or logical) selects the logical width after expansion. Belongs to S31. | open (S31) |
-| Q3 | Behaviour for a block pointer whose DVA asize is smaller than 4.7 gives (corruption): readers should reject the block rather than read outside its allocation. Confirm no valid pool has such blocks (gang headers aside). | open |
+| Q3 | Behaviour for a block pointer whose DVA asize is smaller than 4.7 gives (corruption): readers should reject the block rather than read outside its allocation. Confirm no valid pool has such blocks (gang headers aside). | answered (rev. 2): no valid pool has them; see 4.7, "DVA asize smaller than the layout's asize" |
+| Q5 | When a raidz child is a `replacing` or `spare` vertex, which of its children supplies a column? | answered (rev. 2): see 2.1 |
 | Q4 | Confirm the column-major data placement (4.4), the raidz1 swap (4.6) and the skip-sector positions (4.5) on golden pools with known contents. | open (M1 golden pools) |
+
+## 13. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 2: missing `nparity` rule; new 2.1: children that are `replacing` or `spare` vertices; 4.7: DVA asize smaller than the layout's asize; open questions Q3 and Q5 answered |

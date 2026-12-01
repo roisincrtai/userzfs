@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 (reading); M6 (writing) |
 
@@ -28,12 +28,20 @@ Rules for writing (space accounting updates, snapshot creation, clone
 promotion, destroy) are added in a later revision for M6. Field meanings are
 complete here.
 
+Revision 2 adds the first write rules: what pool creation writes to the DSL
+(§6.5), creating a filesystem or a volume (§6.6, §6.7), when DSL objects are
+extended and per-dataset features become active (§6.8), and how the records
+change when blocks are born and freed (§6.9, with the equations in S16
+§5.9). Snapshot and clone creation, rename, promotion, rollback and destroy
+remain for a later revision.
+
 Not covered here:
 
 - object-set contents (S09), filesystems (S33 and later), volumes (S12);
 - block pointers (S07); ZAP encoding (S11); dnodes and bonus buffers (S10);
 - deadlists and livelists (S19); property names, types and defaults (S20);
-- encryption keys and parameters (S28); send/receive and redaction (S24).
+- encryption keys and parameters (S28); send/receive and redaction (S24);
+- txg numbering, copy-on-write, freeing and the accounting equations (S16).
 
 ## 2. Conventions
 
@@ -486,6 +494,272 @@ The walk visits each directory once: child maps form a tree rooted at R.
   the clones' oldest datasets; O's directory's clones ZAP lists the clones'
   head datasets.
 
+### 6.5 Pool creation (write rules)
+
+Pool creation is one txg, txg 4 (S16 §5.1). Everything below is written in
+that txg; every block it writes has logical birth 4. Datasets created in it
+record creation txg **1**, not 4 (so that 1 < every block birth, which the
+snapshot boundary of S16 §5.4 needs).
+
+MOS object numbers other than object 1 are chosen by the writer's allocator;
+readers find every object through references and must not assume numbers.
+
+**New directory (common form).** Each DSL directory created below is a new
+MOS object (type 12, bonus type 12, bonus length 256) with:
+
+| Field | Value at creation |
+|---|---|
+| creation time | current time |
+| head dataset | 0, then set when its head dataset is created |
+| parent | the parent directory (0 for the root) |
+| origin | 0, then set as described below |
+| child map | a new, empty child map (type 13) |
+| used, compressed, uncompressed | 0 (changed later only by accounting, §6.9) |
+| quota, reservation | 0 |
+| properties | a new, empty properties ZAP (type 15) |
+| delegations | 0 |
+| flags | bit 0 set (pool version ≥ 13); 0 otherwise |
+| used breakdown | all 0 |
+| clones | 0 |
+| reserved | 0 |
+
+and an entry in its parent's child map (name → object). The root directory
+instead gets the object-directory entry `root_dataset` (S08).
+
+New ZAP objects created here (child maps, properties, snapshot maps, clone
+ZAPs) are micro ZAPs (S11) with an initial data block size of 512 bytes.
+
+**New dataset (common form).** Each DSL dataset created below is a new MOS
+object (type 16, bonus type 16, bonus length 320) with:
+
+| Field | Value at creation |
+|---|---|
+| directory | its directory |
+| previous snapshot, previous snapshot txg | 0, unless an origin is used (below) |
+| next snapshot | 0 |
+| snapshot map | a new, empty snapshot map (type 14, normalisation flags 0x2) |
+| children | 0 |
+| creation time | current time |
+| creation txg | 1 if created in txg 4, else the current txg |
+| deadlist | a new deadlist, or a clone of the origin's deadlist (below, S19) |
+| referenced, compressed, uncompressed | 0, or the origin's values (below) |
+| unique | 0 |
+| fsid GUID | a new identifier of at most 56 bits, unique in the pool |
+| GUID | 64 random bits |
+| flags | bit 2 (0x4) set when pool version ≥ 9, plus the bits named below |
+| root block pointer | all zero (hole), or the origin's (below) |
+| next clones, snapshot properties, user holds, reserved | 0 |
+
+The dataset's object becomes the directory's head dataset.
+
+**Using an origin.** When a dataset H is created with origin snapshot O (for
+plain filesystems and volumes, O = `$ORIGIN@$ORIGIN` in pools of version
+≥ 11):
+
+- H.previous snapshot = O; H.previous snapshot txg = O.creation txg;
+- H.referenced, compressed, uncompressed = O's values; H.root block pointer =
+  O's root block pointer (replaced when H's own object set is written, in the
+  same txg);
+- H.flags |= O.flags & (bit 0 | bit 16);
+- every per-dataset feature active on O becomes active on H (§6.8);
+- O.children += 1;
+- if pool version ≥ 11: H's object number is added (hex key) to O's
+  next-clones ZAP, which is created (type 37) if O.next clones = 0;
+- H.directory.origin = O;
+- if pool version ≥ 26: H's object number is added (hex key) to the clones
+  ZAP of O's directory, which is created (type 52) if that field is 0;
+- H.deadlist = a new deadlist holding, for every key of the deadlist of O's
+  head dataset that is below O.creation txg, an empty entry (S19). For
+  O = `$ORIGIN@$ORIGIN` this deadlist has no entries.
+
+**Order and contents.** The reference writer creates, in this order:
+
+1. The MOS object set (type 1, S09) and the object directory, object 1 (S08).
+2. The **root directory** (common form, parent 0) and `root_dataset`.
+3. `$MOS`: a directory (common form) under the root. It never gets a head
+   dataset.
+4. Pool version ≥ 26: `$FREE`, a directory (common form) under the root, and
+   the `free_bpobj` (S16 3.4: bpobj with data block size 131072), named by the
+   object-directory entry `free_bpobj`.
+5. Pool version ≥ 11: the origin:
+   1. `$ORIGIN`, a directory (common form) under the root. Its origin stays 0.
+   2. Its head dataset D0 (common form, no origin, creation txg 1, new empty
+      deadlist). No object set is created for it: its root block pointer stays
+      a hole.
+   3. The snapshot `$ORIGIN` of D0, a new dataset S0 with: directory =
+      `$ORIGIN`; previous snapshot 0, previous snapshot txg 0; next snapshot =
+      D0; children = 1; creation time = current time; **creation txg = 1**;
+      deadlist = D0's original deadlist object; referenced, compressed,
+      uncompressed = D0's (0); unique 0; flags = D0's flags; root block
+      pointer = D0's (hole); snapshot map 0; new fsid GUID and GUID.
+   4. D0 is updated: deadlist = a new deadlist holding one empty entry with
+      key 1 (S19); previous snapshot = S0; previous snapshot txg = 1;
+      unique = 0. D0's snapshot map gets the entry `$ORIGIN` → S0.
+6. Pool version 5000: the feature objects (S03 §4).
+7. The **root dataset** R: a dataset (common form) in the root directory with
+   origin S0 (pool version ≥ 11; with no origin below version 11), creation
+   txg 1. After this, S0.children = 2, S0's next-clones ZAP = {R}, the
+   `$ORIGIN` clones ZAP = {R} (version ≥ 26), root directory origin = S0,
+   root directory head = R.
+8. R's object set: type 2 (filesystem), meta-dnode as in S09 2.2, and the
+   filesystem contents of S33, written in txg 4. R's root block pointer then
+   has logical birth 4, and its blocks are charged by §6.9.
+
+Within the same txg, outside the DSL, the writer also creates the history
+object, `config`, `creation_version`, `deflate`, `sync_bplist`, the checksum
+salt, the pool properties object if any property was given, and the space
+allocation objects (S08, S13–S15, S23), and enables the requested features
+(S03 §5.1, enabled txg 4).
+
+Notes:
+
+- The reference writer enables the requested features only after the DSL
+  objects above exist. So at the end of txg 4 no DSL object is extended
+  (`$ORIGIN` has no `com.ixsystems:snapshots_changed` entry) and D0's key-1
+  deadlist entry has its own empty bpobj, not the shared empty bpobj
+  (S16 3.5). A writer that enables features first may produce the extended
+  forms; readers accept both.
+- Filesystem properties given at pool creation for the root filesystem are
+  stored in the root directory's properties ZAP by the property rules (S20);
+  the reference writer does this in a later txg, so the ZAP may be empty
+  after txg 4.
+- The root dataset is created with flags 0x4 only. Bit 16 (case-insensitive)
+  is not set on it by the reference writer, even when the root filesystem is
+  case-insensitive (Q7).
+- Pools of version < 26 have no `$FREE` and no `free_bpobj`; pools of version
+  < 11 have no `$ORIGIN` (S08 §6.3 step 8).
+
+### 6.6 Creating a filesystem or a volume
+
+A filesystem or volume `P/n` is created in one txg `t`, as an administrative
+change of pass 1 (S16 §5.6). Preconditions: `P` exists and its head dataset's
+object set has type 2 (a volume cannot have children); `n` is not in P's child
+map; the full name obeys §4.1; `n` is a valid name component (S20) and does
+not begin with `$` (internal directories) or `%` (temporary datasets, used
+only by receive).
+
+1. **Directory** E (common form, §6.5) with parent P; P's child map gets
+   `n` → E.
+2. **Counts.** If P is extended and has `com.joyent:filesystem_count`, that
+   entry is incremented in P and in each ancestor upwards, stopping at the
+   first ancestor without the entry. If feature `filesystem_limits` is
+   active, E is extended (§6.8) and given `com.joyent:filesystem_count` = 0
+   and `com.joyent:snapshot_count` = 0.
+3. **Dataset** H (common form) in E, creation txg `t`, with origin
+   `$ORIGIN@$ORIGIN` (§6.5 "Using an origin"; no origin below version 11).
+   Flags: 0x4, plus 0x10000 for a filesystem created case-insensitive (S33).
+4. **Delegations.** If create-time permissions are set on P or its ancestors
+   (S20), E gets a delegation ZAP with them; otherwise E.delegations = 0.
+5. **Object set** of H, written in `t`:
+   - filesystem: type 2, meta-dnode as in S09 2.2, the filesystem contents of
+     S33; if `userobj_accounting` or `project_quota` is enabled the object-set
+     flags of S09 3.3 are set and those features become active for H (§6.8);
+   - volume: §6.7.
+6. **Encryption**, if requested: S28.
+7. **Properties** given at creation (S20) are stored in E's properties ZAP;
+   the reference writer does this in a later txg than `t`. `volsize` and
+   `volblocksize` are never stored there (S12). A non-sparse volume normally
+   gets a local `refreservation` (S20).
+8. **Accounting.** Every block of the new object set is born in H in `t`
+   (S16 §5.9.2): H, E and all of E's ancestors change by §6.9.
+9. A history record (S08 3.6) is written.
+
+Numbers of the new objects are the allocator's choice.
+
+### 6.7 Volume object set at creation
+
+| Item | Value |
+|---|---|
+| object-set type | 3 (S09) |
+| root size class | as S09 4.2 |
+| object-set flags | 0 (volumes keep no user/group/project accounting) |
+| intent-log header | all zero |
+| meta-dnode | as S09 2.2 (levels 6) |
+| object 1 (data object) | type 23; bonus type 0, bonus length 0; data block size = B (the `volblocksize`, default 16384); indirect block shift 17; nblkptr 3; levels 1; max block id 0; checksum and compression fields 0 (inherit); no data blocks (all block pointers holes), so the whole volume reads as zeros |
+| object 2 (volume ZAP) | type 24; bonus type 0, bonus length 0; nblkptr 3; indirect block shift 17; a micro ZAP (S11), no normalisation, initial data block size 512, holding the single entry `size` = V (uint64) |
+| other objects | none |
+| root block pointer fill | 2 |
+
+Constraints at creation: V > 0; V mod B = 0; B a power of two with
+512 ≤ B ≤ 131072, or up to 16777216 when feature `large_blocks` is enabled
+(S12). The `large_blocks` entry is added to H only when a block larger than
+131072 bytes is first written (§6.8).
+
+nblkptr 3 for objects 1 and 2 follows from the general rule a writer uses for
+objects without a system-attribute bonus: nblkptr = min(3, 1 +
+⌊(512·k − 192 − bonus length) / 128⌋) for a dnode of k slots (S10 2.2).
+
+### 6.8 Extending DSL objects and activating per-dataset features
+
+**Extending.** A directory or dataset is extended (§3.4: object type 12 or
+16 → 196, a new empty micro ZAP as its data, `extensible_dataset` refcount
++1) in the txg in which a writer first stores one of the ZAP entries of §3.4
+in it. This requires `extensible_dataset` to be enabled; the first extension
+makes it active. An object is extended at most once; freeing an extended
+object decrements the refcount. Entries and the events that add them:
+
+| Entry | Added when |
+|---|---|
+| per-dataset feature GUID | the feature becomes active for the dataset (below) |
+| `com.joyent:filesystem_count`, `com.joyent:snapshot_count` | a directory is created while `filesystem_limits` is active, or counting is initialised when a limit is first set (S20) |
+| `com.ixsystems:snapshots_changed` | a snapshot of the directory is created, destroyed or renamed, while `extensible_dataset` is enabled |
+| `com.delphix:livelist` | a clone is created while `livelist` is enabled (S19) |
+| `com.datto:crypto_key_obj` | an encrypted dataset is created (S28) |
+| `com.delphix:bookmarks` | the first bookmark of a head dataset is created (3.5) |
+| others | as in the documents named in §3.4 |
+
+**Per-dataset features** (flag D in S03 §8). A feature becomes active for
+dataset H in the txg in which H's object set first gets a block or object
+that uses it. At the end of H's sync in that txg: the pool refcount of the
+feature +1, H is extended if needed, and the entry *GUID* → uint64 0 is added
+to H's ZAP. Triggers:
+
+| Feature | H gets the entry when |
+|---|---|
+| `large_blocks` | a block with logical size > 131072 bytes is born in H |
+| `sha512`, `skein`, `edonr`, `blake3` | a block with that checksum algorithm (S02) is born in H |
+| `zstd_compress` | a block compressed with zstd (S04) is born in H, or the `compression` property is set locally on H to a zstd value (in that txg) |
+| `large_dnode` | a dnode with extra slots > 0 (S10 2.4) is written in H |
+| `userobj_accounting`, `project_quota` | H's object set (filesystem) is created while the feature is enabled, or the accounting upgrade of S37 completes |
+| `physical_rewrite` | a block with the rewrite flag R = 1 is born in H |
+| `longname` | a directory entry longer than 255 bytes is written (S35) |
+| `zilsaxattr` | an intent-log record that needs it is written (S17) |
+| `encryption`, `redacted_datasets`, `large_microzap` | S28, S24, S11 |
+
+- A snapshot or clone created from H gets H's active per-dataset feature
+  entries at creation, each adding 1 to the pool refcount (§3.4).
+- An entry is removed, and the refcount decremented, when the dataset is
+  destroyed, or as the feature's own document defines. Writing no further
+  blocks of a kind does not deactivate the feature.
+- Pool-wide features become active as their documents define (S03 §5.2).
+  Relevant to DSL writes: `livelist` (+1 per clone with a livelist),
+  `bookmarks` (+1 per bookmark ZAP, §3.5), `bookmark_v2` (§3.5),
+  `filesystem_limits` (when a limit is first set, S20), `empty_bpobj` (S16
+  3.5), `async_destroy` (S19).
+
+### 6.9 Accounting when blocks are born and freed
+
+The DSL records are the accounting of S16 §5.9; the equations are stated
+there. In summary, for every block written into or removed from a head
+dataset's tree in txg `t` (allocation birth compared with the head's previous
+snapshot txg `s`):
+
+| Event | Dataset record (3.3) | Its directory (3.2) | Ancestor directories |
+|---|---|---|---|
+| block born (birth `t` > `s`) | referenced, compressed, uncompressed, unique increase by U, C, X, U | used += Δ (refreservation-adjusted, S16 5.9.2); compressed += C; uncompressed += X; breakdown[0] += U; breakdown[4] −= (U − Δ) | S16 5.9.6 (reservation-adjusted used; breakdown[2], [3]) |
+| block killed, birth > `s` | the same four decrease | the inverse of the above | inverse |
+| block killed, birth ≤ `s` | referenced, compressed, uncompressed decrease; unique unchanged; previous snapshot's unique may increase | used, compressed, uncompressed unchanged; breakdown[0] → breakdown[1] transfer of U (unless the block predates a clone's origin) | unchanged |
+| MOS block born / freed | — | `$MOS` ± (U, C, C); breakdown[0] | root directory |
+| block queued to `free_bpobj` / freed from it | — | `$FREE` ± (U, C, X); breakdown[0] | root directory |
+
+- All changes of txg `t` are in the records committed with `t` (except the
+  `$MOS` lag of S16 §5.6 rule 6).
+- `unique` of a head dataset is maintained this way only while flag bit 2 is
+  set; a writer of a pool of version ≥ 9 always sets it at creation.
+- The used breakdown is maintained only in directories with flags bit 0.
+- Snapshot creation, snapshot destroy and clone promotion move space between
+  records in other ways; they are specified in a later revision (Q3, S19).
+
 ## 7. Invariants
 
 - The bonus type of a DSL directory is 12 with length ≥ 256; of a DSL dataset
@@ -506,6 +780,28 @@ The walk visits each directory once: child maps form a tree rooted at R.
   `extensible_dataset` refcount = number of such objects.
 - Hidden directories (`$…`) are never reported as datasets.
 
+Write invariants (revision 2):
+
+- Datasets created in the pool-creation txg have creation txg 1;
+  `$ORIGIN@$ORIGIN` has creation txg 1; every other dataset's creation txg is
+  the txg in which it was created and is ≥ 5.
+- In pools of version ≥ 11, for every directory other than `$ORIGIN`,
+  `$MOS`, `$FREE` and `$LEAK` that is not a clone, following "previous
+  snapshot" from its head ends at `$ORIGIN@$ORIGIN` (§4.2), and the
+  directory's origin is `$ORIGIN@$ORIGIN`. `$ORIGIN@$ORIGIN`.children =
+  1 + the number of directories whose origin is `$ORIGIN@$ORIGIN` (the root
+  directory included).
+- `$ORIGIN@$ORIGIN` and the `$ORIGIN` head dataset have referenced,
+  compressed, uncompressed and unique all 0.
+- Every block born in a head dataset has allocation birth > its previous
+  snapshot txg (S16 §5.4).
+- `$MOS`, `$FREE` and `$LEAK` have head dataset 0, no children and no
+  snapshots; only accounting (§6.9) changes their records after creation.
+- The accounting identities of S16 5.9.7 hold for every directory with flags
+  bit 0.
+- A dataset's ZAP holds a per-dataset feature entry if and only if that
+  dataset counts in the feature's pool refcount.
+
 ## 8. Examples
 
 To be filled from golden reference pools.
@@ -514,7 +810,18 @@ To be filled from golden reference pools.
 
 | # | Question | Status |
 |---|---|---|
-| Q1 | Is the root block pointer of `$ORIGIN@$ORIGIN` a hole in pools created by current software, or does it reference an empty object set? Readers must accept both; confirm on a golden pool. | open |
+| Q1 | Is the root block pointer of `$ORIGIN@$ORIGIN` a hole in pools created by current software, or does it reference an empty object set? Readers must accept both; confirm on a golden pool. (Revision 2: the reference writer's creation sequence, §6.5, creates no object set for `$ORIGIN`, so a hole is expected.) | open |
 | Q2 | `fsid GUID`: confirm that the stored value always fits in 56 bits on golden pools (writers generate it so; readers do not depend on it). | open |
-| Q3 | Write rules (space accounting deltas, snapshot and clone creation order, promote, destroy) are deferred to revision 2 for M6. | open (M6) |
+| Q3 | Write rules (space accounting deltas, snapshot and clone creation order, promote, destroy) are deferred to revision 2 for M6. | partly answered in revision 2 (pool creation, filesystem and volume creation, feature activation, block accounting: §6.5–§6.9, S16 §5.9); snapshot and clone creation, rename, promote, rollback, destroy still open (M6) |
 | Q4 | Delegated-permission "who" key format and permission names: to be specified in S20. | open (S20) |
+| Q5 | §6.5: confirm on a golden pool the full DSL contents after pool creation: the children count of `$ORIGIN@$ORIGIN` (2), its next-clones and the `$ORIGIN` clones ZAP holding the root dataset, the `$ORIGIN` head's single deadlist key 1, and an empty root-dataset deadlist. | open |
+| Q6 | §6.5 notes: whether pools created by current tools have any extended DSL object, or `userobj_accounting`/`project_quota` entries on the root dataset, right after creation depends on when the creating software enables features and when it runs the accounting upgrade. Record what golden pools show; readers accept every combination. | open |
+| Q7 | The root dataset never has flag bit 16 set by the reference writer, even for a case-insensitive root filesystem; snapshot lookups in it are then case-sensitive. Confirm on a golden pool created with `casesensitivity=insensitive`. | open |
+| Q8 | §6.6 step 7: properties given at creation are set in a later txg by the reference writer. A writer may set them in the creation txg; confirm that no reader depends on either. | open |
+
+## 10. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft (record layouts and reading rules) |
+| 2 | 2026-12-01 | scope note on write rules; new 6.5: pool creation; new 6.6: creating a filesystem or volume; new 6.7: volume object set at creation; new 6.8: extending DSL objects and activating per-dataset features; new 6.9: accounting when blocks are born and freed (equations in S16); write invariants added to 7; Q1 note, Q3 partly answered, Q5–Q8 added |

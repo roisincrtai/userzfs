@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Revision | 1 |
+| Revision | 2 |
 | Status | draft |
 | Needed by | M1 |
 
@@ -398,13 +398,15 @@ A 64-bit field. Bits:
 | Value | Meaning |
 |---|---|
 | `0x02` | fold to upper case |
-| `0x04` | fold to lower case (defined by the text-preparation rules; not used by any known ZAP) |
+| `0x04` | fold to lower case (5.2 step 2b; not used by any known ZAP) |
 | `0x10` | canonical decomposition |
 | `0x20` | compatibility decomposition |
 | `0x40` | canonical composition (only together with a decomposition bit) |
 
 Valid values: 0, or one of the normalisation forms below, optionally plus
-`0x02` (never `0x02` and `0x04` together):
+`0x02` or `0x04`. `0x02` and `0x04` together are invalid: the text
+preparation refuses that combination, so no name in such a ZAP can be hashed
+or matched, and a reader reports the ZAP as corrupt.
 
 | Bits | Form |
 |---|---|
@@ -424,6 +426,15 @@ Known values on disk:
 
 Normalisation is fixed when the ZAP is created and copied unchanged when a
 micro ZAP becomes fat.
+
+**Bit `0x04`.** It selects the lower-case fold of 5.2 (step 2b): each
+character is replaced by its Unicode **simple lowercase** mapping (Unicode
+5.0.0 character database); ASCII `A`–`Z` become `a`–`z`. Everything else in
+5.2 applies unchanged (order relative to decomposition, invalid bytes copied).
+No known writer creates a ZAP with this bit, and the matching mode
+"normalised, case-sensitive" (5.4) removes only `0x02` from the flags, never
+`0x04`; a ZAP with `0x04` therefore always matches case-insensitively in the
+normalised modes.
 
 ### 4.6 Leaf flags (leaf header offset 36)
 
@@ -449,10 +460,31 @@ sorted chains only when the bit is set.
 | 32768 | 2048 (11) | 4096 | 1024 | 1278 | 2096 |
 | 65536 | 4096 (12) | 8192 | 2048 | 2558 | 4144 |
 | 131072 | 8192 (13) | 16384 | 4096 | 5118 | 8240 |
+| 262144 | 16384 (14) | 32768 | 8192 | 10238 | 16432 |
+| 524288 | 32768 (15) | 65536 | 16384 | 20478 | 32816 |
+| 1048576 | 65536 (16) | 131072 | 32768 | 40958 | 65584 |
 
 Block sizes in use by OpenZFS: 16384 for ZAPs converted from micro form;
-32768 for dedup tables; 8192 for block-reference tables. A reader accepts any
-power of two from 512 to the pool's maximum block size.
+32768 for dedup tables; 8192 for block-reference tables.
+
+**Maximum fat ZAP block size.** The format has no stored limit on `B`, but the
+leaf structure has one: chunk numbers, hash-table entries, the free list and
+the "next" links are 16-bit, and `0xFFFF` marks the end of a chain, so a leaf
+can have at most 65535 chunks numbered 0 … 65534. `C = 5B/128 − 2 ≤ 65535`
+gives `B ≤ 1 677 747`, so the largest power of two is **1048576 (1 MiB)**.
+Other limits that apply:
+
+- `B` is the object's data block size, so it is at most the pool's maximum
+  block size, and above 131072 only with the feature `large_blocks` enabled
+  (S10);
+- ZAPs converted from micro form always get 16384 (5.7.1);
+- ZAPs created fat (with flags) get their block size at creation; the dedup
+  and block-reference table sizes above are writer defaults that an
+  administrator can change, and the writer does not check them against the
+  leaf limit.
+
+A reader accepts any power of two from 512 to 1048576 (and not above the
+pool's maximum block size) and treats a larger `B` as corrupt.
 
 ## 5. Algorithms
 
@@ -557,6 +589,10 @@ then dropping everything from the first NUL:
 2. If `0x02` is set, each character is replaced by its Unicode **simple
    uppercase** mapping (Unicode 5.0.0 character database). ASCII `a`–`z`
    become `A`–`Z`. The UTF-8 length of a character may change.
+
+   **Step 2b.** If `0x04` is set instead (never together with `0x02`, 4.5),
+   each character is replaced by its Unicode **simple lowercase** mapping.
+   ASCII `A`–`Z` become `a`–`z`.
 3. If a decomposition bit is set, the result is put into the selected
    normalisation form (NFD, NFC, NFKD or NFKC; Unicode 5.0.0 data). Case
    folding (step 2) is applied to each character before decomposition.
@@ -571,6 +607,15 @@ for ASCII keys with `0x02`, step 2 alone applies: every `a`–`z` becomes
 `A`–`Z`, every other byte is unchanged.
 
 The **stored** name is always the original key, never the transformed one.
+
+**ASCII keys.** A key whose bytes are all in `0x01`–`0x7F` is unchanged by
+every normalisation form (NFD, NFC, NFKD, NFKC): ASCII characters have no
+decompositions and do not compose with each other. With `0x02` only `a`–`z`
+change (to `A`–`Z`); with `0x04` only `A`–`Z` change (to `a`–`z`). This holds
+for whole keys that are pure ASCII. It does **not** hold character by
+character in mixed keys: an ASCII letter followed by a combining character
+can compose under NFC or NFKC (for example `e` followed by U+0301 becomes
+U+00E9), so the ASCII byte does not survive unchanged there.
 
 ### 5.3 Collision differentiator (cd)
 
@@ -650,7 +695,15 @@ values are integer size 8, count 1.
 ### 5.6 Iteration order and cursors
 
 Iteration visits all entries in ascending order of the pair `(H, cd)`
-(compare `H` first, then cd), for micro and fat ZAPs alike. For a fat ZAP this
+(compare `H` first, then cd), for micro and fat ZAPs alike.
+
+For a **micro ZAP** this is also the order observed with the reference tools
+(object dumps and every listing that iterates a ZAP): `H` is the 28-bit
+truncated hash of each used slot's name (normalised first if the ZAP has
+normalisation flags), computed with the header's salt, and ties are broken by
+the slot's stored cd. The position of a slot in the block has no influence on
+the order; two micro ZAPs with the same entries but different slot positions
+iterate identically, and two with different salts iterate differently. For a fat ZAP this
 is the same as visiting leaves by ascending prefix and, inside each leaf,
 entries by ascending `(H, cd)`. The order depends on the salt, so it differs
 between ZAPs holding the same names.
@@ -893,12 +946,37 @@ external pointer table.
    complete definition (Unicode 5.0.0 tables, treatment of invalid UTF-8 in
    the normalisation-form path, composition exclusions) is deferred to S35.
    Until then, M1 needs only flags 0 and `0x02` with ASCII names.
-5. **Pointer-table entry 0.** A pointer-table entry of 0 is invalid. OpenZFS
-   returns "not found" for it rather than an I/O error (it can occur for a
-   ZAP whose blocks were freed before the object was). libuserzfs should treat
-   it as "no entries" when reading and never write it.
-6. **Large micro ZAPs in the MOS.** The large-micro-ZAP feature is per-dataset.
-   Whether a MOS micro ZAP may exceed 131072 bytes (the MOS is not a dataset)
-   is not settled. Writers should convert MOS ZAPs to fat before 131072 bytes.
+5. **Pointer-table entry 0.** *Answered (rev. 2).* A writer never stores 0 in
+   the pointer table of a live ZAP (block 0 is the header). An entry reads as
+   0 when the block holding it has been freed and reads as a hole. That
+   happens in an object whose data was being freed when the pool was last
+   written: the blocks of an object are freed from its end towards block 0,
+   so the external pointer-table blocks can already be holes while the header
+   (block 0) is still intact. Such objects are on a delete queue (S33) and
+   are about to be destroyed. Meaning for readers: every hash whose entry is
+   0 has **no entries**; a lookup through it finds nothing and an iteration
+   that reaches it ends there. The reference implementation behaves this way
+   (it reports "not found", not an I/O error). If the header itself has been
+   freed, its block type and magic are zero and the object is not a valid
+   ZAP (2.3).
+6. **Large micro ZAPs in the MOS.** *Answered (rev. 2).* No. The permission
+   for a micro ZAP above 131072 bytes is recorded only as the per-dataset
+   entry of `com.klarasystems:large_microzap` on a dataset (S03 5.4); the MOS
+   belongs to no dataset, so the format has no place to record it for MOS
+   objects. Writers keep MOS micro ZAPs at or below 131072 bytes and convert
+   them to fat form instead of growing them further; the reference writer
+   never produces a larger one. A MOS micro ZAP above 131072 bytes is
+   therefore invalid; a reader may reject it. Writers must convert MOS ZAPs
+   to fat before 131072 bytes.
 7. **Test vectors** in 5.10 are computed from the definitions, not read from a
    pool. They must be confirmed against golden pools (M0/M1).
+8. **Bit `0x04`, maximum fat block size, ASCII and normalisation, micro ZAP
+   iteration order.** *Answered (rev. 2):* see 4.5 ("Bit `0x04`"), 4.7
+   ("Maximum fat ZAP block size"), 5.2 ("ASCII keys") and 5.6.
+
+## 9. Revision history
+
+| Revision | Date | Change |
+|---:|---|---|
+| 1 | — | initial draft |
+| 2 | 2026-12-01 | 4.5: lower-case fold (`0x04`), invalid `0x02`+`0x04`; 4.7: rows for 256 KiB–1 MiB, maximum fat ZAP block size; 5.2: lower-case step, ASCII keys under normalisation; 5.6: micro ZAP iteration order as observed; 8: questions 5 and 6 answered, question 8 added as answered |
