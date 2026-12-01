@@ -162,6 +162,12 @@ UZFS_API int uzfs_snapshot_create(uzfs_pool_t *pool, const char *name);
 UZFS_API int uzfs_snapshots_create(uzfs_pool_t *pool, const char *const *names, size_t count);
 /* zfs destroy dataset@name: a snapshot without clones or holds. */
 UZFS_API int uzfs_snapshot_destroy(uzfs_pool_t *pool, const char *name);
+/* zfs destroy -d: destroys now, or marks for deferred destroy when held or cloned. */
+UZFS_API int uzfs_snapshot_destroy_deferred(uzfs_pool_t *pool, const char *name);
+/* zfs hold / zfs release / zfs holds ({"holds":[{"tag":…, "time":…}]}). */
+UZFS_API int uzfs_snapshot_hold(uzfs_pool_t *pool, const char *snapshot, const char *tag);
+UZFS_API int uzfs_snapshot_release(uzfs_pool_t *pool, const char *snapshot, const char *tag);
+UZFS_API int uzfs_snapshot_holds(uzfs_pool_t *pool, const char *snapshot, char **out_json);
 /* zfs rollback to the newest snapshot of its dataset. */
 UZFS_API int uzfs_rollback(uzfs_pool_t *pool, const char *snapshot);
 /* zfs clone snapshot target (a volume snapshot gives a volume). */

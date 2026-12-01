@@ -92,6 +92,13 @@ public:
     Result<void> createSnapshots(const std::vector<std::string>& names);
     // zfs destroy ds@s (S18 §6.12, S19 §5.6).
     Result<void> destroySnapshot(const std::string& name);
+    // zfs destroy -d: destroy now, or mark for deferred destroy when held or
+    // cloned (S18 §6.12.2).
+    Result<void> destroySnapshotDeferred(const std::string& name);
+    // zfs hold / release / holds (S18 §6.12.5).
+    Result<void> hold(const std::string& snapshot, const std::string& tag);
+    Result<void> release(const std::string& snapshot, const std::string& tag);
+    Result<std::vector<std::pair<std::string, uint64_t>>> holds(const std::string& snapshot);
     // zfs rollback ds@s to the newest snapshot (S18 §6.14).
     Result<void> rollback(const std::string& snapshot);
     // zfs clone ds@s pool/new (S18 §6.15).
@@ -161,6 +168,7 @@ private:
     // Blocks of the tree under `bp` with allocation birth > minBirth.
     Result<void> collectTree(const format::BlockPointer& bp, std::vector<format::BlockPointer>& out, uint64_t minBirth = 0);
     Result<void> snapshotCheck(const std::string& name);
+    Result<void> destroySnapshotLocked(const std::string& name);
     Result<void> snapshotApply(const std::string& name, uint64_t creationTime);
     Result<void> removeKeyFromClones(uint64_t dirObj, uint64_t key, uint64_t afterTxg);
     Result<void> commit(uint64_t txg, const format::BlockPointer& rootBp, bool configChanged);

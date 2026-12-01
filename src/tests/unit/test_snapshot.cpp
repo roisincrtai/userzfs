@@ -176,3 +176,39 @@ void scenario(const std::string& kind, size_t n) {
 
 TEST(snap_volume_stripe) { scenario("stripe", 2); }
 TEST(snap_volume_raidz1) { scenario("raidz1", 3); }
+
+TEST(snap_holds_and_deferred_destroy) {
+    auto disks = ramDisks("hold", 1);
+    dsl::CreateOptions o;
+    o.name = "snhold";
+    o.tops.push_back({"disk", disks});
+    auto p = dsl::WritablePool::create(o);
+    CHECK(p.ok());
+    if (!p) { dropRamDisks(disks); return; }
+    auto& w = **p;
+    CHECK(w.createVolume("snhold/v", 1 << 20, 4096).ok());
+    CHECK(w.createSnapshot("snhold/v@h").ok());
+    CHECK(w.hold("snhold/v@h", "keep").ok());
+    auto h = w.holds("snhold/v@h");
+    CHECK(h.ok());
+    if (h) {
+        CHECK_EQ(h->size(), size_t(1));
+        if (!h->empty()) CHECK_EQ((*h)[0].first, std::string("keep"));
+    }
+    CHECK(w.hold("snhold/v@h", "keep").error().code == UZFS_EEXIST);
+    CHECK(!w.destroySnapshot("snhold/v@h"));
+    CHECK(w.destroySnapshotDeferred("snhold/v@h").ok());
+    auto ds = w.datasets();
+    bool present = false;
+    if (ds) for (const auto& i : *ds) present |= i.name == "snhold/v@h";
+    CHECK(present);
+    CHECK(w.release("snhold/v@h", "keep").ok());
+    ds = w.datasets();
+    present = false;
+    if (ds) for (const auto& i : *ds) present |= i.name == "snhold/v@h";
+    CHECK(!present);
+    auto inv = w.checkInvariants();
+    CHECK(inv.ok() && inv->empty());
+    CHECK(w.exportPool().ok());
+    dropRamDisks(disks);
+}

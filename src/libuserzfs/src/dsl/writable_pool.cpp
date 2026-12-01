@@ -945,6 +945,19 @@ Result<void> WritablePool::destroyVolume(const std::string& name) {
     if (auto r = m_mos->destroyObject(d->dirObj); !r) return r;
     m_datasets.erase(name);
     m_adminDirty = true;
+    // The origin's deferred destroy completes with its last clone (§6.12.2).
+    if ((o->flags & kDsFlagDeferDestroy) && o->children <= 1 && h->prevSnap != m_originSnap) {
+        uint64_t nholds = 0;
+        if (o->userHolds)
+            if (auto r = zapForEach(o->userHolds, [&](const std::string&, uint64_t) { ++nholds; }); !r) return r;
+        std::string originName;
+        for (auto& [n, x] : m_datasets)
+            if (x->snapshot && x->dsObj == h->prevSnap) originName = n;
+        if (nholds == 0 && !originName.empty()) {
+            if (auto r = syncLocked(); !r) return r;
+            return destroySnapshotLocked(originName);
+        }
+    }
     return syncLocked();
 }
 
@@ -1080,6 +1093,83 @@ Result<void> WritablePool::removeKeyFromClones(uint64_t dirObj, uint64_t key, ui
 Result<void> WritablePool::destroySnapshot(const std::string& name) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    return destroySnapshotLocked(name);
+}
+
+Result<void> WritablePool::destroySnapshotDeferred(const std::string& name) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    Dataset* d = findDataset(name);
+    if (!d || !d->snapshot) return {};   // a missing snapshot counts as destroyed (§6.12.1)
+    if (auto r = syncLocked(); !r) return r;
+    auto S = ds(d->dsObj);
+    if (!S) return S.error();
+    uint64_t nholds = 0;
+    if (S->userHolds)
+        if (auto r = zapForEach(S->userHolds, [&](const std::string&, uint64_t) { ++nholds; }); !r) return r;
+    if (nholds == 0 && S->children <= 1) return destroySnapshotLocked(name);
+    S->flags |= kDsFlagDeferDestroy;
+    if (auto r = putDs(d->dsObj, *S); !r) return r;
+    m_adminDirty = true;
+    return syncLocked();
+}
+
+Result<void> WritablePool::hold(const std::string& snapshot, const std::string& tag) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    if (tag.empty() || tag.size() > 255) return makeError(UZFS_EINVAL, "hold tags are 1 to 255 bytes");
+    Dataset* d = findDataset(snapshot);
+    if (!d || !d->snapshot) return makeError(UZFS_ENOENT, "snapshot does not exist: " + snapshot);
+    if (auto r = syncLocked(); !r) return r;
+    auto S = ds(d->dsObj);
+    if (!S) return S.error();
+    if (!S->userHolds) {
+        auto z = zap::ZapWriter::create(*m_mos, kTypeUserHolds);
+        if (!z) return z.error();
+        S->userHolds = *z;
+        if (auto r = putDs(d->dsObj, *S); !r) return r;
+    } else if (zapLookup(S->userHolds, tag)) {
+        return makeError(UZFS_EEXIST, "tag '" + tag + "' is already held on " + snapshot);
+    }
+    if (auto r = zap::ZapWriter(*m_mos, S->userHolds).setUint64(tag, now()); !r) return r;
+    m_adminDirty = true;
+    return syncLocked();
+}
+
+Result<void> WritablePool::release(const std::string& snapshot, const std::string& tag) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_exported) return makeError(UZFS_ESTATE, "pool was exported");
+    Dataset* d = findDataset(snapshot);
+    if (!d || !d->snapshot) return makeError(UZFS_ENOENT, "snapshot does not exist: " + snapshot);
+    if (auto r = syncLocked(); !r) return r;
+    auto S = ds(d->dsObj);
+    if (!S) return S.error();
+    if (!S->userHolds || !zapLookup(S->userHolds, tag)) return makeError(UZFS_ENOENT, "no hold '" + tag + "' on " + snapshot);
+    if (auto r = zap::ZapWriter(*m_mos, S->userHolds).remove(tag); !r) return r;
+    uint64_t left = 0;
+    if (auto r = zapForEach(S->userHolds, [&](const std::string&, uint64_t) { ++left; }); !r) return r;
+    m_adminDirty = true;
+    // A deferred destroy completes once the last hold is gone (§6.12.2).
+    if (left == 0 && (S->flags & kDsFlagDeferDestroy) && S->children <= 1) {
+        if (auto r = syncLocked(); !r) return r;
+        return destroySnapshotLocked(snapshot);
+    }
+    return syncLocked();
+}
+
+Result<std::vector<std::pair<std::string, uint64_t>>> WritablePool::holds(const std::string& snapshot) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    Dataset* d = findDataset(snapshot);
+    if (!d || !d->snapshot) return makeError(UZFS_ENOENT, "snapshot does not exist: " + snapshot);
+    auto S = ds(d->dsObj);
+    if (!S) return S.error();
+    std::vector<std::pair<std::string, uint64_t>> out;
+    if (S->userHolds)
+        if (auto r = zapForEach(S->userHolds, [&](const std::string& n, uint64_t v) { out.emplace_back(n, v); }); !r) return r.error();
+    return out;
+}
+
+Result<void> WritablePool::destroySnapshotLocked(const std::string& name) {
     Dataset* d = findDataset(name);
     if (!d || !d->snapshot) return makeError(UZFS_ENOENT, "snapshot does not exist: " + name);
     if (auto r = syncLocked(); !r) return r;

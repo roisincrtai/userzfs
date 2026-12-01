@@ -245,7 +245,20 @@ void printZpool(const std::string& sub, const std::vector<std::string>& args, co
 }
 
 void printZfs(const std::string& sub, const std::vector<std::string>& args, const Value& r) {
-    if (sub == "create" || sub == "destroy" || sub == "snapshot" || sub == "snap" || sub == "rollback" || sub == "clone") return;
+    if (sub == "create" || sub == "destroy" || sub == "snapshot" || sub == "snap" || sub == "rollback" || sub == "clone" ||
+        sub == "hold" || sub == "release")
+        return;
+    if (sub == "holds") {
+        std::vector<std::vector<std::string>> rows;
+        for (const Value& h : r.get("holds").items()) {
+            time_t t = time_t(u64(h.get("time")));
+            char buf[64];
+            std::strftime(buf, sizeof buf, "%a %b %e %H:%M %Y", std::localtime(&t));
+            rows.push_back({h.get("name").asString(), h.get("tag").asString(), buf});
+        }
+        table({"NAME", "TAG", "TIMESTAMP"}, rows, hasFlag(args, 'H'));
+        return;
+    }
     bool scripted = hasFlag(args, 'H'), parsable = hasFlag(args, 'p');
     const auto& list = r.get("datasets").items();
     if (sub == "list") {

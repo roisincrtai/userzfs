@@ -326,6 +326,37 @@ int uzfs_snapshot_destroy(uzfs_pool_t* pool, const char* name) {
     return writerOp(pool, "destroyed snapshot", [&](dsl::WritablePool& w) { return w.destroySnapshot(name); }, name);
 }
 
+int uzfs_snapshot_destroy_deferred(uzfs_pool_t* pool, const char* name) {
+    if (!name) return uzfsFail(UZFS_EINVAL, "name missing");
+    return writerOp(pool, "deferred destroy of", [&](dsl::WritablePool& w) { return w.destroySnapshotDeferred(name); }, name);
+}
+
+int uzfs_snapshot_hold(uzfs_pool_t* pool, const char* snapshot, const char* tag) {
+    if (!snapshot || !tag) return uzfsFail(UZFS_EINVAL, "snapshot and tag are required");
+    return writerOp(pool, "hold", [&](dsl::WritablePool& w) { return w.hold(snapshot, tag); }, std::string(tag) + " on " + snapshot);
+}
+
+int uzfs_snapshot_release(uzfs_pool_t* pool, const char* snapshot, const char* tag) {
+    if (!snapshot || !tag) return uzfsFail(UZFS_EINVAL, "snapshot and tag are required");
+    return writerOp(pool, "released", [&](dsl::WritablePool& w) { return w.release(snapshot, tag); }, std::string(tag) + " on " + snapshot);
+}
+
+int uzfs_snapshot_holds(uzfs_pool_t* pool, const char* snapshot, char** out_json) {
+    if (!pool || !snapshot) return uzfsFail(UZFS_EINVAL, "pool and snapshot are required");
+    if (!pool->writer) return uzfsFail(UZFS_ENOTSUP, "holds are listed for writable pools only so far");
+    auto r = pool->writer->holds(snapshot);
+    if (!r) return uzfsFail(r.error().code, r.error().message);
+    Json j;
+    j.beginObject().key("holds").beginArray();
+    for (const auto& [tag, t] : *r) {
+        j.beginObject();
+        j.field("tag", tag).field("time", t);
+        j.endObject();
+    }
+    j.endArray().endObject();
+    return give(j, out_json);
+}
+
 int uzfs_rollback(uzfs_pool_t* pool, const char* snapshot) {
     if (!snapshot) return uzfsFail(UZFS_EINVAL, "snapshot missing");
     return writerOp(pool, "rolled back to", [&](dsl::WritablePool& w) { return w.rollback(snapshot); }, snapshot);

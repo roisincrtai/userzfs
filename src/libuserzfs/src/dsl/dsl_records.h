@@ -29,6 +29,8 @@ constexpr uint16_t kDeadlistHeaderSize = 320;  // S19 §3.1
 constexpr uint64_t kDirFlagUsedBreakdown = 0x1;       // S18 §3.2 flags bit 0
 constexpr uint64_t kDsFlagInconsistent = 0x1;         // S18 §3.3
 constexpr uint64_t kDsFlagUniqueAccurate = 0x4;
+constexpr uint64_t kDsFlagDeferDestroy = 0x8;
+constexpr uint8_t kTypeUserHolds = 41;
 constexpr uint64_t kDsFlagCaseInsensitive = 0x10000;
 
 // Used-breakdown indices (S18 §3.2).

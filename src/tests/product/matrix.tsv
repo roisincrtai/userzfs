@@ -85,7 +85,7 @@ ZFS-010	zfs	promote	M6	-
 ZFS-011	zfs	rename (-r, -p, -f, -u; snapshots)	M6	-
 ZFS-012	zfs	destroy -r, -R, -d (deferred), snapshot ranges (%)	M6	-
 ZFS-013	zfs	bookmark (from snapshot, from bookmark)	M6	-
-ZFS-014	zfs	hold/holds/release (-r)	M6	-
+ZFS-014	zfs	hold/holds/release (-r)	M6	write.sh
 ZFS-015	zfs	set/inherit (-r, -S received) for all dataset properties	M6	-
 ZFS-016	zfs	user properties (module:name)	M6	-
 ZFS-017	zfs	diff (-F, -H, -t, -h)	M6	-

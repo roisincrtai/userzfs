@@ -541,12 +541,13 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
 
 // zfs destroy [-f] [-r] dataset | dataset@snap[,snap...]
 Value PoolManager::zfsDestroy(const std::vector<std::string>& argv) {
-    bool recursive = false;
+    bool recursive = false, deferred = false;
     std::vector<std::string> names;
     for (const auto& a : argv) {
         if (a == "-f" || a == "-p" || a == "-v") continue;
         if (a == "-r") { recursive = true; continue; }
-        if (a == "-R" || a == "-n" || a == "-d")
+        if (a == "-d") { deferred = true; continue; }
+        if (a == "-R" || a == "-n")
             return control::makeError("zfs destroy " + a + " is not supported yet", UZFS_ENOTSUP);
         if (!a.empty() && a[0] == '-') return control::makeError("zfs destroy: unsupported option " + a, UZFS_EINVAL);
         names.push_back(a);
@@ -568,8 +569,10 @@ Value PoolManager::zfsDestroy(const std::vector<std::string>& argv) {
             size_t comma = name.find(',', start);
             std::string snap = ds + "@" + name.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
             if (m_servedNames.count(snap)) return control::makeError(snap + " is busy: it is served over iSCSI or NBD", UZFS_EBUSY);
-            if (int rc = uzfs_snapshot_destroy(it->second, snap.c_str()); rc != UZFS_OK) return libError(rc);
-            logInfo("pool", snap + ": destroyed");
+            int rc = deferred ? uzfs_snapshot_destroy_deferred(it->second, snap.c_str())
+                              : uzfs_snapshot_destroy(it->second, snap.c_str());
+            if (rc != UZFS_OK) return libError(rc);
+            logInfo("pool", snap + (deferred ? ": destroyed or marked for deferred destroy" : ": destroyed"));
             if (comma == std::string::npos) break;
             start = comma + 1;
         }
@@ -645,6 +648,53 @@ std::optional<Value> PoolManager::zfs(const std::string& sub, const std::vector<
             for (const auto& n : list) logInfo("pool", n + ": snapshot created");
         }
         return control::makeOk();
+    }
+    if (sub == "hold" || sub == "release") {
+        std::vector<std::string> names;
+        for (const auto& a : argv) {
+            if (a == "-r") return control::makeError("zfs " + sub + " -r is not supported yet", UZFS_ENOTSUP);
+            if (!a.empty() && a[0] == '-') return control::makeError("zfs " + sub + ": unsupported option " + a, UZFS_EINVAL);
+            names.push_back(a);
+        }
+        if (names.size() < 2) return control::makeError("usage: zfs " + sub + " tag snapshot...", UZFS_EINVAL);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (size_t i = 1; i < names.size(); ++i) {
+            const std::string pool = names[i].substr(0, names[i].find_first_of("/@"));
+            auto it = m_pools.find(pool);
+            if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+            if (!m_writable[pool]) return control::makeError("pool " + pool + " is imported read-only", UZFS_EROFS);
+            int rc = sub == "hold" ? uzfs_snapshot_hold(it->second, names[i].c_str(), names[0].c_str())
+                                   : uzfs_snapshot_release(it->second, names[i].c_str(), names[0].c_str());
+            if (rc != UZFS_OK) return libError(rc);
+        }
+        return control::makeOk();
+    }
+    if (sub == "holds") {
+        std::vector<std::string> names;
+        for (const auto& a : argv)
+            if (!a.empty() && a[0] != '-') names.push_back(a);
+        if (names.empty()) return control::makeError("usage: zfs holds snapshot...", UZFS_EINVAL);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        Value rows = Value::array();
+        for (const auto& n : names) {
+            const std::string pool = n.substr(0, n.find_first_of("/@"));
+            auto it = m_pools.find(pool);
+            if (it == m_pools.end()) return control::makeError("no such pool: " + pool, UZFS_ENOENT);
+            char* text = nullptr;
+            if (int rc = uzfs_snapshot_holds(it->second, n.c_str(), &text); rc != UZFS_OK) return libError(rc);
+            const Value doc = fromLibJson(text);   // keep it alive for the loop
+            const Value holds = doc.get("holds");
+            for (const Value& h : holds.items()) {
+                Value row = Value::object();
+                row.set("name", n);
+                row.set("tag", h.get("tag"));
+                row.set("time", h.get("time"));
+                rows.push(row);
+            }
+        }
+        Value r = Value::object();
+        r.set("holds", rows);
+        return control::makeOk(r);
     }
     if (sub == "rollback") {
         bool destroyNewer = false;

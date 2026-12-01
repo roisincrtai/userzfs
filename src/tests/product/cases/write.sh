@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# covers: ZPOO-009 ZPOO-011 ZPOO-012 ZPOO-013 ZPOO-017 ZPOO-026 ZFS-004 ZFS-005 ZFS-007 ZFS-008 ZFS-009
+# covers: ZPOO-009 ZPOO-011 ZPOO-012 ZPOO-013 ZPOO-017 ZPOO-026 ZFS-004 ZFS-005 ZFS-007 ZFS-008 ZFS-009 ZFS-014
 #
 # write.sh — the write path through userzfsd (milestone M3): zpool create
 # (stripe, mirror, raidz), zfs create -V, export and read-write re-import,
@@ -84,6 +84,21 @@ txgs=$(echo "$OUT" | grep '@all' | cut -f2 | sort -u | wc -l | tr -d ' ')
 [[ "$txgs" == 1 ]] && ok "recursive snapshots share one txg" || bad "recursive snapshots share one txg" "$OUT"
 expect "zfs destroy -r" 0 c zfs destroy -r ws/sv
 expect "zfs destroy the root snapshot" 0 c zfs destroy ws@all
+# Holds and deferred destroy.
+expect "zfs create -V for holds" 0 c zfs create -V 4M ws/hv
+expect "snapshot for holds" 0 c zfs snapshot ws/hv@h
+expect "zfs hold" 0 c zfs hold keep ws/hv@h
+expect "zfs hold of the same tag again" 1 c zfs hold keep ws/hv@h
+expect "zfs holds" 0 c zfs holds ws/hv@h
+contains "hold listed" "keep"
+expect "destroying a held snapshot is refused" 1 c zfs destroy ws/hv@h
+expect "zfs destroy -d marks it" 0 c zfs destroy -d ws/hv@h
+expect "still listed while held" 0 c zfs list -H -o name -t snapshot
+contains "deferred snapshot still there" "ws/hv@h"
+expect "zfs release" 0 c zfs release keep ws/hv@h
+expect "released snapshot destroyed (deferred)" 0 c zfs list -H -o name -t snapshot
+if [[ "$OUT" != *"ws/hv@h"* ]]; then ok "deferred destroy completed on release"; else bad "deferred destroy completed on release" "$OUT"; fi
+expect "zfs destroy ws/hv" 0 c zfs destroy ws/hv
 expect "zfs create -V scratch" 0 c zfs create -V 8M ws/scratch
 expect "zfs destroy of a volume" 0 c zfs destroy ws/scratch
 expect "zfs destroy of a missing volume" 1 c zfs destroy ws/scratch
