@@ -82,7 +82,7 @@ fi
 expect "userzfs_cli nbd status" 0 "$CLI" -s "$SOCK" nbd status
 contains "status shows ram0 online" "ram0"
 contains "status shows unix socket" "$NBDSOCK"
-contains "status shows volume export offline" "pool engine"
+contains "status shows volume export offline" "is not imported"
 expect "daemon status lists nbd" 0 "$CLI" -s "$SOCK" daemon status
 contains "nbd running" "running on 127.0.0.1:$PORT"
 

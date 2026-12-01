@@ -70,11 +70,27 @@ struct IscsiService::Impl {
             }
             break;
         }
-        case LunBackend::Volume:
+        case LunBackend::Volume: {
             ls.source = l.volume;
-            ls.error = "volume backend needs the pool engine (not implemented yet)";
-            log(3, what + ": " + ls.error);
-            return;
+            if (!config.openVolume) {
+                ls.error = "volumes are not available in this process";
+                log(3, what + ": " + ls.error);
+                return;
+            }
+            userzfs::VolumeIo io;
+            std::string err;
+            if (!config.openVolume(l.volume, l.readOnly, io, err)) {
+                ls.error = err;
+                log(3, what + ": " + ls.error);
+                return;
+            }
+            if (l.blockSize && io.size % l.blockSize == 0) io.blockSize = l.blockSize;   // the LUN's logical block size
+            ls.sizeBytes = io.size;
+            ls.blockSize = io.blockSize;
+            ls.readOnly = io.readOnly;
+            ok = disks->addCallbackDisk(diskId, std::move(io), l.alias);
+            break;
+        }
         }
         if (!ok) {
             ls.error = "cannot open backing store";
@@ -82,7 +98,7 @@ struct IscsiService::Impl {
             return;
         }
         LunManager* lm = target->lunManager(t.iqn);
-        if (!lm || !lm->addLun(l.lun, diskId, l.readOnly, l.alias)) {
+        if (!lm || !lm->addLun(l.lun, diskId, ls.readOnly, l.alias)) {
             ls.error = "cannot map LUN";
             disks->removeDisk(diskId);
             log(4, what + ": " + ls.error);

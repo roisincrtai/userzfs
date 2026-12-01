@@ -21,6 +21,33 @@ DiskManager::~DiskManager()
     m_disks.clear();
 }
 
+bool DiskManager::addCallbackDisk(const std::string& diskId, userzfs::VolumeIo io, const std::string& alias)
+{
+    std::unique_lock locker(m_lock);
+    if (m_disks.find(diskId) != m_disks.end()) {
+        if (onDiskError) onDiskError(diskId, "Disk ID already exists");
+        return false;
+    }
+    uint64_t size = io.size;
+    uint32_t blockSize = io.blockSize;
+    VirtualDiskStore* store = new VirtualDiskStore();
+    if (!store->openCallbacks(std::move(io))) {
+        delete store;
+        if (onDiskError) onDiskError(diskId, "Invalid volume");
+        return false;
+    }
+    DiskEntry entry;
+    entry.info.diskId = diskId;
+    entry.info.type = DiskType_VirtualDisk;
+    entry.info.filePath.clear();
+    entry.info.sizeBytes = size;
+    entry.info.blockSize = blockSize;
+    entry.info.alias = alias;
+    entry.store = store;
+    m_disks.insert({diskId, entry});
+    return true;
+}
+
 bool DiskManager::addRamDisk(const std::string& diskId, uint64_t sizeBytes,
                               uint32_t blockSize, const std::string& alias)
 {

@@ -10,6 +10,8 @@
 
 #include <cstdint>
 #include <functional>
+
+#include "nbd/backend.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,6 +37,8 @@ struct NbdServiceConfig {
     uint16_t port = 10809;
     std::string unixSocket;  // optional nbd+unix listener
     std::vector<ExportSpec> exports;
+    // Opens `volume` exports (set by the daemon; unset = volumes unavailable).
+    VolumeOpener openVolume;
 };
 
 struct ExportStatus {

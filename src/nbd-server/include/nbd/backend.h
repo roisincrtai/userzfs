@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "volume_io.h"
+
 namespace userzfs::nbd {
 
 // One run of blocks with the same allocation state (base:allocation flags).
@@ -47,5 +49,8 @@ std::unique_ptr<BlockBackend> makeRamBackend(uint64_t size, uint32_t blockSize, 
 // existing file keeps its size. Returns nullptr and sets `error` on failure.
 std::unique_ptr<BlockBackend> openFileBackend(const std::string& path, uint64_t size, uint32_t blockSize,
                                               bool readOnly, std::string& error);
+
+// A device served through callbacks (a ZFS volume from the daemon).
+std::unique_ptr<BlockBackend> makeCallbackBackend(VolumeIo io);
 
 } // namespace userzfs::nbd

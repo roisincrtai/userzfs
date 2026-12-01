@@ -29,6 +29,7 @@ add_library(userzfs_iscsi_target STATIC
 # The copied core is C++17 code; it builds unchanged under the project's C++20.
 target_include_directories(userzfs_iscsi_target
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/service
+            ${PROJECT_SOURCE_DIR}/src/common
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common
             ${CMAKE_CURRENT_SOURCE_DIR}/target
             ${CMAKE_CURRENT_SOURCE_DIR}/target/iscsi

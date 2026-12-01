@@ -23,6 +23,8 @@ public:
     // Disk creation
     bool addRamDisk(const std::string& diskId, uint64_t sizeBytes,
                     uint32_t blockSize = 512, const std::string& alias = "");
+    // A disk served through callbacks (a ZFS volume from userzfsd).
+    bool addCallbackDisk(const std::string& diskId, userzfs::VolumeIo io, const std::string& alias = "");
     bool addVirtualDisk(const std::string& diskId, const std::string& filePath,
                         uint64_t sizeBytes, uint32_t blockSize = 512,
                         const std::string& alias = "");

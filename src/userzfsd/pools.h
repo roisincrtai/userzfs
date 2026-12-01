@@ -5,6 +5,7 @@
 #include "config.h"
 #include "json.h"
 #include "userzfs.h"
+#include "volume_io.h"
 
 #include <map>
 #include <mutex>
@@ -28,6 +29,10 @@ public:
     std::optional<json::Value> zpool(const std::string& sub, const std::vector<std::string>& argv);
     std::optional<json::Value> zfs(const std::string& sub, const std::vector<std::string>& argv);
 
+    // Opens a volume for the iSCSI and NBD services (VolumeOpener).  Volumes
+    // are served read-only until the write path exists.
+    bool openVolume(const std::string& name, bool readOnly, VolumeIo& out, std::string& error);
+
     // Names of the imported pools (daemon.status).
     std::vector<std::string> imported() const;
     // A pool's status document (uzfs_pool_info), or null.
@@ -44,6 +49,7 @@ private:
     const Config& m_config;
     mutable std::mutex m_mutex;
     std::map<std::string, uzfs_pool_t*> m_pools;
+    std::map<std::string, int> m_servedVolumes;   // pool -> volumes open in services
 };
 
 } // namespace userzfs::daemon

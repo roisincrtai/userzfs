@@ -734,7 +734,17 @@ bool NbdService::start(const NbdServiceConfig& cfg) {
                 break;
             case ExportBackend::Volume:
                 st.source = spec.volume;
-                error = "volume backend needs the pool engine (not implemented yet)";
+                if (!cfg.openVolume) {
+                    error = "volumes are not available in this process";
+                } else {
+                    VolumeIo io;
+                    if (cfg.openVolume(spec.volume, spec.readOnly, io, error)) {
+                        if (spec.blockSize && io.size % spec.blockSize == 0) io.blockSize = spec.blockSize;
+                        st.readOnly = io.readOnly;
+                        st.blockSize = io.blockSize;
+                        e->backend = makeCallbackBackend(std::move(io));
+                    }
+                }
                 break;
             }
             if (e->backend) {

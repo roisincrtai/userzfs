@@ -411,6 +411,18 @@ bool VirtualDiskStore::openTapePhysical(const std::string& devicePath, uint32_t 
     return true;
 }
 
+bool VirtualDiskStore::openCallbacks(userzfs::VolumeIo io)
+{
+    std::lock_guard<std::mutex> locker(m_ioMutex);
+    if (!io.read || io.size == 0 || io.blockSize == 0 || io.size % io.blockSize != 0) return false;
+    m_callbacks = std::move(io);
+    m_isCallback = true;
+    m_readOnly = m_callbacks.readOnly || !m_callbacks.write;
+    m_blockSize = m_callbacks.blockSize;
+    m_totalBytes = m_callbacks.size;
+    return true;
+}
+
 void VirtualDiskStore::close()
 {
     // Write lock on m_mmapLock: waits for all in-flight I/O (read locks)
@@ -420,6 +432,8 @@ void VirtualDiskStore::close()
     std::lock_guard<std::mutex> locker(m_ioMutex);
 
     closeMmap();
+    m_isCallback = false;
+    m_callbacks = userzfs::VolumeIo{};
     m_isRamDisk = false;
     m_isPhysicalDisk = false;
     m_isCdrom = false;
@@ -442,7 +456,7 @@ void VirtualDiskStore::close()
 
 bool VirtualDiskStore::isOpen() const
 {
-    return isMapped() || (m_fileFd >= 0);
+    return m_isCallback || isMapped() || (m_fileFd >= 0);
 }
 
 // ============================================================================
@@ -485,6 +499,17 @@ std::vector<uint8_t> VirtualDiskStore::readBlocks(uint64_t lba, uint32_t count)
     if (offset + bytesToRead > m_totalBytes) {
         if (onIOError) onIOError("Read extends beyond disk");
         return std::vector<uint8_t>();
+    }
+
+    if (m_isCallback) {
+        std::vector<uint8_t> data(bytesToRead);
+        if (!m_callbacks.read(offset, data.data(), data.size())) {
+            if (onIOError) onIOError("volume read failed");
+            return std::vector<uint8_t>();
+        }
+        m_totalBytesRead.fetch_add(bytesToRead, std::memory_order_relaxed);
+        m_readOps.fetch_add(1, std::memory_order_relaxed);
+        return data;
     }
 
     if (isMapped()) {
@@ -532,6 +557,19 @@ bool VirtualDiskStore::writeBlocks(uint64_t lba, const std::vector<uint8_t>& dat
 
     uint64_t offset = lba * m_blockSize;
     uint64_t bytesToWrite = data.size();
+    if (m_isCallback) {
+        if (offset + bytesToWrite > m_totalBytes) {
+            if (onIOError) onIOError("Write extends beyond disk");
+            return false;
+        }
+        if (!m_callbacks.write(offset, data.data(), data.size())) {
+            if (onIOError) onIOError("volume write failed");
+            return false;
+        }
+        m_totalBytesWritten.fetch_add(bytesToWrite, std::memory_order_relaxed);
+        m_writeOps.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
 
     if (offset >= m_totalBytes) {
         if (onIOError) onIOError("LBA out of range");
@@ -576,6 +614,7 @@ bool VirtualDiskStore::writeBlocks(uint64_t lba, const std::vector<uint8_t>& dat
 
 bool VirtualDiskStore::sync()
 {
+    if (m_isCallback) return !m_callbacks.flush || m_callbacks.flush();
     if (m_isRamDisk) {
         // Ramdisk: nothing to flush, data is in memory only
         return true;

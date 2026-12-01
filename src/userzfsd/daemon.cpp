@@ -82,6 +82,12 @@ bool Daemon::start(int controlFd) {
     auto sink = [](int level, const std::string& cat, const std::string& msg) {
         Logger::instance().log(level, cat, msg);
     };
+    // Volume LUNs and exports are opened through the imported pools.
+    VolumeOpener opener = [this](const std::string& name, bool ro, VolumeIo& out, std::string& err) {
+        return m_pools->openVolume(name, ro, out, err);
+    };
+    m_config.iscsi.openVolume = opener;
+    m_config.nbd.openVolume = opener;
     m_iscsi = std::make_unique<iscsi::IscsiService>(sink);
     if (!m_iscsi->start(m_config.iscsi))
         logError("iscsi", "iSCSI service did not start: " + m_iscsi->status().error);

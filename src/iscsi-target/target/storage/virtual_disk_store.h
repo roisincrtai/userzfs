@@ -7,6 +7,8 @@
 #include <functional>
 #include <shared_mutex>
 
+#include "volume_io.h"
+
 enum DiskType {
     DiskType_VirtualDisk = 0,
     DiskType_RamDisk = 1,
@@ -29,6 +31,8 @@ public:
     bool createTape(const std::string& filePath, uint64_t sizeBytes, uint32_t blockSize = 512);
     bool createTapeRam(uint64_t sizeBytes, uint32_t blockSize = 512);
     bool openTapePhysical(const std::string& devicePath, uint32_t blockSize = 512);
+    // A disk served through callbacks (a ZFS volume from userzfsd).
+    bool openCallbacks(userzfs::VolumeIo io);
     void close();
     bool isOpen() const;
     DiskType diskType() const;
@@ -80,6 +84,8 @@ private:
     uint8_t* m_mappedData;         // mmap'd pointer (or malloc'd for ramdisk)
     uint64_t m_mappedSize;         // Size of the mapping
     bool m_isRamDisk;              // true if memory-backed (malloc), false if mmap
+    bool m_isCallback = false;     // served through m_callbacks
+    userzfs::VolumeIo m_callbacks;
     bool m_isPhysicalDisk;         // true if raw block device
     bool m_isCdrom;                // true if ISO/DMG read-only image
     bool m_isTape;                 // true if virtual tape device

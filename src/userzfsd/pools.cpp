@@ -113,6 +113,41 @@ void PoolManager::importConfigured() {
     }
 }
 
+bool PoolManager::openVolume(const std::string& name, bool readOnly, VolumeIo& out, std::string& error) {
+    const std::string pool = name.substr(0, name.find_first_of("/@"));
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_pools.find(pool);
+    if (it == m_pools.end()) {
+        error = "pool " + pool + " is not imported";
+        return false;
+    }
+    uzfs_volume_t* vol = nullptr;
+    uint64_t size = 0;
+    uint32_t blockSize = 0;
+    int rc = uzfs_volume_open(it->second, name.c_str(), &vol, &size, &blockSize);
+    if (rc != UZFS_OK) {
+        error = uzfs_last_error();
+        return false;
+    }
+    if (!readOnly) logInfo("pool", name + ": served read-only (writing is not implemented yet)");
+    ++m_servedVolumes[pool];
+    // The handle closes the volume when the service lets go of it.
+    std::shared_ptr<uzfs_volume_t> handle(vol, [this, pool](uzfs_volume_t* v) {
+        uzfs_volume_close(v);
+        std::lock_guard<std::mutex> l(m_mutex);
+        if (--m_servedVolumes[pool] <= 0) m_servedVolumes.erase(pool);
+    });
+    out.size = size;
+    out.blockSize = 512;
+    out.readOnly = true;
+    out.read = [vol](uint64_t offset, void* buf, size_t len) { return uzfs_volume_read(vol, offset, buf, len) == UZFS_OK; };
+    out.write = nullptr;
+    out.flush = [] { return true; };
+    out.owner = handle;
+    logInfo("pool", name + ": volume opened for serving (" + std::to_string(size) + " bytes)");
+    return true;
+}
+
 Value PoolManager::info(const std::string& name) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_pools.find(name);
@@ -231,6 +266,8 @@ std::optional<Value> PoolManager::zpool(const std::string& sub, const std::vecto
         for (const auto& n : names) {
             auto it = m_pools.find(n);
             if (it == m_pools.end()) return control::makeError("no such pool: " + n, UZFS_ENOENT);
+            if (m_servedVolumes.count(n))
+                return control::makeError("pool " + n + " is busy: its volumes are served over iSCSI or NBD", UZFS_EBUSY);
             uzfs_pool_export(it->second);
             m_pools.erase(it);
             logInfo("pool", n + ": exported");

@@ -99,7 +99,7 @@ expect "iscsi status" 0 "$CLI" -s "$SOCK" iscsi status
 contains "target listed" "iqn.2026-11.io.userzfs:product"
 contains "ram LUN online" "ram     16.0M"
 contains "file LUN online" "lun1.img"
-contains "volume LUN offline with reason" "pool engine"
+contains "volume LUN offline with reason" "is not imported"
 if [[ -f "$WORK/state/disks/lun1.img" ]] && [[ $(wc -c < "$WORK/state/disks/lun1.img") -eq 8388608 ]]; then
     ok "file LUN image created with configured size"
 else

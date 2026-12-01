@@ -12,7 +12,7 @@ ISCS-003	iscsi	CHAP and mutual CHAP	M0	-
 ISCS-004	iscsi	header and data digests (CRC32C)	M0	-
 ISCS-005	iscsi	negotiation profiles (ImmediateData, InitialR2T, burst lengths)	M0	-
 ISCS-006	iscsi	multiple targets and LUNs, REPORT LUNS	M0	-
-ISCS-007	iscsi	volume LUN read-only	M2	-
+ISCS-007	iscsi	volume LUN read-only	M2	volumes.sh
 ISCS-008	iscsi	volume LUN read-write with data verification	M5	-
 ISCS-009	iscsi	UNMAP and WRITE SAME (thin provisioning, LBPRZ)	M5	-
 ISCS-010	iscsi	FUA and SYNCHRONIZE CACHE durability	M5	-
@@ -319,7 +319,7 @@ NBD-008	nbd	ram and file export backends, status through userzfs_cli	M0	nbd.sh
 NBD-009	nbd	STARTTLS refused when TLS is not configured	M0	nbd.sh
 NBD-010	nbd	interop with standard NBD clients (nbdinfo, qemu-img) when installed	M0	nbd.sh
 NBD-011	nbd	TLS (STARTTLS, X.509 and PSK)	M5	-
-NBD-012	nbd	volume export read-only	M2	-
+NBD-012	nbd	volume export read-only	M2	volumes.sh
 NBD-013	nbd	volume export read-write with zero-copy data path	M5	-
 NBD-014	nbd	multi-connection consistency (CAN_MULTI_CONN)	M5	-
 NBD-015	nbd	resize (NBD_CMD_RESIZE) of volume exports	M5	-

@@ -4,6 +4,8 @@
 // start(). The service owns the disk manager, target core and portal.
 #pragma once
 
+#include "volume_io.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -50,6 +52,8 @@ struct IscsiServiceConfig {
     bool dataDigest = false;
     std::string stateDir;
     std::vector<TargetSpec> targets;
+    // Opens `volume` LUNs (set by the daemon; unset = volumes unavailable).
+    userzfs::VolumeOpener openVolume;
 };
 
 struct LunStatus {

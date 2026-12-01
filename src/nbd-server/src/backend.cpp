@@ -332,4 +332,50 @@ std::unique_ptr<BlockBackend> openFileBackend(const std::string& path, uint64_t 
     return std::make_unique<FileBackend>(fd, actual, blockSize, readOnly);
 }
 
+// --- callback backend (ZFS volumes) -----------------------------------------
+
+namespace {
+
+class CallbackBackend final : public BlockBackend {
+public:
+    explicit CallbackBackend(VolumeIo io) : m_io(std::move(io)) {}
+    uint64_t size() const override { return m_io.size; }
+    uint32_t minBlockSize() const override { return m_io.blockSize; }
+    uint32_t preferredBlockSize() const override { return std::max<uint32_t>(m_io.blockSize, 4096); }
+    bool readOnly() const override { return m_io.readOnly || !m_io.write; }
+    bool canFastZero() const override { return false; }
+    uint32_t read(uint64_t offset, void* dst, size_t length) override {
+        return m_io.read && m_io.read(offset, dst, length) ? 0 : kErrIo;
+    }
+    uint32_t write(uint64_t offset, const void* src, size_t length, bool) override {
+        if (readOnly()) return kErrPerm;
+        return m_io.write(offset, src, length) ? 0 : kErrIo;
+    }
+    uint32_t flush() override { return !m_io.flush || m_io.flush() ? 0 : kErrIo; }
+    uint32_t trim(uint64_t, uint64_t) override { return readOnly() ? kErrPerm : 0; }
+    uint32_t writeZeroes(uint64_t offset, uint64_t length, bool, bool fastOnly) override {
+        if (readOnly()) return kErrPerm;
+        if (fastOnly) return kErrNotSup;
+        std::vector<uint8_t> zeros(std::min<uint64_t>(length, 1 << 20));
+        while (length) {
+            size_t n = size_t(std::min<uint64_t>(length, zeros.size()));
+            if (!m_io.write(offset, zeros.data(), n)) return kErrIo;
+            offset += n;
+            length -= n;
+        }
+        return 0;
+    }
+    uint32_t blockStatus(uint64_t, uint64_t length, std::vector<Extent>& out) override {
+        out.push_back(Extent{length, 0});   // allocation state is not exposed yet: report data
+        return 0;
+    }
+
+private:
+    VolumeIo m_io;
+};
+
+} // namespace
+
+std::unique_ptr<BlockBackend> makeCallbackBackend(VolumeIo io) { return std::make_unique<CallbackBackend>(std::move(io)); }
+
 } // namespace userzfs::nbd
