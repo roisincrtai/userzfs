@@ -190,6 +190,8 @@ What has been verified this way:
 | `uzfs-linux`: golden `g-raidz1` vdevs served over NBD, read-only, as `/dev/vdb`–`vdd` | userzfsd, run as the unprivileged user (group `disk`, no root), finds and imports the native-ZFS pool from raw block devices; `zfs list` matches native ZFS |
 | `uzfs-linux`: scratch disk `/dev/vde` | `rawdisk_exercise` passes on a Linux block device |
 
+| Two Linux guests: `uzfs-linux` serves, `uzfs-lclient` reads (M2) | userzfsd (unprivileged) imports the native-ZFS raidz1 pool from raw block devices and serves its volumes read-only; open-iscsi 2.1.9 discovers, logs in and reads both LUNs, the kernel NBD client reads both exports: SHA-256 equal to native ZFS, devices read-only, writes refused (17/17, `src/tests/macvm/linux-client.sh`) |
+
 Linux guests come from `macvm import` (a cloud image) and are driven on their
 console. Linux is also the platform for the clients (open-iscsi, nbd-client,
 SMB mounts) in later milestones.
